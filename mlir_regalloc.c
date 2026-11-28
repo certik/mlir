@@ -1583,9 +1583,9 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             if (hdr_in[b] > max_hdr_in) max_hdr_in = hdr_in[b];
             if (hdr_in[b] >= 8u) is_dispatch_loop = true;
         }
-        if (!is_dispatch_loop && has_cold_loop_call && n_calls_tot <= 24u && n_blocks >= 8u)
+        if (!is_dispatch_loop && has_cold_loop_call && n_calls_tot <= 64u && n_blocks >= 8u)
             is_dispatch_loop = true;
-        size_t call_blk_lim = (has_cold_loop_call && n_calls_tot <= 24u) ? (n_blocks / 2u) : (n_blocks / 4u);
+        size_t call_blk_lim = (has_cold_loop_call && n_calls_tot <= 64u) ? (n_blocks / 2u) : (n_blocks / 4u);
         if (max_hdr_in < 64u && n_call_blks > call_blk_lim) is_dispatch_loop = false;
     }
 
