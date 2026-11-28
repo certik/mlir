@@ -908,6 +908,16 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     acc += delta[b]; loop_depth[b] = acc < 0 ? 0 : (uint32_t)acc;
                 }
             }
+            // In giant switch-dispatch VMs (e.g. luaV_execute, sqlite3VdbeExec, max_hdr_in >= 32),
+            // cap loop_depth at 1 so cold inner loops inside rare opcode cases (e.g. inlined
+            // hash-chain loops) cannot get 8x weight and evict the hot VM dispatch state.
+            {
+                uint32_t max_hi = 0;
+                for (size_t b = 0; b < n_blocks; b++) if (hdr_in[b] > max_hi) max_hi = hdr_in[b];
+                if (max_hi >= 32u) {
+                    for (size_t b = 0; b < n_blocks; b++) if (loop_depth[b] > 1u) loop_depth[b] = 1u;
+                }
+            }
         }
     }
     #define A64_USE_WEIGHT_AT(d) (1ull << (((d) * 3u) < 30u ? ((d) * 3u) : 30u))
@@ -1784,9 +1794,10 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             for (size_t si = 0; si < sp_n; si++) {
                 uint32_t vi = sp_list[si];
                 bool callee_only = crosses[vi] != 0;
-                bool allow_cs_fallback = callee_only && is_dispatch_loop &&
+                uint64_t vi_cost = is_dispatch_loop ? (call_cross_w[vi] / 16ull) : (call_cross_w[vi] * 2ull);
+                bool allow_cs_fallback = callee_only &&
                                          T->call_save_mask && !env->linear_crosses &&
-                                         caller_mask && (weight[vi] > call_cross_w[vi] / 16ull);
+                                         caller_mask && (weight[vi] > vi_cost);
                 memset(v_blks, 0, nb_w * sizeof(uint64_t));
                 uint32_t db = def_blk[vi];
                 a64_bs_set(v_blks, db);

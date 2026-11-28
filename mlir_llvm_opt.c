@@ -906,45 +906,60 @@ static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *ou
     }
     bool only_devirt = false;
     bool is_fast_ret = false;
+    // Detect fast-path early-return callee (e.g. CoreMark calc_func, Lua luaH_getint/luaH_getshortstr):
+    // entry block ends in cond_br where one successor is a small call-free block (<= 14 ops)
+    // ending in RETURN or an unconditional BR to a pure 1-op RETURN block.
+    bool has_fast_ret = false;
+    if (nb <= 28 && total_ops <= 200) {
+        MLIR_BlockHandle e0 = MLIR_GetRegionBlock(ctx, reg, 0);
+        size_t e0n = MLIR_GetBlockNumOps(ctx, e0);
+        if (e0n > 0) {
+            MLIR_OpHandle et = MLIR_GetBlockOp(ctx, e0, e0n - 1);
+            if (MLIR_GetOpType(ctx, et) == OP_TYPE_LLVM_COND_BR) {
+                for (size_t si = 0; si < 2; si++) {
+                    MLIR_BlockHandle sb = MLIR_GetOpSuccessor(ctx, et, si);
+                    size_t sno = MLIR_GetBlockNumOps(ctx, sb);
+                    if (sno > 0 && sno <= 14) {
+                        MLIR_OpHandle st_op = MLIR_GetBlockOp(ctx, sb, sno - 1);
+                        MLIR_OpType st = MLIR_GetOpType(ctx, st_op);
+                        bool rets = (st == OP_TYPE_LLVM_RETURN || st == OP_TYPE_FUNC_RETURN);
+                        if (!rets && st == OP_TYPE_LLVM_BR) {
+                            MLIR_BlockHandle rb = MLIR_GetOpSuccessor(ctx, st_op, 0);
+                            size_t rno = MLIR_GetBlockNumOps(ctx, rb);
+                            if (rno == 1) {
+                                MLIR_OpType rt = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, rb, 0));
+                                if (rt == OP_TYPE_LLVM_RETURN || rt == OP_TYPE_FUNC_RETURN) rets = true;
+                            }
+                        }
+                        if (rets) {
+                            bool sc = false;
+                            for (size_t k = 0; k < sno; k++) {
+                                MLIR_OpType kt = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, sb, k));
+                                if (kt == OP_TYPE_LLVM_CALL || kt == OP_TYPE_FUNC_CALL) { sc = true; break; }
+                            }
+                            if (!sc) { has_fast_ret = true; break; }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (has_call) {
         if (nb > 8 || total_ops > 50) {
             if (has_indirect_call && nb <= 28 && total_ops <= 160) {
                 only_devirt = true;
-            } else if (nb <= 24 && total_ops <= 180) {
-                // Fast-path early-return callee (e.g. CoreMark calc_func, Lua luaH_getint):
-                // entry block ends in cond_br where one successor is a small
-                // call-free return block (<= 14 ops).
-                MLIR_BlockHandle e0 = MLIR_GetRegionBlock(ctx, reg, 0);
-                size_t e0n = MLIR_GetBlockNumOps(ctx, e0);
-                bool has_fast_ret = false;
-                if (e0n > 0) {
-                    MLIR_OpHandle et = MLIR_GetBlockOp(ctx, e0, e0n - 1);
-                    if (MLIR_GetOpType(ctx, et) == OP_TYPE_LLVM_COND_BR) {
-                        for (size_t si = 0; si < 2; si++) {
-                            MLIR_BlockHandle sb = MLIR_GetOpSuccessor(ctx, et, si);
-                            size_t sno = MLIR_GetBlockNumOps(ctx, sb);
-                            if (sno > 0 && sno <= 14) {
-                                MLIR_OpType st = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, sb, sno - 1));
-                                if (st == OP_TYPE_LLVM_RETURN || st == OP_TYPE_FUNC_RETURN) {
-                                    bool sc = false;
-                                    for (size_t k = 0; k < sno; k++) {
-                                        MLIR_OpType kt = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, sb, k));
-                                        if (kt == OP_TYPE_LLVM_CALL || kt == OP_TYPE_FUNC_CALL) { sc = true; break; }
-                                    }
-                                    if (!sc) { has_fast_ret = true; break; }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (!has_fast_ret) return false;
+            } else if (has_fast_ret) {
                 is_fast_ret = true;
             } else {
                 return false;
             }
         }
     } else {
-        if (nb > 20 || total_ops > 150) return false;
+        if (has_fast_ret) {
+            if (has_loop) is_fast_ret = true;
+        } else if (nb > 20 || total_ops > 150) {
+            return false;
+        }
     }
     out->name = name;
     out->fn = fn;
@@ -1272,8 +1287,8 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
             }
             if (cnb > 128) caller_has_loop = true;
             bool is_large_caller = (caller_ops > 2000);
-            if (caller_ops > 8000) continue;
-            size_t caller_lim = is_large_caller ? 12000 : 2000;
+            if (caller_ops > 9000) continue;
+            size_t caller_lim = is_large_caller ? 13000 : 2000;
             int max_inl = is_large_caller ? 64 : 20;
 
             int n_inlined = 0;
@@ -1299,7 +1314,8 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                     if (round < 2 && !found->only_devirt && (found->is_fast_ret || found->has_loop || found->n_ops > 30)) continue;
                     if (round == 2 && !found->only_devirt && found->has_loop) continue;
                     if (found->has_loop && !found->only_devirt && !found->is_fast_ret && caller_has_loop && found->n_ops > 20) continue;
-                    if (is_large_caller && (found->n_ops > 180 || found->n_blocks > 24)) continue;
+                    if (is_large_caller && (found->n_ops > 200 || found->n_blocks > 28)) continue;
+                    if (caller_ops > 5000 && found->has_loop) continue;
                     if (found->only_devirt) {
                         bool passes_fnptr = false;
                         size_t cnop = MLIR_GetOpNumOperands(ctx, op);
@@ -1322,7 +1338,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
         }
         free(ht);
         free(cands);
-        if (!inlined_any && round >= 2) break;
+        if (!inlined_any && round >= 3) break;
     }
 }
 

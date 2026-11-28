@@ -1006,7 +1006,8 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         bool has_rD = val_in_reg(F, r, &rD);
         int64_t imm;
         if (is_const(ctx, MLIR_GetValueDefiningOp(ctx, a1), &imm) &&
-            imm >= INT32_MIN && imm <= INT32_MAX) {
+            (w == 0 || (imm >= INT32_MIN && imm <= INT32_MAX))) {
+            if (w == 0) imm = (int64_t)(int32_t)imm;
             uint8_t dst = has_rD ? rD : RAX;
             if (ty == OP_TYPE_LLVM_AND && imm == 0) {
                 mov_ri(F, dst, 0, w);
@@ -1039,7 +1040,8 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         bool has_rD = val_in_reg(F, r, &rD);
         int64_t imm;
         if (is_const(ctx, MLIR_GetValueDefiningOp(ctx, a1), &imm) &&
-            imm >= INT32_MIN && imm <= INT32_MAX) {
+            (w == 0 || (imm >= INT32_MIN && imm <= INT32_MAX))) {
+            if (w == 0) imm = (int64_t)(int32_t)imm;
             uint8_t dst = has_rD ? rD : RAX;
             if (imm == 0) {
                 mov_ri(F, dst, 0, w);
@@ -1249,7 +1251,8 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
             }
         }
         uint8_t r0 = val_reg_or_load(F, a0, RAX, w);
-        if (a1_const && imm >= INT32_MIN && imm <= INT32_MAX) {
+        if (a1_const && (w == 0 || (imm >= INT32_MIN && imm <= INT32_MAX))) {
+            if (w == 0) imm = (int64_t)(int32_t)imm;
             if (imm == 0) alu_rr(F, 0x85, r0, r0, w);
             else          alu_ri(F, 7, r0, (int32_t)imm, w);
         } else {
@@ -5626,6 +5629,121 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
         }
         case OP_TYPE_X64_CALL_SYM: {
             string sym = MLIR_GetAttributeString(ctx, MLIR_GetOpAttr(ctx, op, MLIR_KEY_SYM_NAME));
+            // Sibling tail-call optimization (-O2):
+            // `call @sym ; [dead mov r, eax] ; <exact epilogue> ; ret` -> `<exact epilogue> ; jmp @sym`
+            // Safe when caller has no allocas/vastart, no jtab_push_cs, and no stack-passed args.
+            if (g_x64_opt_level >= 2 && !F->fast_ra && !F->has_alloca && !F->has_vastart && !jtab_push_cs) {
+                bool pushed_args = false;
+                for (size_t pi = i; pi-- > 0 && i - pi <= 24; ) {
+                    MLIR_OpType pt = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, pi));
+                    if (pt == OP_TYPE_X64_LABEL || pt == OP_TYPE_X64_JMP || pt == OP_TYPE_X64_JCC ||
+                        pt == OP_TYPE_X64_CALL_SYM || pt == OP_TYPE_X64_CALL_REG || pt == OP_TYPE_X64_RET)
+                        break;
+                    if (pt == OP_TYPE_X64_PUSH_R || pt == OP_TYPE_X64_SUB_RSP) {
+                        // Ignore prologue ops at very start of function (pi < 12).
+                        if (pi >= 12) { pushed_args = true; break; }
+                    }
+                }
+                if (!pushed_args) {
+                    size_t q = x64_next_live(ctx, blk, i + 1, n_ops);
+                    int moved_dst = -1;
+                    // Allow a single `mov r, RAX` (call result stored into dead reg or return-block arg).
+                    if (q < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) == OP_TYPE_X64_MOV_RR) {
+                        uint64_t mv = (uint64_t)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q));
+                        if (((mv >> 4) & 15) == RAX) {
+                            moved_dst = (int)(mv & 15);
+                            q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                    }
+                    // Also follow a single `jmp .L_ret` to a shared return block!
+                    size_t skip_to = q;
+                    bool via_jmp = false;
+                    if (q < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) == OP_TYPE_X64_JMP) {
+                        int tgt = (int)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q));
+                        for (size_t li = 0; li < n_ops; li++) {
+                            MLIR_OpHandle lop = MLIR_GetBlockOp(ctx, blk, li);
+                            if (MLIR_GetOpType(ctx, lop) == OP_TYPE_X64_LABEL &&
+                                (int)MLIR_GetOpInlineI64(ctx, lop) == tgt) {
+                                skip_to = q; // only skip up to the JMP (not the shared return block!)
+                                via_jmp = true;
+                                q = x64_next_live(ctx, blk, li + 1, n_ops);
+                                if (moved_dst >= 0 && q < n_ops &&
+                                    MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) == OP_TYPE_X64_MOV_RR) {
+                                    uint64_t mv2 = (uint64_t)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q));
+                                    if ((int)(mv2 & 15) == RAX && (int)((mv2 >> 4) & 15) == moved_dst)
+                                        q = x64_next_live(ctx, blk, q + 1, n_ops);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    bool epi_ok = true;
+                    if (F->omit_fp) {
+                        if (F->fp_pad) {
+                            if (q >= n_ops || MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) != OP_TYPE_X64_ADD_RSP ||
+                                MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q)) != 8) epi_ok = false;
+                            else q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                        for (int j = F->n_cs - 1; j >= 0 && epi_ok; j--) {
+                            if (q >= n_ops || MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) != OP_TYPE_X64_POP_R ||
+                                (uint8_t)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q)) != F->cs_reg[j]) epi_ok = false;
+                            else q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                    } else if (F->use_rsp_frame) {
+                        for (int j = F->n_cs - 1; j >= 0 && epi_ok; j--) {
+                            if (q >= n_ops || MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) != OP_TYPE_X64_LOAD_RBP) {
+                                epi_ok = false; break;
+                            }
+                            uint64_t lv = (uint64_t)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q));
+                            if ((uint8_t)(lv & 15) != F->cs_reg[j] ||
+                                (int32_t)(uint32_t)(lv >> 32) != F->cs_base + 8 * (j + 1)) epi_ok = false;
+                            else q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                        if (epi_ok && F->frame) {
+                            if (q >= n_ops || MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) != OP_TYPE_X64_ADD_RSP ||
+                                MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q)) != (int64_t)F->frame) epi_ok = false;
+                            else q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                    } else {
+                        for (int j = F->n_cs - 1; j >= 0 && epi_ok; j--) {
+                            if (q >= n_ops || MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) != OP_TYPE_X64_LOAD_RBP) {
+                                epi_ok = false; break;
+                            }
+                            uint64_t lv = (uint64_t)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, q));
+                            if ((uint8_t)(lv & 15) != F->cs_reg[j] ||
+                                (int32_t)(uint32_t)(lv >> 32) != F->cs_base + 8 * (j + 1)) epi_ok = false;
+                            else q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                        if (epi_ok) {
+                            if (q >= n_ops || MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) != OP_TYPE_X64_LEAVE) epi_ok = false;
+                            else q = x64_next_live(ctx, blk, q + 1, n_ops);
+                        }
+                    }
+                    if (epi_ok && q < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, q)) == OP_TYPE_X64_RET) {
+                        // Emit epilogue first, then tail `jmp @sym`!
+                        if (F->omit_fp) {
+                            if (F->fp_pad) { eb(F, 0x48); eb(F, 0x83); eb(F, 0xC4); eb(F, 8); }
+                            for (int j = F->n_cs - 1; j >= 0; j--) {
+                                uint8_t r = F->cs_reg[j];
+                                if (r >= 8) eb(F, 0x41);
+                                eb(F, (uint8_t)(0x58 + (r & 7)));
+                            }
+                        } else if (F->use_rsp_frame) {
+                            for (int j = F->n_cs - 1; j >= 0; j--)
+                                load_rbp(F, F->cs_reg[j], F->cs_base + 8 * (j + 1), 1);
+                            if (F->frame) alu_ri(F, 0 /*add*/, RSP, (int32_t)F->frame, 1);
+                        } else {
+                            for (int j = F->n_cs - 1; j >= 0; j--)
+                                load_rbp(F, F->cs_reg[j], F->cs_base + 8 * (j + 1), 1);
+                            eb(F, 0xC9); // leave
+                        }
+                        eb(F, 0xE9); uint32_t fld = here(F); e32(F, 0);
+                        add_text_reloc(F, fld, sym);
+                        i = via_jmp ? skip_to : q; // skip up to jmp (or epilogue + ret)
+                        break;
+                    }
+                }
+            }
             eb(F, 0xE8); uint32_t fld = here(F); e32(F, 0);
             add_text_reloc(F, fld, sym);
             break;
@@ -5963,8 +6081,35 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
         if (!ext) break;
     }
 
-    // Exclude any FP value whose live interval spans a call (unless all uses are in a
-    // single direct-successor block with no call between def and use!).
+    // Precompute per-block call flag & predecessor counts for multi-hop call-free XMM rescue.
+    uint8_t *blk_has_call = (uint8_t *)calloc(nb, 1);
+    uint32_t *x_pred_cnt  = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    for (size_t c = 0; c < ci; c++) {
+        int32_t cp = call_pos[c];
+        // Binary search block containing cp.
+        size_t lo = 0, hi = nb;
+        while (lo + 1 < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (blk_start[mid] <= cp) lo = mid; else hi = mid;
+        }
+        if (lo < nb && cp >= blk_start[lo] && cp <= blk_end[lo]) blk_has_call[lo] = 1;
+    }
+    for (size_t b = 0; b < nb; b++) {
+        MLIR_OpHandle term = MLIR_GetBlockTerminator(ctx, MLIR_GetRegionBlock(ctx, reg, b));
+        if (term == MLIR_INVALID_HANDLE) continue;
+        size_t ns = MLIR_GetOpNumSuccessors(ctx, term);
+        for (size_t si = 0; si < ns; si++) {
+            uintptr_t sk = (uintptr_t)MLIR_GetOpSuccessor(ctx, term, si);
+            size_t s = (sk * 1099511628211ull) & bhmask;
+            while (bhk[s]) {
+                if (bhk[s] == sk) { x_pred_cnt[bhv[s]]++; break; }
+                s = (s + 1) & bhmask;
+            }
+        }
+    }
+
+    // Exclude any FP value whose live interval spans a call, unless every CFG path
+    // from def_blk to use_blk (within a bounded 16-block diamond) is 100% call-free!
     for (size_t k = 0; k < fi; k++) {
         if (fp_bad[k]) continue;
         bool lin_cross = false;
@@ -5975,34 +6120,92 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
             }
         }
         if (!lin_cross) continue;
-        // Rescue 1-hop direct-successor FP values (e.g. luaV_execute OP_DIV/OP_ADD
-        // tonumberns diamond where a cold metamethod call sits between def_blk and use_blk).
+        // Multi-hop call-free diamond rescue (e.g. luaV_execute OP_DIV/OP_ADD
+        // tonumberns diamonds where a cold metamethod call sits between def_blk and use_blk).
         int32_t db = fp_dblk[k], ub = fp_ublk[k];
-        bool safe_1hop = false;
+        bool safe_cf = false;
         if (db >= 0 && ub >= 0 && db != ub && fp_end[k] <= blk_end[ub]) {
-            MLIR_BlockHandle dbk = MLIR_GetRegionBlock(ctx, reg, (size_t)db);
-            MLIR_BlockHandle ubk = MLIR_GetRegionBlock(ctx, reg, (size_t)ub);
-            MLIR_OpHandle dterm = MLIR_GetBlockTerminator(ctx, dbk);
-            bool is_succ = false;
-            if (dterm != MLIR_INVALID_HANDLE) {
-                size_t dns = MLIR_GetOpNumSuccessors(ctx, dterm);
-                for (size_t si = 0; si < dns; si++) {
-                    if (MLIR_GetOpSuccessor(ctx, dterm, si) == ubk) { is_succ = true; break; }
+            bool endpoints_ok = true;
+            for (size_t c = 0; c < ci; c++) {
+                int32_t cp = call_pos[c];
+                if ((cp > fp_def[k] && cp <= blk_end[db]) ||
+                    (cp >= blk_start[ub] && cp < fp_end[k])) {
+                    endpoints_ok = false; break;
                 }
             }
-            if (is_succ) {
-                safe_1hop = true;
-                for (size_t c = 0; c < ci; c++) {
-                    int32_t cp = call_pos[c];
-                    if ((cp > fp_def[k] && cp <= blk_end[db]) ||
-                        (cp >= blk_start[ub] && cp < fp_end[k])) {
-                        safe_1hop = false; break;
+            if (endpoints_ok) {
+                // Bounded forward BFS from `db` (up to 16 blocks, not expanding past `ub`,
+                // not traversing blocks with calls).
+                int32_t fwd[16];
+                uint8_t in_pred_cnt[16];
+                uint8_t on_path[16];
+                int n_fwd = 0;
+                fwd[n_fwd] = db; in_pred_cnt[n_fwd] = 0; on_path[n_fwd] = 0; n_fwd++;
+                bool overflow = false;
+                for (int qi = 0; qi < n_fwd && !overflow; qi++) {
+                    int32_t cur = fwd[qi];
+                    if (cur == ub) continue;
+                    MLIR_OpHandle term = MLIR_GetBlockTerminator(ctx, MLIR_GetRegionBlock(ctx, reg, (size_t)cur));
+                    if (term == MLIR_INVALID_HANDLE) continue;
+                    size_t ns = MLIR_GetOpNumSuccessors(ctx, term);
+                    for (size_t si = 0; si < ns; si++) {
+                        uintptr_t sk = (uintptr_t)MLIR_GetOpSuccessor(ctx, term, si);
+                        size_t s = (sk * 1099511628211ull) & bhmask;
+                        int32_t tb = -1;
+                        while (bhk[s]) { if (bhk[s] == sk) { tb = bhv[s]; break; } s = (s + 1) & bhmask; }
+                        if (tb < 0) continue;
+                        if (tb != ub && blk_has_call[tb]) continue; // don't follow call-containing cold arms
+                        int idx = -1;
+                        for (int fi2 = 0; fi2 < n_fwd; fi2++) if (fwd[fi2] == tb) { idx = fi2; break; }
+                        if (idx < 0) {
+                            if (n_fwd >= 16) { overflow = true; break; }
+                            idx = n_fwd++;
+                            fwd[idx] = tb; in_pred_cnt[idx] = 0; on_path[idx] = 0;
+                        }
+                        in_pred_cnt[idx]++;
+                    }
+                }
+                int ub_idx = -1;
+                for (int fi2 = 0; fi2 < n_fwd; fi2++) if (fwd[fi2] == ub) { ub_idx = fi2; break; }
+                if (!overflow && ub_idx >= 0) {
+                    // Backward reachability from `ub` within `fwd[]`.
+                    on_path[ub_idx] = 1;
+                    bool chg = true;
+                    while (chg) {
+                        chg = false;
+                        for (int fi2 = 0; fi2 < n_fwd; fi2++) {
+                            if (on_path[fi2] || fwd[fi2] == ub) continue;
+                            MLIR_OpHandle term = MLIR_GetBlockTerminator(ctx, MLIR_GetRegionBlock(ctx, reg, (size_t)fwd[fi2]));
+                            if (term == MLIR_INVALID_HANDLE) continue;
+                            size_t ns = MLIR_GetOpNumSuccessors(ctx, term);
+                            for (size_t si = 0; si < ns; si++) {
+                                uintptr_t sk = (uintptr_t)MLIR_GetOpSuccessor(ctx, term, si);
+                                size_t s = (sk * 1099511628211ull) & bhmask;
+                                int32_t tb = -1;
+                                while (bhk[s]) { if (bhk[s] == sk) { tb = bhv[s]; break; } s = (s + 1) & bhmask; }
+                                for (int fi3 = 0; fi3 < n_fwd; fi3++) {
+                                    if (fwd[fi3] == tb && on_path[fi3]) { on_path[fi2] = 1; chg = true; break; }
+                                }
+                                if (on_path[fi2]) break;
+                            }
+                        }
+                    }
+                    // Soundness check: every on_path block (except db) must have ALL its CFG
+                    // predecessors inside `fwd[]` (so no outside/call-containing path can enter!).
+                    if (on_path[0]) {
+                        safe_cf = true;
+                        for (int fi2 = 1; fi2 < n_fwd; fi2++) {
+                            if (!on_path[fi2]) continue;
+                            if (in_pred_cnt[fi2] != x_pred_cnt[fwd[fi2]]) { safe_cf = false; break; }
+                        }
                     }
                 }
             }
         }
-        if (!safe_1hop) fp_bad[k] = 1;
+        if (!safe_cf) fp_bad[k] = 1;
     }
+    free(blk_has_call);
+    free(x_pred_cnt);
 
     // Linear scan over xmm2..xmm15 (14 caller-saved registers).
     int32_t active_end[16];
@@ -6287,7 +6490,8 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
             for (size_t i = 0; i < no; i++) {
                 MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
                 MLIR_OpType ot = MLIR_GetOpType(ctx, op);
-                if (ot == OP_TYPE_LLVM_INTR_VASTART) { fn_has_vastart = true; fn_can_rsp_frame = false; }
+                if (ot == OP_TYPE_LLVM_INTR_VASTART) { fn_has_vastart = true; F.has_vastart = true; fn_can_rsp_frame = false; }
+                else if (ot == OP_TYPE_LLVM_ALLOCA) { F.has_alloca = true; }
                 else if (ot == OP_TYPE_LLVM_FPTOUI || ot == OP_TYPE_LLVM_UITOFP) {
                     fn_can_rdx = false;
                 } else if (ot == OP_TYPE_LLVM_CALL || ot == OP_TYPE_FUNC_CALL) {

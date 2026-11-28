@@ -323,6 +323,8 @@ typedef struct {
     bool          omit_fp;       // true when frame pointer (rbp) is omitted (0-slot frame)
     bool          fp_pad;        // true when omit_fp needs 8-byte rsp alignment pad for calls
     bool          use_rsp_frame; // true when frame slots use [rsp + (frame - off)], freeing RBP as 6th callee-saved reg
+    bool          has_alloca;    // true when function has any llvm.alloca (disables sibling tail calls)
+    bool          has_vastart;   // true when function has llvm.intr.vastart (disables sibling tail calls)
     // intra-function branch fixups (used by x64_encode_block)
     BrFix        *fix; size_t n_fix, c_fix;
     X64JTab      *jtabs; size_t n_jtabs, c_jtabs;
