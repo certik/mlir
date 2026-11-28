@@ -1616,7 +1616,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         if (T->remat_alloca) {
             MLIR_OpHandle dop = MLIR_GetValueDefiningOp(ctx, handle[vi]);
             if (dop != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, dop) == OP_TYPE_LLVM_MLIR_ADDRESSOF &&
-                (callee_only || weight[vi] < 20ull))
+                (callee_only || weight[vi] < (n_calls_tot == 0 ? 10ull : 20ull)))
                 continue;
         }
         if (has_hints && hint_src[vi] >= 0) {
@@ -1792,7 +1792,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     if (T->remat_alloca) {
                         MLIR_OpHandle dop = MLIR_GetValueDefiningOp(ctx, handle[vi]);
                         if (dop != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, dop) == OP_TYPE_LLVM_MLIR_ADDRESSOF &&
-                            (crosses[vi] || weight[vi] < 20ull))
+                            (crosses[vi] || weight[vi] < (n_calls_tot == 0 ? 10ull : 20ull)))
                             continue;
                     }
                     sp_list[sp_n++] = vi;
@@ -1888,6 +1888,8 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                 }
                 bool vi_is_ba = (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE);
                 bool vi_pure_local = (g == UINT32_MAX && !vi_is_ba);
+                bool vi_live_in_db = (g != UINT32_MAX) &&
+                                     ((live_in[(size_t)db * bw_g + (g >> 6)] & (1ull << (g & 63u))) != 0);
                 for (int mi = 0; mi < nmasks && chosen < 0; mi++) {
                     uint32_t m = masks[mi];
                     while (m) {
@@ -1906,6 +1908,25 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             for (int32_t u = b_reg_head[pk]; u >= 0; u = b_val_next[u]) {
                                 if (def_blk[u] != db) continue;
                                 if (!(last_use[u] < vfp || vlu < first_pos[u])) { disj = false; break; }
+                            }
+                        } else if (!disj && !vi_pure_local && !vi_is_ba && !vi_live_in_db) {
+                            // Global `vi` defined in `db` (not live-in to `db`): if `pk` has no global
+                            // interference anywhere in `v_blks` and only block-local overlap in `db`,
+                            // check that every block-local `u` in `pk` in `db` dies strictly before `vi` starts.
+                            bool glob_ok = true;
+                            for (size_t w = 0; w < nb_w; w++) {
+                                if (rgb[w] & v_blks[w]) { glob_ok = false; break; }
+                                uint64_t ov = rb[w] & v_blks[w];
+                                if (w == (db >> 6)) ov &= ~(1ull << (db & 63u));
+                                if (ov) { glob_ok = false; break; }
+                            }
+                            if (glob_ok) {
+                                disj = true;
+                                uint32_t vfp = first_pos[vi];
+                                for (int32_t u = b_reg_head[pk]; u >= 0; u = b_val_next[u]) {
+                                    if (def_blk[u] != db) continue;
+                                    if (last_use[u] >= vfp) { disj = false; break; }
+                                }
                             }
                         }
                         if (disj) { chosen = (int8_t)pk; break; }

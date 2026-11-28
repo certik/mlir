@@ -3089,6 +3089,41 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                 }
             }
 
+            // 0x. Fold `mov_rr(d, s, w) ; [movsx(idx, r)] ; store_mem_sib(base, idx, d, nb, sc, disp)`
+            //     -> `store_mem_sib(base, idx, s, nb, sc, disp)` when `d` is dead after the store (e.g. interp OP_LT).
+            if (t0 == OP_TYPE_X64_MOV_RR) {
+                uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
+                uint8_t d0 = (uint8_t)(v0 & 15), s0 = (uint8_t)((v0 >> 4) & 15);
+                int w0 = (int)((v0 >> 8) & 1);
+                if (d0 != s0) {
+                    size_t ks = j;
+                    MLIR_OpHandle op_st = op1;
+                    MLIR_OpType ts = t1;
+                    bool s_clob = false;
+                    if (ts == OP_TYPE_X64_MOVSX) {
+                        uint64_t vm = (uint64_t)MLIR_GetOpInlineI64(ctx, op_st);
+                        uint8_t md = (uint8_t)(vm & 15), ms = (uint8_t)((vm >> 4) & 15);
+                        if (md == s0 || ms == d0) s_clob = true;
+                        ks = x64_next_live(ctx, blk, j + 1, n_ops);
+                        if (ks < n_ops) { op_st = MLIR_GetBlockOp(ctx, blk, ks); ts = MLIR_GetOpType(ctx, op_st); }
+                        else ts = OP_TYPE_X64_NOP;
+                    }
+                    if (!s_clob && ts == OP_TYPE_X64_STORE_MEM_SIB) {
+                        uint64_t vs = (uint64_t)MLIR_GetOpInlineI64(ctx, op_st);
+                        uint8_t sb = (uint8_t)(vs & 15), si = (uint8_t)((vs >> 4) & 15), sv = (uint8_t)((vs >> 8) & 15);
+                        int snb = (int)((vs >> 14) & 15);
+                        if (sv == d0 && sb != d0 && si != d0 && (w0 == 1 || snb <= 4) &&
+                            x64_reg_dead_after(ctx, blk, ks + 1, n_ops, d0)) {
+                            uint64_t nvs = (vs & ~(15ull << 8)) | ((uint64_t)s0 << 8);
+                            MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                            MLIR_RewriteVoidInlineI64(ctx, op_st, OP_TYPE_X64_STORE_MEM_SIB, (int64_t)nvs);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // 0w. Fold `setcc8(cc, rax) ; movzx_eax_al ; [mov_rr(r1, rax)] ; test(cur, cur) ; jcc(e/ne, lbl)`
             //     -> `jcc(cc_new, lbl)` when `rax` (and `r1`) are dead after `jcc` (e.g. sort_comp, luaV_execute).
             if (t0 == OP_TYPE_X64_SETCC8 && t1 == OP_TYPE_X64_MOVZX_EAX_AL) {
