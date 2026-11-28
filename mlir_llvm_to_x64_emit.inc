@@ -1244,6 +1244,54 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                 return;
             }
         }
+        // Check if a paired div/rem on identical (a0, a1) appears later in the same block;
+        // if so, emit a single x86 div/idiv and store both quotient (RAX) and remainder (RDX).
+        MLIR_OpHandle pair_op = MLIR_INVALID_HANDLE;
+        if (g_x64_opt_level >= 1 && F->cur_blk != MLIR_INVALID_HANDLE &&
+            F->fused_div_skip == MLIR_INVALID_HANDLE) {
+            MLIR_OpType want_ty = sdiv ? OP_TYPE_LLVM_SREM :
+                                  srem ? OP_TYPE_LLVM_SDIV :
+                                  udiv ? OP_TYPE_LLVM_UREM : OP_TYPE_LLVM_UDIV;
+            MLIR_TypeHandle rty = MLIR_GetValueType(ctx, r);
+            size_t lim = F->cur_op_idx + 17;
+            if (lim > F->cur_blk_end) lim = F->cur_blk_end;
+            for (size_t k = F->cur_op_idx + 1; k < lim; k++) {
+                MLIR_OpHandle kop = MLIR_GetBlockOp(ctx, F->cur_blk, k);
+                MLIR_OpType kt = MLIR_GetOpType(ctx, kop);
+                if (kt == OP_TYPE_LLVM_CALL || kt == OP_TYPE_FUNC_CALL) break;
+                if (kt == want_ty && MLIR_GetOpNumOperands(ctx, kop) == 2 &&
+                    MLIR_GetOpNumResults(ctx, kop) == 1 &&
+                    MLIR_GetOpOperand(ctx, kop, 0) == a0 &&
+                    MLIR_GetOpOperand(ctx, kop, 1) == a1 &&
+                    MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, kop, 0)) == rty) {
+                    MLIR_ValueHandle r2 = MLIR_GetOpResult(ctx, kop, 0);
+                    uint8_t r2_reg = 0;
+                    bool safe = (r2 != r);
+                    if (safe && val_in_reg(F, r2, &r2_reg)) {
+                        // Ensure r2's register is not read or written by any op in [cur_op_idx .. k-1].
+                        uint8_t r1_reg = 0;
+                        if (val_in_reg(F, r, &r1_reg) && r1_reg == r2_reg) safe = false;
+                        for (size_t j = F->cur_op_idx + 1; j < k && safe; j++) {
+                            MLIR_OpHandle jop = MLIR_GetBlockOp(ctx, F->cur_blk, j);
+                            size_t jnr = MLIR_GetOpNumResults(ctx, jop);
+                            for (size_t ri = 0; ri < jnr && safe; ri++) {
+                                uint8_t jr = 0;
+                                if (val_in_reg(F, MLIR_GetOpResult(ctx, jop, ri), &jr) && jr == r2_reg)
+                                    safe = false;
+                            }
+                            size_t jno = MLIR_GetOpNumOperands(ctx, jop);
+                            for (size_t oi = 0; oi < jno && safe; oi++) {
+                                uint8_t jr = 0;
+                                if (val_in_reg(F, MLIR_GetOpOperand(ctx, jop, oi), &jr) && jr == r2_reg)
+                                    safe = false;
+                            }
+                        }
+                    }
+                    if (safe) pair_op = kop;
+                    break;
+                }
+            }
+        }
         load_val(F, a0, RAX);
         load_val(F, a1, RCX);
         mov_rr(F, R11, RDX, 1);  // preserve allocatable RDX across cdq/idiv/div
@@ -1252,9 +1300,23 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         } else {
             x64_emit1(F, OP_TYPE_X64_DIV, (int64_t)RCX | ((int64_t)w << 8));
         }
-        if (srem || (!sdiv && !udiv)) mov_rr(F, RAX, RDX, 1);
-        mov_rr(F, RDX, R11, 1);
-        store_val(F, r, RAX);
+        if (pair_op != MLIR_INVALID_HANDLE) {
+            mov_rr(F, RCX, RDX, 1);  // save remainder before restoring RDX
+            mov_rr(F, RDX, R11, 1);
+            MLIR_ValueHandle r2 = MLIR_GetOpResult(ctx, pair_op, 0);
+            if (sdiv || udiv) {
+                store_val(F, r,  RAX);
+                store_val(F, r2, RCX);
+            } else {
+                store_val(F, r,  RCX);
+                store_val(F, r2, RAX);
+            }
+            F->fused_div_skip = pair_op;
+        } else {
+            if (srem || (!sdiv && !udiv)) mov_rr(F, RAX, RDX, 1);
+            mov_rr(F, RDX, R11, 1);
+            store_val(F, r, RAX);
+        }
         return;
     }
     // shifts: dst = op0 SH op1(cl / imm)
@@ -8232,8 +8294,16 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
                 }
             }
         }
-        for (size_t i = 0; i < emit_end && F.ok; i++)
-            lower_op(&F, MLIR_GetBlockOp(ctx, bk, i), refs);
+        F.cur_blk = bk;
+        F.cur_blk_end = emit_end;
+        F.fused_div_skip = MLIR_INVALID_HANDLE;
+        for (size_t i = 0; i < emit_end && F.ok; i++) {
+            MLIR_OpHandle op_i = MLIR_GetBlockOp(ctx, bk, i);
+            if (op_i == F.fused_div_skip) { F.fused_div_skip = MLIR_INVALID_HANDLE; continue; }
+            F.cur_op_idx = i;
+            lower_op(&F, op_i, refs);
+        }
+        F.cur_blk = MLIR_INVALID_HANDLE;
         if (no > 0 && F.ok) {
             MLIR_OpHandle term = MLIR_GetBlockOp(ctx, bk, no - 1);
             bool emitted_jtab = false;

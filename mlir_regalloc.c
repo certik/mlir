@@ -2004,10 +2004,14 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     uint32_t vd;
                     if (!RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &vd)) continue;
                     int8_t pkd = home_pk[vd];
-                    if (pkd < 0 || last_use[vd] <= first_pos[vd]) continue;
+                    if (last_use[vd] <= first_pos[vd]) continue;
+                    // Only rescue spilled block args on high-fanin dispatch latches (>= 4 preds,
+                    // e.g. sqlite3VdbeExec's loop latch) so small 2-pred loops aren't perturbed.
+                    if (pkd < 0 && pred_off[db + 1] - pred_off[db] < 4u) continue;
 
                     uint32_t votes[RA_MAXPOOL];
                     memset(votes, 0, (size_t)T->npool * sizeof(uint32_t));
+                    uint32_t spill_votes = 0;
                     // Incoming edges: pred -> db arg k
                     for (uint32_t pe = pred_off[db]; pe < pred_off[db + 1]; pe++) {
                         uint32_t pb = pred_idx[pe];
@@ -2019,8 +2023,9 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             if (MLIR_GetOpNumSuccessorOperands(ctx, pterm, ps) <= k) continue;
                             uint32_t vs;
                             if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, pterm, ps, k), &vs) &&
-                                vs != vd && home_pk[vs] >= 0) {
-                                votes[home_pk[vs]] += 1u;
+                                vs != vd) {
+                                if (home_pk[vs] >= 0) votes[home_pk[vs]] += 1u;
+                                else spill_votes += 1u;
                             }
                         }
                     }
@@ -2032,15 +2037,18 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             if (MLIR_GetOpSuccessorOperand(ctx, dterm, ds, k2) == handle[vd]) {
                                 uint32_t vd2;
                                 if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, s2, k2), &vd2) &&
-                                    vd2 != vd && home_pk[vd2] >= 0) {
-                                    votes[home_pk[vd2]] += 2u;
+                                    vd2 != vd) {
+                                    if (home_pk[vd2] >= 0) votes[home_pk[vd2]] += 2u;
+                                    else spill_votes += 2u;
                                 }
                             }
                         }
                     }
 
-                    // Build `v_blks` for `vd` only if some candidate strictly beats `pkd`.
-                    uint32_t cur_v = votes[pkd];
+                    // Build `v_blks` for `vd` only if some candidate strictly beats `pkd`
+                    // (for spilled `vd`, candidate must beat `spill_votes` so we never force
+                    // mostly-spilled edges to load into a register only to re-spill).
+                    uint32_t cur_v = (pkd >= 0) ? votes[pkd] : spill_votes;
                     bool has_better = false;
                     for (int pk = 0; pk < T->npool; pk++) {
                         if (pk != pkd && votes[pk] > cur_v && !(crosses[vd] && pk < T->ncaller)) {
@@ -2068,12 +2076,24 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         bool ok = true;
                         for (int32_t ui = reg_head[pk]; ui >= 0 && ok; ui = val_next[ui]) {
                             uint32_t u = (uint32_t)ui;
-                            if (a64_bs_test(v_blks, def_blk[u])) { ok = false; break; }
                             uint32_t gu = glob_id[u];
+                            if (a64_bs_test(v_blks, def_blk[u])) {
+                                bool u_live_in_db = (gu != UINT32_MAX) &&
+                                    ((live_in[db * bw_g + (gu >> 6)] & (1ull << (gu & 63u))) != 0);
+                                if (!(gd == UINT32_MAX && def_blk[u] == (uint32_t)db &&
+                                      !u_live_in_db && last_use[vd] <= first_pos[u] &&
+                                      MLIR_GetValueDefiningOp(ctx, handle[u]) != MLIR_INVALID_HANDLE)) {
+                                    ok = false; break;
+                                }
+                            }
                             if (gu != UINT32_MAX) {
                                 size_t gw = gu >> 6; uint64_t gbit = 1ull << (gu & 63u);
                                 for (size_t bb = 0; bb < n_blocks; bb++) {
                                     if (!a64_bs_test(v_blks, (uint32_t)bb)) continue;
+                                    if (gd == UINT32_MAX && bb == db && def_blk[u] == (uint32_t)db &&
+                                        !(live_in[db * bw_g + gw] & gbit) && last_use[vd] <= first_pos[u] &&
+                                        MLIR_GetValueDefiningOp(ctx, handle[u]) != MLIR_INVALID_HANDLE)
+                                        continue;
                                     if ((live_in[bb * bw_g + gw] & gbit) || (live_out[bb * bw_g + gw] & gbit)) {
                                         ok = false; break;
                                     }
@@ -2083,9 +2103,11 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         if (ok) { best_pk = (int8_t)pk; best_v = votes[pk]; }
                     }
                     if (best_pk >= 0) {
-                        int32_t *pp = &reg_head[pkd];
-                        while (*pp >= 0 && *pp != (int32_t)vd) pp = &val_next[*pp];
-                        if (*pp == (int32_t)vd) *pp = val_next[vd];
+                        if (pkd >= 0) {
+                            int32_t *pp = &reg_head[pkd];
+                            while (*pp >= 0 && *pp != (int32_t)vd) pp = &val_next[*pp];
+                            if (*pp == (int32_t)vd) *pp = val_next[vd];
+                        }
                         val_next[vd] = reg_head[best_pk];
                         reg_head[best_pk] = (int32_t)vd;
                         home_pk[vd] = best_pk;

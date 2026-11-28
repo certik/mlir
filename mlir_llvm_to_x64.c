@@ -343,6 +343,11 @@ typedef struct {
     uint8_t         *use_cnt;
     uintptr_t        use_base;
     size_t           use_len;
+    // Per-block state for fusing adjacent div+rem on identical operands into one x86 div/idiv.
+    MLIR_BlockHandle cur_blk;
+    size_t           cur_blk_end;
+    size_t           cur_op_idx;
+    MLIR_OpHandle    fused_div_skip;
 } FnCtx;
 
 static inline void x64_emit0(FnCtx *F, MLIR_OpType t) {

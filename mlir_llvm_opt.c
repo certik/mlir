@@ -2849,6 +2849,31 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     }
                     i++; continue;
                 }
+                if (ot == OP_TYPE_LLVM_FNEG && rk == MLIR_TYPE_KIND_FLOAT &&
+                    MLIR_GetOpNumOperands(ctx, op) == 1) {
+                    MLIR_OpHandle def = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, op, 0));
+                    if (def != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, def) == OP_TYPE_LLVM_MLIR_CONSTANT) {
+                        MLIR_AttributeHandle va = MLIR_GetOpAttr(ctx, def, MLIR_KEY_VALUE);
+                        if (va != MLIR_INVALID_HANDLE) {
+                            double dv = -MLIR_GetAttributeFloat(ctx, va);
+                            MLIR_NamedAttr attr = MLIR_Named(MLIR_KEY_VALUE, MLIR_CreateAttributeFloat(ctx, dv, rty));
+                            MLIR_OpSpec sp;
+                            memset(&sp, 0, sizeof(sp));
+                            sp.type = OP_TYPE_LLVM_MLIR_CONSTANT;
+                            sp.result_types = &rty;
+                            sp.n_results = 1;
+                            sp.attrs = &attr;
+                            sp.n_attrs = 1;
+                            MLIR_OpHandle c = MLIR_CreateOpFromSpec(ctx, &sp);
+                            MLIR_InsertBlockOpAtIndex(ctx, bk, c, i);
+                            MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, c, 0));
+                            MLIR_DetachOp(ctx, op);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    i++; continue;
+                }
 
                 // Post-increment `gep(p, const) ; load(p)` -> `load(p) ; gep(p, const)`
                 // so `p` dies at the gep and can coalesce with `p_next` (e.g. `*(pc++)`).
