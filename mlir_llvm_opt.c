@@ -4257,8 +4257,14 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             int64_t step = (st_ty == OP_TYPE_LLVM_ADD) ? cf_sext(step_c, 32) : -cf_sext(step_c, 32);
             if (step != 1 && step != -1) continue;
 
+            // Check if iv_init is constant 0 (needed for non-const slt/ult bound widening).
+            MLIR_ValueHandle iv_init_chk = MLIR_GetOpSuccessorOperand(ctx, pterm, pre_si, a);
+            int64_t init_c_chk = 0;
+            bool is_zero_init = cf_get_int_const(ctx, iv_init_chk, &init_c_chk, NULL) && init_c_chk == 0;
+
             // Verify all uses of `iv` and `iv_next` across the function.
             bool ok = true;
+            bool saw_ult = false, saw_signed_ext = false;
             size_t gep_or_sext = 0;
             bool has_outside = false;
             for (size_t b = 0; b < nb && ok; b++) {
@@ -4295,28 +4301,53 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     if (succ_iv) { ok = false; break; }
                     if (ot == OP_TYPE_LLVM_GEP) {
                         if (MLIR_GetOpOperand(ctx, op, 0) == iv) { ok = false; break; }
+                        saw_signed_ext = true;
                         gep_or_sext++;
                     } else if (ot == OP_TYPE_LLVM_SEXT) {
                         MLIR_TypeHandle rt = MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, op, 0));
                         if (MLIR_GetTypeKind(ctx, rt) != MLIR_TYPE_KIND_INTEGER ||
                             MLIR_GetTypeWidth(ctx, rt) != 64) { ok = false; break; }
+                        saw_signed_ext = true;
+                        gep_or_sext++;
+                    } else if (ot == OP_TYPE_LLVM_ZEXT) {
+                        MLIR_TypeHandle rt = MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, op, 0));
+                        if (!is_zero_init || step != 1 ||
+                            MLIR_GetTypeKind(ctx, rt) != MLIR_TYPE_KIND_INTEGER ||
+                            MLIR_GetTypeWidth(ctx, rt) != 64) { ok = false; break; }
                         gep_or_sext++;
                     } else if (ot == OP_TYPE_LLVM_ICMP) {
                         MLIR_AttributeHandle pa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_PREDICATE);
                         int64_t pred = pa ? MLIR_GetAttributeInteger(ctx, pa) : -1;
-                        if (pred < 2 || pred > 5) { ok = false; break; } // signed slt/sle/sgt/sge only
-                        MLIR_ValueHandle other = (MLIR_GetOpOperand(ctx, op, 0) == iv)
-                            ? MLIR_GetOpOperand(ctx, op, 1) : MLIR_GetOpOperand(ctx, op, 0);
+                        bool iv_on_lhs = (MLIR_GetOpOperand(ctx, op, 0) == iv);
+                        MLIR_ValueHandle other = iv_on_lhs ? MLIR_GetOpOperand(ctx, op, 1) : MLIR_GetOpOperand(ctx, op, 0);
                         int64_t bc = 0;
-                        if (!cf_get_int_const(ctx, other, &bc, NULL)) { ok = false; break; }
-                        int64_t sbc = cf_sext(bc, 32);
-                        if (sbc <= -2147483647ll || sbc >= 2147483647ll) { ok = false; break; }
+                        if (pred >= 2 && pred <= 5 && cf_get_int_const(ctx, other, &bc, NULL)) {
+                            int64_t sbc = cf_sext(bc, 32);
+                            if (sbc <= -2147483647ll || sbc >= 2147483647ll) { ok = false; break; }
+                        } else if ((pred == 2 || pred == 6) && iv_on_lhs && is_zero_init && step == 1 && is_two_blk) {
+                            // Loop-invariant non-const upper bound `iv < N` (signed slt or unsigned ult).
+                            bool other_inv = true;
+                            MLIR_OpHandle odef = MLIR_GetValueDefiningOp(ctx, other);
+                            if (odef == MLIR_INVALID_HANDLE) {
+                                for (size_t ha = 0; ha < hna; ha++)
+                                    if (MLIR_GetBlockArg(ctx, hblk, ha) == other) { other_inv = false; break; }
+                            } else {
+                                for (size_t k = 0; k < hno && other_inv; k++)
+                                    if (MLIR_GetBlockOp(ctx, hblk, k) == odef) other_inv = false;
+                                for (size_t k = 0; k < lno && other_inv; k++)
+                                    if (MLIR_GetBlockOp(ctx, latch_blk, k) == odef) other_inv = false;
+                            }
+                            if (!other_inv) { ok = false; break; }
+                            if (pred == 6) saw_ult = true;
+                        } else {
+                            ok = false; break;
+                        }
                     } else {
                         ok = false; break;
                     }
                 }
             }
-            if (!ok || gep_or_sext == 0) continue;
+            if (!ok || gep_or_sext == 0 || (saw_ult && saw_signed_ext)) continue;
 
             // Widen! Add `iv64` block arg to hblk.
             MLIR_ValueHandle iv64 = MLIR_AddBlockArgument(ctx, hblk, i64_ty, MLIR_INVALID_HANDLE);
@@ -4472,7 +4503,8 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                 MLIR_SetOpOperand(ctx, op, k, iv64);
                         oi++; continue;
                     }
-                    if (ot == OP_TYPE_LLVM_SEXT && MLIR_GetOpOperand(ctx, op, 0) == iv) {
+                    if ((ot == OP_TYPE_LLVM_SEXT || ot == OP_TYPE_LLVM_ZEXT) &&
+                        MLIR_GetOpOperand(ctx, op, 0) == iv) {
                         MLIR_ReplaceAllUsesOfValue(ctx, MLIR_GetOpResult(ctx, op, 0), iv64);
                         MLIR_DetachOp(ctx, op);
                         continue;
@@ -4480,12 +4512,29 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     if (ot == OP_TYPE_LLVM_ICMP &&
                         (MLIR_GetOpOperand(ctx, op, 0) == iv || MLIR_GetOpOperand(ctx, op, 1) == iv)) {
                         size_t iv_pos = (MLIR_GetOpOperand(ctx, op, 0) == iv) ? 0 : 1;
+                        MLIR_ValueHandle other = MLIR_GetOpOperand(ctx, op, 1 - iv_pos);
+                        MLIR_AttributeHandle pa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_PREDICATE);
+                        int64_t pred = pa ? MLIR_GetAttributeInteger(ctx, pa) : -1;
                         int64_t bc = 0;
-                        cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, op, 1 - iv_pos), &bc, NULL);
-                        MLIR_ValueHandle c64 = cf_make_int_const(ctx, blks[b], oi, i64_ty, cf_sext(bc, 32));
-                        MLIR_SetOpOperand(ctx, op, iv_pos, iv64);
-                        MLIR_SetOpOperand(ctx, op, 1 - iv_pos, c64);
-                        oi += 2; continue;
+                        if (cf_get_int_const(ctx, other, &bc, NULL)) {
+                            int64_t cval = (pred == 6) ? (int64_t)((uint64_t)bc & 0xffffffffull) : cf_sext(bc, 32);
+                            MLIR_ValueHandle c64 = cf_make_int_const(ctx, blks[b], oi, i64_ty, cval);
+                            MLIR_SetOpOperand(ctx, op, iv_pos, iv64);
+                            MLIR_SetOpOperand(ctx, op, 1 - iv_pos, c64);
+                            oi += 2; continue;
+                        } else {
+                            // Hoist sext/zext of loop-invariant bound `other` into `pre_blk`.
+                            size_t pins = MLIR_GetBlockNumOps(ctx, pre_blk) - 1;
+                            MLIR_OpSpec bsp; memset(&bsp, 0, sizeof(bsp));
+                            bsp.type = (pred == 6) ? OP_TYPE_LLVM_ZEXT : OP_TYPE_LLVM_SEXT;
+                            bsp.operands = &other; bsp.n_operands = 1;
+                            bsp.result_types = &i64_ty; bsp.n_results = 1;
+                            MLIR_OpHandle bop = MLIR_CreateOpFromSpec(ctx, &bsp);
+                            MLIR_InsertBlockOpAtIndex(ctx, pre_blk, bop, pins);
+                            MLIR_SetOpOperand(ctx, op, iv_pos, iv64);
+                            MLIR_SetOpOperand(ctx, op, 1 - iv_pos, MLIR_GetOpResult(ctx, bop, 0));
+                            oi++; continue;
+                        }
                     }
                     oi++;
                 }

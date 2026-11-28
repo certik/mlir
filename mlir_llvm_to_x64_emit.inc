@@ -2353,6 +2353,8 @@ static bool x64_op_regs(MLIR_Context *ctx, MLIR_OpHandle op,
 
 static const uint16_t *g_x64_lbl_live_in = NULL;
 static size_t g_x64_n_lbl = 0;
+static const uint16_t *g_x64_jtab_live_in = NULL;
+static size_t g_x64_n_jtab = 0;
 
 static bool x64_reg_dead_after(MLIR_Context *ctx, MLIR_BlockHandle blk,
                                size_t start, size_t n_ops, uint8_t reg) {
@@ -2363,8 +2365,14 @@ static bool x64_reg_dead_after(MLIR_Context *ctx, MLIR_BlockHandle blk,
         MLIR_OpType ty = MLIR_GetOpType(ctx, op);
         if (ty == OP_TYPE_X64_NOP) continue;
         seen++;
-        if (ty == OP_TYPE_X64_JTAB_DISPATCH)
-            return reg == RCX;
+        if (ty == OP_TYPE_X64_JTAB_DISPATCH) {
+            if (reg == RCX) return true;
+            if (reg == RAX) return false;
+            uint32_t jid = (uint32_t)MLIR_GetOpInlineI64(ctx, op);
+            if (g_x64_jtab_live_in && jid < g_x64_n_jtab)
+                return (g_x64_jtab_live_in[jid] & bit) == 0;
+            return false;
+        }
         if (g_x64_lbl_live_in) {
             if (ty == OP_TYPE_X64_JMP) {
                 uint32_t lbl = (uint32_t)MLIR_GetOpInlineI64(ctx, op);
@@ -2393,9 +2401,11 @@ static bool x64_reg_dead_after(MLIR_Context *ctx, MLIR_BlockHandle blk,
 }
 
 // Compute conservative 16-bit GPR liveness at every OP_TYPE_X64_LABEL in `blk`.
-static void x64_compute_lbl_liveness(MLIR_Context *ctx, MLIR_BlockHandle blk, size_t n_ops,
-                                     uint16_t **out_lbl_in, size_t *out_n_lbl) {
+static void x64_compute_lbl_liveness(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHandle blk, size_t n_ops,
+                                     uint16_t **out_lbl_in, size_t *out_n_lbl,
+                                     uint16_t **out_jtab_in, size_t *out_n_jtab) {
     *out_lbl_in = NULL; *out_n_lbl = 0;
+    *out_jtab_in = NULL; *out_n_jtab = 0;
     size_t n_lbl = 0;
     for (size_t i = 0; i < n_ops; i++) {
         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, blk, i);
@@ -2433,7 +2443,8 @@ static void x64_compute_lbl_liveness(MLIR_Context *ctx, MLIR_BlockHandle blk, si
     uint16_t *def = (uint16_t *)calloc(nb, sizeof(uint16_t));
     int32_t *s0 = (int32_t *)malloc(nb * sizeof(int32_t));
     int32_t *s1 = (int32_t *)malloc(nb * sizeof(int32_t));
-    uint8_t *is_jtab = (uint8_t *)calloc(nb, 1);
+    int32_t *jtab_id = (int32_t *)malloc(nb * sizeof(int32_t));
+    for (size_t b = 0; b < nb; b++) jtab_id[b] = -1;
     // RAX and RCX are unallocated scratch regs: emit_sysv_call_args always writes
     // them in the same basic block before CALL_SYM/CALL_REG when needed, so they
     // are never live-in across block boundaries into a call.
@@ -2465,7 +2476,7 @@ static void x64_compute_lbl_liveness(MLIR_Context *ctx, MLIR_BlockHandle blk, si
             }
             if (ty == OP_TYPE_X64_JTAB_DISPATCH) {
                 u |= (uint16_t)((1u << RAX) & ~d);
-                is_jtab[b] = 1;
+                jtab_id[b] = (int32_t)(uint32_t)MLIR_GetOpInlineI64(ctx, op);
                 break;
             }
             if (ty == OP_TYPE_X64_CALL_SYM) {
@@ -2516,16 +2527,31 @@ static void x64_compute_lbl_liveness(MLIR_Context *ctx, MLIR_BlockHandle blk, si
     }
 
     uint16_t *live_in = (uint16_t *)calloc(nb, sizeof(uint16_t));
+    uint16_t *jtab_in = (F && F->n_jtabs > 0) ? (uint16_t *)calloc(F->n_jtabs, sizeof(uint16_t)) : NULL;
     bool chg = true;
     for (int iter = 0; iter < 64 && chg; iter++) {
         chg = false;
         uint16_t all_lbl_in = 0;
         for (size_t l = 0; l < n_lbl; l++)
             if (lbl_to_b[l] >= 0) all_lbl_in |= live_in[lbl_to_b[l]];
+        if (jtab_in) {
+            for (size_t j = 0; j < F->n_jtabs; j++) {
+                const X64JTab *jt = &F->jtabs[j];
+                uint16_t jin = 0;
+                for (uint32_t k = 0; k < jt->span; k++) {
+                    int tb = jt->targets[k];
+                    if (tb >= 0 && (size_t)tb < n_lbl && lbl_to_b[tb] >= 0)
+                        jin |= live_in[lbl_to_b[tb]];
+                }
+                jtab_in[j] = jin;
+            }
+        }
         for (size_t b = nb; b-- > 0; ) {
             uint16_t out = 0;
-            if (is_jtab[b]) out = all_lbl_in;
-            else {
+            if (jtab_id[b] >= 0) {
+                if (jtab_in && (size_t)jtab_id[b] < F->n_jtabs) out = jtab_in[jtab_id[b]];
+                else out = all_lbl_in;
+            } else {
                 if (s0[b] >= 0) out |= live_in[s0[b]];
                 if (s1[b] >= 0) out |= live_in[s1[b]];
             }
@@ -2538,9 +2564,10 @@ static void x64_compute_lbl_liveness(MLIR_Context *ctx, MLIR_BlockHandle blk, si
     for (size_t l = 0; l < n_lbl; l++)
         lbl_in[l] = (lbl_to_b[l] >= 0) ? live_in[lbl_to_b[l]] : 0xFFFFu;
 
-    free(live_in); free(is_jtab); free(s1); free(s0); free(def); free(use);
+    free(live_in); free(jtab_id); free(s1); free(s0); free(def); free(use);
     free(lbl_to_b); free(b_end); free(b_start);
     *out_lbl_in = lbl_in; *out_n_lbl = n_lbl;
+    *out_jtab_in = jtab_in; *out_n_jtab = (jtab_in && F) ? F->n_jtabs : 0;
 }
 
 static size_t x64_next_live(MLIR_Context *ctx, MLIR_BlockHandle blk, size_t start, size_t n_ops) {
@@ -2574,16 +2601,20 @@ static bool x64_flags_dead_after(MLIR_Context *ctx, MLIR_BlockHandle blk, size_t
 
 static int32_t g_x64_spill_end = 0;
 
-static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
+static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHandle blk) {
     size_t n_ops = MLIR_GetBlockNumOps(ctx, blk);
     if (n_ops < 2) return;
 
     for (int pass = 0; pass < 6; pass++) {
         uint16_t *lbl_in = NULL;
         size_t n_lbl = 0;
-        x64_compute_lbl_liveness(ctx, blk, n_ops, &lbl_in, &n_lbl);
+        uint16_t *jtab_in = NULL;
+        size_t n_jtab = 0;
+        x64_compute_lbl_liveness(ctx, F, blk, n_ops, &lbl_in, &n_lbl, &jtab_in, &n_jtab);
         g_x64_lbl_live_in = lbl_in;
         g_x64_n_lbl = n_lbl;
+        g_x64_jtab_live_in = jtab_in;
+        g_x64_n_jtab = n_jtab;
         bool changed = false;
         for (size_t i = 0; i < n_ops; i++) {
             MLIR_OpHandle op0 = MLIR_GetBlockOp(ctx, blk, i);
@@ -4036,7 +4067,10 @@ static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
         }
         g_x64_lbl_live_in = NULL;
         g_x64_n_lbl = 0;
+        g_x64_jtab_live_in = NULL;
+        g_x64_n_jtab = 0;
         free(lbl_in);
+        if (jtab_in) free(jtab_in);
         if (!changed) break;
     }
 }
@@ -6657,7 +6691,7 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
     // --- x64.* MLIR dialect peephole optimization pass (-O1/-O2) ---
     if (F.ok && g_x64_opt_level >= 1) {
         g_x64_spill_end = used_global ? (nslots * 8) : 0;
-        x64_optimize_block(ctx, x64_blk);
+        x64_optimize_block(ctx, &F, x64_blk);
     }
 
     // --- encode x64.* MLIR block to x86_64 machine bytes (unless retaining IR) ---
