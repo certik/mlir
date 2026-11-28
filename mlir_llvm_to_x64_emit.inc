@@ -1934,8 +1934,13 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         }
         X64_RESTORE_CALL_SAVES();
         #undef X64_RESTORE_CALL_SAVES
-        if (MLIR_GetOpNumResults(ctx, op) == 1)
-            store_val(F, MLIR_GetOpResult(ctx, op, 0), RAX);
+        if (MLIR_GetOpNumResults(ctx, op) == 1) {
+            MLIR_ValueHandle cres = MLIR_GetOpResult(ctx, op, 0);
+            int cr; int32_t cs;
+            x64_val_home(F, cres, false, &cr, &cs);
+            if (F->fast_ra || cr >= 0 || cs != 0)
+                store_val(F, cres, RAX);
+        }
         return;
     }
     // variadics: va_list is a single `char*` cursor over the on-stack variadic
@@ -3080,6 +3085,55 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                         MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_ALU_RM_RBP, (int64_t)nv);
                         changed = true;
                         continue;
+                    }
+                }
+            }
+
+            // 0w. Fold `setcc8(cc, rax) ; movzx_eax_al ; [mov_rr(r1, rax)] ; test(cur, cur) ; jcc(e/ne, lbl)`
+            //     -> `jcc(cc_new, lbl)` when `rax` (and `r1`) are dead after `jcc` (e.g. sort_comp, luaV_execute).
+            if (t0 == OP_TYPE_X64_SETCC8 && t1 == OP_TYPE_X64_MOVZX_EAX_AL) {
+                uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
+                int cc0 = (int)(v0 & 15);
+                uint8_t r0 = (uint8_t)((v0 >> 4) & 15);
+                if (r0 == RAX) {
+                    size_t k = x64_next_live(ctx, blk, j + 1, n_ops);
+                    MLIR_OpHandle op_mv = MLIR_INVALID_HANDLE;
+                    uint8_t cur = RAX;
+                    if (k < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, k)) == OP_TYPE_X64_MOV_RR) {
+                        MLIR_OpHandle om = MLIR_GetBlockOp(ctx, blk, k);
+                        uint64_t vm = (uint64_t)MLIR_GetOpInlineI64(ctx, om);
+                        if ((uint8_t)((vm >> 4) & 15) == RAX) {
+                            op_mv = om;
+                            cur = (uint8_t)(vm & 15);
+                            k = x64_next_live(ctx, blk, k + 1, n_ops);
+                        }
+                    }
+                    if (k < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, k)) == OP_TYPE_X64_ALU_RR) {
+                        MLIR_OpHandle op_tst = MLIR_GetBlockOp(ctx, blk, k);
+                        uint64_t vt = (uint64_t)MLIR_GetOpInlineI64(ctx, op_tst);
+                        uint8_t rm = (uint8_t)(vt & 15), rr = (uint8_t)((vt >> 4) & 15);
+                        uint8_t opc = (uint8_t)((vt >> 12) & 0xff);
+                        if (opc == 0x85 && rm == cur && rr == cur) {
+                            size_t kj = x64_next_live(ctx, blk, k + 1, n_ops);
+                            if (kj < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, kj)) == OP_TYPE_X64_JCC) {
+                                MLIR_OpHandle op_jcc = MLIR_GetBlockOp(ctx, blk, kj);
+                                uint64_t vj = (uint64_t)MLIR_GetOpInlineI64(ctx, op_jcc);
+                                int jcc = (int)(vj & 15);
+                                if ((jcc == CC_E || jcc == CC_NE) &&
+                                    x64_reg_dead_after(ctx, blk, kj + 1, n_ops, RAX) &&
+                                    (cur == RAX || x64_reg_dead_after(ctx, blk, kj + 1, n_ops, cur))) {
+                                    int ncc = (jcc == CC_NE) ? cc0 : (cc0 ^ 1);
+                                    uint64_t nvj = (vj & ~15ull) | (uint64_t)(ncc & 15);
+                                    MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                                    MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_NOP, 0);
+                                    if (op_mv != MLIR_INVALID_HANDLE) MLIR_RewriteVoidInlineI64(ctx, op_mv, OP_TYPE_X64_NOP, 0);
+                                    MLIR_RewriteVoidInlineI64(ctx, op_tst, OP_TYPE_X64_NOP, 0);
+                                    MLIR_RewriteVoidInlineI64(ctx, op_jcc, OP_TYPE_X64_JCC, (int64_t)nvj);
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
             }

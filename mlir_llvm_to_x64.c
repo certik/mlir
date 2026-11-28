@@ -953,7 +953,16 @@ static void store_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
         store_rbp(F, (slot + 1) * 8, reg, w);
         return;
     }
-    if (!vmap_get(&F->slots, v, &slot)) { fail(F, "result with no slot", (string){0}); return; }
+    if (!vmap_get(&F->slots, v, &slot)) {
+        if (!F->fast_ra) {
+            MLIR_OpHandle dop = MLIR_GetValueDefiningOp(F->ctx, v);
+            if (dop != MLIR_INVALID_HANDLE &&
+                (MLIR_GetOpType(F->ctx, dop) == OP_TYPE_LLVM_CALL ||
+                 MLIR_GetOpType(F->ctx, dop) == OP_TYPE_FUNC_CALL))
+                return;
+        }
+        fail(F, "result with no slot", (string){0}); return;
+    }
     store_rbp(F, slot, reg, w);
 }
 static inline void store_val(FnCtx *F, MLIR_ValueHandle v, uint8_t reg) {

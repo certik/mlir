@@ -2529,10 +2529,15 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                 }
                 if (home_pk[vi] >= 0) continue;           // register-homed: no slot
                 // Skip spill slots for dead 0-use non-entry block args (e.g. widened IVs)
-                // so x64 edge-copy emission drops dead stores to them completely.
-                if (last_use[vi] <= fp && def_blk[vi] > 0 &&
-                    MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE)
-                    continue;
+                // and dead 0-use call results so x64 drops dead stores to them completely.
+                if (last_use[vi] <= fp) {
+                    MLIR_OpHandle dop = MLIR_GetValueDefiningOp(ctx, handle[vi]);
+                    if ((def_blk[vi] > 0 && dop == MLIR_INVALID_HANDLE) ||
+                        (dop != MLIR_INVALID_HANDLE &&
+                         (MLIR_GetOpType(ctx, dop) == OP_TYPE_LLVM_CALL ||
+                          MLIR_GetOpType(ctx, dop) == OP_TYPE_FUNC_CALL)))
+                        continue;
+                }
                 uint32_t slot;
                 if (coal_slot && coal_slot[vi] >= 0) {
                     slot = (uint32_t)coal_slot[vi];
