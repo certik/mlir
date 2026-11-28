@@ -1687,6 +1687,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                     }
                     if (!found) continue;
                     bool reject_full = found->only_partial ||
+                        (found->has_loop && found->has_alloca && !caller_has_loop && caller_ops <= 40) ||
                         (found->only_few_calls && (round < 2 || is_large_caller || call_cnt[found - cands] > 2u)) ||
                         (round < 2 && !found->only_devirt && (found->is_fast_ret || found->has_loop || found->n_ops > 30 || found->need_const_arg)) ||
                         (round == 2 && !found->only_devirt && !found->need_const_arg && found->has_loop) ||
