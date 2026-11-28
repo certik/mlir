@@ -33,12 +33,13 @@ extern "C" {
 // target: the module data blob (target_VA = data_VA, addend = byte offset into
 // it) or another function (target_VA = that function's VA, by name in `sym`).
 typedef struct {
-    uint32_t off;          // offset of the 4-byte LE field within the function
+    uint32_t off;          // offset of the 4-byte (or 8-byte abs64) LE field within the function
     uint32_t pcrel_from;   // within-function offset the displacement is relative to
     uint32_t sym_len;      // length of `sym` when !to_data (0 => compute via strlen)
     bool     to_data;      // true: target is the data blob; false: target is `sym`
+    bool     is_abs64;     // true: 8-byte absolute VA = own_func_VA + addend (ET_EXEC jump table)
     char    *sym;          // callee function name when !to_data
-    int64_t  addend;       // data-blob byte offset when to_data
+    int64_t  addend;       // data-blob byte offset when to_data, or intra-func offset when is_abs64
 } ObjReloc;
 
 typedef struct {
@@ -66,6 +67,9 @@ ObjFunc *obj_add_func(ObjModule *m, char *name, bool exported);
 // Record a PC-relative-32 fixup on the current end of `f`'s relocs list.
 void obj_add_reloc(ObjFunc *f, uint32_t off, uint32_t pcrel_from,
                    bool to_data, char *sym, int64_t addend);
+
+// Record an 8-byte intra-function absolute VA fixup (`f->va + addend`).
+void obj_add_reloc_abs64(ObjFunc *f, uint32_t off, int64_t addend);
 
 void obj_module_free(ObjModule *m);
 

@@ -323,6 +323,7 @@ typedef struct {
     bool          omit_fp;       // true when frame pointer (rbp) is omitted (0-slot frame)
     bool          fp_pad;        // true when omit_fp needs 8-byte rsp alignment pad for calls
     bool          use_rsp_frame; // true when frame slots use [rsp + (frame - off)], freeing RBP as 6th callee-saved reg
+    int32_t       rsp_delta;     // temporary rsp decrease during nargs>6 call-arg pushes (when use_rsp_frame)
     bool          has_alloca;    // true when function has any llvm.alloca (disables sibling tail calls)
     bool          has_vastart;   // true when function has llvm.intr.vastart (disables sibling tail calls)
     // intra-function branch fixups (used by x64_encode_block)
@@ -524,6 +525,7 @@ static inline void emit_frame_modrm(FnCtx *F, uint8_t reg, int32_t off) {
 }
 // load reg, [rbp - off] (or [rsp + frame - off])
 static inline void load_rbp(FnCtx *F, uint8_t reg, int32_t off, int w) {
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     if (F->x64_blk) {
         x64_emit1(F, OP_TYPE_X64_LOAD_RBP,
                   (int64_t)reg | ((int64_t)w << 8) | ((int64_t)(uint32_t)off << 32));
@@ -533,6 +535,7 @@ static inline void load_rbp(FnCtx *F, uint8_t reg, int32_t off, int w) {
 }
 // store [rbp - off], reg (or [rsp + frame - off])
 static inline void store_rbp(FnCtx *F, int32_t off, uint8_t reg, int w) {
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     if (F->x64_blk) {
         x64_emit1(F, OP_TYPE_X64_STORE_RBP,
                   (int64_t)reg | ((int64_t)w << 8) | ((int64_t)(uint32_t)off << 32));
@@ -541,6 +544,7 @@ static inline void store_rbp(FnCtx *F, int32_t off, uint8_t reg, int w) {
     rex(F, w, reg, 0, 0); eb(F, 0x89); emit_frame_modrm(F, reg, off);
 }
 static inline void lea_rbp(FnCtx *F, uint8_t reg, int32_t off) {
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     if (F->x64_blk) {
         x64_emit1(F, OP_TYPE_X64_LEA_RBP,
                   (int64_t)reg | ((int64_t)(uint32_t)off << 32));
@@ -550,24 +554,28 @@ static inline void lea_rbp(FnCtx *F, uint8_t reg, int32_t off) {
 }
 static void load_rbp_sized(FnCtx *F, uint8_t dst, int32_t off, int bytes) {
     if (F->x64_blk) {
+        if (F->use_rsp_frame) off -= F->rsp_delta;
         x64_emit1(F, OP_TYPE_X64_LOAD_RBP_SIZED,
                   (int64_t)dst | ((int64_t)bytes << 4) | ((int64_t)(uint32_t)off << 32));
         return;
     }
     if (bytes == 8) { load_rbp(F, dst, off, 1); return; }
     if (bytes == 4) { load_rbp(F, dst, off, 0); return; }
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     rex(F, 1, dst, 0, 0);
     eb(F, 0x0F); eb(F, bytes == 2 ? 0xB7 : 0xB6);
     emit_frame_modrm(F, dst, off);
 }
 static void store_rbp_sized(FnCtx *F, int32_t off, uint8_t src, int bytes) {
     if (F->x64_blk) {
+        if (F->use_rsp_frame) off -= F->rsp_delta;
         x64_emit1(F, OP_TYPE_X64_STORE_RBP_SIZED,
                   (int64_t)src | ((int64_t)bytes << 4) | ((int64_t)(uint32_t)off << 32));
         return;
     }
     if (bytes == 8) { store_rbp(F, off, src, 1); return; }
     if (bytes == 4) { store_rbp(F, off, src, 0); return; }
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     if (bytes == 2) { eb(F, 0x66); rex(F, 0, src, 0, 0); eb(F, 0x89); }
     else {
         if (src >= 4) eb(F, (uint8_t)(0x40 | ((src >= 8) << 2)));
@@ -596,6 +604,9 @@ static char *heapdup_cstr(const char *s) {
 // When true (mlir_llvm_to_x64_code), reloc symbol pointers are borrowed directly
 // from MLIR_Context attribute storage (zero malloc/free per call site).
 static bool g_x64_borrow_reloc_syms = false;
+// When true (mlir_llvm_to_elf ET_EXEC), jump tables store 8-byte absolute target
+// VAs so indirect switch dispatch lowers to a single `jmp *(%jr, %rax, 8)`.
+static bool g_x64_abs64_jtabs = false;
 
 // Record a PC-relative text-section reloc at `field` (shared by lea/call sites).
 static void add_text_reloc(FnCtx *F, uint32_t field, string sym) {

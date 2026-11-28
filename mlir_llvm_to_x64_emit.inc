@@ -942,10 +942,14 @@ static void emit_sysv_call_args(FnCtx *F, MLIR_OpHandle op, size_t arg_base,
     if (reg_cutoff > no) reg_cutoff = no;
     size_t nstack = no - reg_cutoff;
     size_t pad = nstack & 1;
-    if (pad) x64_emit1(F, OP_TYPE_X64_SUB_RSP, 8);
+    if (pad) {
+        x64_emit1(F, OP_TYPE_X64_SUB_RSP, 8);
+        F->rsp_delta += 8;
+    }
     for (size_t i = no; i > reg_cutoff; i--) {
         load_val(F, MLIR_GetOpOperand(F->ctx, op, arg_base + i - 1), RAX);
         x64_emit1(F, OP_TYPE_X64_PUSH_R, RAX);
+        F->rsp_delta += 8;
     }
     emit_parallel_arg_moves(F, op, arg_base, reg_cutoff);
     if (is_vararg_call) alu_rr(F, 0x31, RAX, RAX, 0);     // xor eax, eax (AL = # xmm regs)
@@ -1792,6 +1796,85 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                         store_val(F, MLIR_GetOpResult(ctx, op, 0), RAX);
                     return;
                 }
+                if (str_eqz(callee, "memmove") || str_eqz(callee, "base_memmove")) {
+                    emit_parallel_arg_moves(F, op, 0, 3);    // RDI=dst, RSI=src, RDX=n
+                    mov_rr(F, RAX, RDI, 1);                  // return original dst
+                    mov_rr(F, RCX, RDX, 1);                  // count = n
+                    int lbl_gt16   = F->x64_next_label++;
+                    int lbl_lt8    = F->x64_next_label++;
+                    int lbl_lt4    = F->x64_next_label++;
+                    int lbl_lt2    = F->x64_next_label++;
+                    int lbl_fwd    = F->x64_next_label++;
+                    int lbl_bwd_lp = F->x64_next_label++;
+                    int lbl_dn     = F->x64_next_label++;
+                    alu_ri(F, 7 /*cmp*/, RCX, 16, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_A | ((int64_t)lbl_gt16 << 32));
+                    alu_ri(F, 7 /*cmp*/, RCX, 8, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)lbl_lt8 << 32));
+                    // 8..16 bytes: load both ends before storing (100% overlap-safe)
+                    load_mem(F, R11, RSI, 8, false);
+                    alu_rr(F, 0x01 /*add*/, RSI, RCX, 1);
+                    load_mem_disp(F, RDX, RSI, 8, false, -8);
+                    store_mem(F, RDI, R11, 8);
+                    alu_rr(F, 0x01 /*add*/, RDI, RCX, 1);
+                    store_mem_disp(F, RDI, RDX, 8, -8);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_lt8);
+                    alu_ri(F, 7 /*cmp*/, RCX, 4, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)lbl_lt4 << 32));
+                    // 4..7 bytes: load both ends before storing
+                    load_mem(F, R11, RSI, 4, false);
+                    alu_rr(F, 0x01 /*add*/, RSI, RCX, 1);
+                    load_mem_disp(F, RDX, RSI, 4, false, -4);
+                    store_mem(F, RDI, R11, 4);
+                    alu_rr(F, 0x01 /*add*/, RDI, RCX, 1);
+                    store_mem_disp(F, RDI, RDX, 4, -4);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_lt4);
+                    alu_ri(F, 7 /*cmp*/, RCX, 2, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)lbl_lt2 << 32));
+                    // 2..3 bytes: load both ends before storing
+                    load_mem(F, R11, RSI, 2, false);
+                    alu_rr(F, 0x01 /*add*/, RSI, RCX, 1);
+                    load_mem_disp(F, RDX, RSI, 2, false, -2);
+                    store_mem(F, RDI, R11, 2);
+                    alu_rr(F, 0x01 /*add*/, RDI, RCX, 1);
+                    store_mem_disp(F, RDI, RDX, 2, -2);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_lt2);
+                    alu_rr(F, 0x85 /*test*/, RCX, RCX, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_dn << 32));
+                    load_mem(F, R11, RSI, 1, false);
+                    store_mem(F, RDI, R11, 1);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    // > 16 bytes: if (uint64_t)(dst - src) >= n -> forward rep movsb; else 8B backward loop
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_gt16);
+                    mov_rr(F, R11, RDI, 1);
+                    alu_rr(F, 0x29 /*sub*/, R11, RSI, 1);
+                    alu_rr(F, 0x39 /*cmp*/, R11, RCX, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_AE | ((int64_t)lbl_fwd << 32));
+                    // Backward overlap (dst > src && dst - src < n): save src[0..7], copy 8B backwards, store src[0..7]
+                    load_mem(F, RDX, RSI, 8, false);
+                    alu_rr(F, 0x01 /*add*/, RSI, RCX, 1);
+                    alu_rr(F, 0x01 /*add*/, RDI, RCX, 1);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_bwd_lp);
+                    alu_ri(F, 5 /*sub*/, RSI, 8, 1);
+                    alu_ri(F, 5 /*sub*/, RDI, 8, 1);
+                    load_mem(F, R11, RSI, 8, false);
+                    store_mem(F, RDI, R11, 8);
+                    alu_ri(F, 5 /*sub*/, RCX, 8, 1);
+                    alu_ri(F, 7 /*cmp*/, RCX, 8, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_A | ((int64_t)lbl_bwd_lp << 32));
+                    store_mem(F, RAX, RDX, 8);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_fwd);
+                    x64_emit0(F, OP_TYPE_X64_REP_MOVSB);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_dn);
+                    X64_RESTORE_CALL_SAVES();
+                    if (MLIR_GetOpNumResults(ctx, op) == 1)
+                        store_val(F, MLIR_GetOpResult(ctx, op, 0), RAX);
+                    return;
+                }
                 if (str_eqz(callee, "memset") || str_eqz(callee, "base_memset")) {
                     int64_t c_imm = -1, n_imm = -1;
                     if (is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, op, 1)), &c_imm) &&
@@ -1931,6 +2014,7 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         if (nstack) {
             uint32_t cleanup = (uint32_t)((nstack + pad) * 8);   // pop stack args + pad
             x64_emit1(F, OP_TYPE_X64_ADD_RSP, (int64_t)cleanup);
+            F->rsp_delta = 0;
         }
         X64_RESTORE_CALL_SAVES();
         #undef X64_RESTORE_CALL_SAVES
@@ -6370,6 +6454,13 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
             size_t jid = (size_t)MLIR_GetOpInlineI64(ctx, op);
             if (jid == 0 && jtab_reg >= 0) {
                 uint8_t jr = (uint8_t)jtab_reg;
+                if (g_x64_abs64_jtabs) {
+                    // jmp QWORD PTR [jr + rax*8]
+                    rex(F, 0, 0, RAX, jr);
+                    eb(F, 0xFF);
+                    modrm_mem_sib_disp(F, 4, jr, RAX, 3, 0);
+                    break;
+                }
                 // movsxd rax, DWORD PTR [jr + rax*4]
                 rex(F, 1, RAX, RAX, jr);
                 eb(F, 0x63);
@@ -6393,6 +6484,11 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
                 jtf_jid[n_jtf] = (uint32_t)jid;
                 jtf_fld[n_jtf] = fld;
                 n_jtf++;
+            }
+            if (g_x64_abs64_jtabs) {
+                // jmp QWORD PTR [rcx + rax*8]
+                eb(F, 0xFF); eb(F, 0x24); eb(F, 0xC1);
+                break;
             }
             // movsxd rax, DWORD PTR [rcx + rax*4]
             eb(F, 0x48); eb(F, 0x63); eb(F, 0x04); eb(F, 0x81);
@@ -6647,10 +6743,12 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
         buf_patch_le32(&F->f->code, fld, (uint32_t)rel);
     }
 
-    // Emit PC-relative 32-bit jump tables in .text after function code.
+    // Emit jump tables in .text after function code (8-byte absolute VAs for
+    // static ET_EXEC ELF, or 4-byte PC-relative offsets for relocatable .o).
     for (size_t j = 0; j < F->n_jtabs; j++) {
         X64JTab *jt = &F->jtabs[j];
-        while (F->f->code.len & 3) eb(F, 0xCC);
+        size_t align_mask = g_x64_abs64_jtabs ? 7u : 3u;
+        while (F->f->code.len & align_mask) eb(F, 0xCC);
         uint32_t jtab_off = here(F);
         if (j == 0 && jtab_reg >= 0) {
             int32_t disp = (int32_t)jtab_off - (int32_t)(jt->lea_disp_off + 4);
@@ -6662,10 +6760,19 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
                 buf_patch_le32(&F->f->code, jtf_fld[k], (uint32_t)disp);
             }
         }
-        for (uint32_t k = 0; k < jt->span; k++) {
-            int tb = jt->targets[k];
-            int32_t rel = (int32_t)g_lbl_off[tb] - (int32_t)jtab_off;
-            e32(F, (uint32_t)rel);
+        if (g_x64_abs64_jtabs) {
+            for (uint32_t k = 0; k < jt->span; k++) {
+                int tb = jt->targets[k];
+                uint32_t ent_off = here(F);
+                e32(F, 0); e32(F, 0);
+                obj_add_reloc_abs64(F->f, ent_off, (int64_t)g_lbl_off[tb]);
+            }
+        } else {
+            for (uint32_t k = 0; k < jt->span; k++) {
+                int tb = jt->targets[k];
+                int32_t rel = (int32_t)g_lbl_off[tb] - (int32_t)jtab_off;
+                e32(F, (uint32_t)rel);
+            }
         }
     }
     free(jtf_jid); free(jtf_fld);
@@ -7292,8 +7399,7 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
                     fn_has_call = true;
                     string cn = strip_at(attr_str(ctx, op, MLIR_KEY_CALLEE));
                     if (!cn.size) cn = strip_at(attr_str(ctx, op, MLIR_KEY_CALLEE_NAME));
-                    size_t nargs = MLIR_GetOpNumOperands(ctx, op) - (cn.size == 0 ? 1 : 0);
-                    if (nargs > 6 || str_eqz(cn, "__tinyc_syscall6"))
+                    if (str_eqz(cn, "__tinyc_syscall6"))
                         fn_can_rsp_frame = false;
                 }
             }
@@ -7819,6 +7925,7 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
                         string cn = strip_at(attr_str(ctx, op, MLIR_KEY_CALLEE));
                         if (!cn.size) cn = strip_at(attr_str(ctx, op, MLIR_KEY_CALLEE_NAME));
                         bool is_intr = (str_eqz(cn, "memcpy") || str_eqz(cn, "base_memcpy") ||
+                                        str_eqz(cn, "memmove") || str_eqz(cn, "base_memmove") ||
                                         str_eqz(cn, "memset") || str_eqz(cn, "base_memset") ||
                                         str_eqz(cn, "memcmp") || str_eqz(cn, "base_memcmp") ||
                                         str_eqz(cn, "strcmp") || str_eqz(cn, "base_strcmp") ||
@@ -9236,6 +9343,7 @@ bool mlir_llvm_to_elf(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
     if (g_x64_times) g_x64_times->setup_ns += x64_clock() - t_setup;
 
     // emit reachable defined functions in module order
+    g_x64_abs64_jtabs = true;
     bool saw_entry = false;
     for (size_t i = 0; i < n_defs; i++) {
         if (!defs[i].visited) continue;
@@ -9291,6 +9399,7 @@ x64_done:
     g_x64_mb = MLIR_INVALID_HANDLE;
     g_x64_data_buf = NULL;
     g_x64_wasm_lifted = false;
+    g_x64_abs64_jtabs = false;
     return ok;
 }
 

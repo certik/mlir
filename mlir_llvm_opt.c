@@ -917,13 +917,15 @@ static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *ou
     if (name.size == 0) return false;
     if (name.size == 4 && memcmp(name.str, "main", 4) == 0) return false;
     // Never inline stdlib mem/str primitives: the x64 backend lowers direct calls to
-    // `rep movsb`/`rep stosb`/`repe cmpsb`/`repne scasb` (or unrolled 8/16-byte ops).
+    // fast overlapping/vectorized/rep sequences instead of byte-by-byte C loops.
     if ((name.size == 6 && (memcmp(name.str, "memcpy", 6) == 0 || memcmp(name.str, "memset", 6) == 0 ||
                             memcmp(name.str, "memcmp", 6) == 0 || memcmp(name.str, "strcmp", 6) == 0 ||
                             memcmp(name.str, "strlen", 6) == 0)) ||
+        (name.size == 7 && memcmp(name.str, "memmove", 7) == 0) ||
         (name.size == 11 && (memcmp(name.str, "base_memcpy", 11) == 0 || memcmp(name.str, "base_memset", 11) == 0 ||
                              memcmp(name.str, "base_memcmp", 11) == 0 || memcmp(name.str, "base_strcmp", 11) == 0 ||
-                             memcmp(name.str, "base_strlen", 11) == 0)))
+                             memcmp(name.str, "base_strlen", 11) == 0)) ||
+        (name.size == 12 && memcmp(name.str, "base_memmove", 12) == 0))
         return false;
     // Skip vararg functions.
     MLIR_AttributeHandle fta = MLIR_GetOpAttr(ctx, fn, MLIR_KEY_FUNCTION_TYPE);

@@ -33,7 +33,23 @@ void obj_add_reloc(ObjFunc *f, uint32_t off, uint32_t pcrel_from,
     r->pcrel_from = pcrel_from;
     r->sym_len = 0;
     r->to_data = to_data;
+    r->is_abs64 = false;
     r->sym = sym;
+    r->addend = addend;
+}
+
+void obj_add_reloc_abs64(ObjFunc *f, uint32_t off, int64_t addend) {
+    if (f->n_relocs == f->c_relocs) {
+        f->c_relocs = f->c_relocs ? f->c_relocs * 2 : 4;
+        f->relocs = (ObjReloc *)realloc(f->relocs, f->c_relocs * sizeof(ObjReloc));
+    }
+    ObjReloc *r = &f->relocs[f->n_relocs++];
+    r->off = off;
+    r->pcrel_from = 0;
+    r->sym_len = 0;
+    r->to_data = false;
+    r->is_abs64 = true;
+    r->sym = NULL;
     r->addend = addend;
 }
 
@@ -151,6 +167,12 @@ bool mlir_obj_to_elf(ObjModule *m, uint8_t **out_data, size_t *out_size) {
         ObjFunc *f = &m->funcs[i];
         for (size_t r = 0; r < f->n_relocs; r++) {
             ObjReloc *rl = &f->relocs[r];
+            if (rl->is_abs64) {
+                uint64_t val = f->va + (uint64_t)rl->addend;
+                uint8_t *p = f->code.data + rl->off;
+                memcpy(p, &val, 8);
+                continue;
+            }
             uint64_t target_va;
             if (rl->to_data) {
                 target_va = data_va + (uint64_t)rl->addend;
