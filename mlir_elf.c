@@ -152,6 +152,8 @@ bool mlir_obj_to_elf(ObjModule *m, uint8_t **out_data, size_t *out_size) {
     for (size_t k = 0; k < n; k++) {
         size_t fi = order[k];
         ObjFunc *f = &m->funcs[fi];
+        size_t falign = (f->code.len >= 4096) ? 64u : 16u;
+        cursor = align_up_sz((size_t)cursor, falign);
         f->va = ELF_BASE_VADDR + cursor;
         cursor += f->code.len;
         size_t nl = strlen(f->name);
@@ -242,9 +244,11 @@ bool mlir_obj_to_elf(ObjModule *m, uint8_t **out_data, size_t *out_size) {
     buf_le64(&img, total);        // p_memsz
     buf_le64(&img, ELF_PAGE);     // p_align
 
-    // Code, in layout order.
+    // Code, in layout order (16-byte aligned so function entries & internal 16B
+    // loop alignments land on true 16-byte virtual-address boundaries).
     for (size_t k = 0; k < n; k++) {
         ObjFunc *f = &m->funcs[order[k]];
+        buf_pad_to(&img, (size_t)(f->va - ELF_BASE_VADDR));
         buf_append(&img, f->code.data, f->code.len);
     }
     // Pad to data, then the initialized prefix of the data blob.
