@@ -3156,6 +3156,37 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                                 MLIR_RewriteVoidInlineI64(ctx, opk, OP_TYPE_X64_MOV_RR, (int64_t)nv);
                             }
                             changed = true;
+                            // If op0 is a single-use SSA spill store (bit 9) and no other
+                            // read of off0 follows in this block (e.g. const urem reloads a0),
+                            // op0 is now 100% dead -> NOP it!
+                            if (t0 == OP_TYPE_X64_STORE_RBP && ((v0 >> 9) & 1)) {
+                                bool has_other_read = false;
+                                int s2 = 0;
+                                for (size_t m = k + 1; m < n_ops && s2 < 16; m++) {
+                                    MLIR_OpHandle opm = MLIR_GetBlockOp(ctx, blk, m);
+                                    MLIR_OpType tm = MLIR_GetOpType(ctx, opm);
+                                    if (tm == OP_TYPE_X64_NOP) continue;
+                                    s2++;
+                                    if (tm == OP_TYPE_X64_LABEL || tm == OP_TYPE_X64_JMP ||
+                                        tm == OP_TYPE_X64_JCC || tm == OP_TYPE_X64_RET ||
+                                        tm == OP_TYPE_X64_JTAB_DISPATCH) break;
+                                    if (tm == OP_TYPE_X64_STORE_RBP || tm == OP_TYPE_X64_STORE_RBP_SIZED ||
+                                        tm == OP_TYPE_X64_STORE_RBP_XMM) {
+                                        int32_t offm = (int32_t)(uint32_t)((uint64_t)MLIR_GetOpInlineI64(ctx, opm) >> 32);
+                                        if (offm == off0) break;
+                                    }
+                                    if (tm == OP_TYPE_X64_LOAD_RBP || tm == OP_TYPE_X64_LOAD_RBP_SIZED ||
+                                        tm == OP_TYPE_X64_LOAD_RBP_XMM || tm == OP_TYPE_X64_ALU_RM_RBP ||
+                                        tm == OP_TYPE_X64_ADD_RBP_IMM || tm == OP_TYPE_X64_LEA_RBP) {
+                                        int32_t offm = (int32_t)(uint32_t)((uint64_t)MLIR_GetOpInlineI64(ctx, opm) >> 32);
+                                        if (offm == off0) { has_other_read = true; break; }
+                                    }
+                                }
+                                if (!has_other_read) {
+                                    MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                                    break;
+                                }
+                            }
                             if (rk == r0) break;
                             continue;
                         }
@@ -3876,6 +3907,50 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                     else
                         MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_MOV_RR,
                             (int64_t)r2 | ((int64_t)r1 << 4) | ((int64_t)w1 << 8));
+                    if ((v0 >> 9) & 1) {
+                        bool has_other_read = false;
+                        int s2 = 0;
+                        for (size_t m = j + 1; m < n_ops && s2 < 16; m++) {
+                            MLIR_OpHandle opm = MLIR_GetBlockOp(ctx, blk, m);
+                            MLIR_OpType tm = MLIR_GetOpType(ctx, opm);
+                            if (tm == OP_TYPE_X64_NOP) continue;
+                            s2++;
+                            if (tm == OP_TYPE_X64_LABEL || tm == OP_TYPE_X64_JMP ||
+                                tm == OP_TYPE_X64_JCC || tm == OP_TYPE_X64_RET ||
+                                tm == OP_TYPE_X64_JTAB_DISPATCH) break;
+                            if (tm == OP_TYPE_X64_STORE_RBP || tm == OP_TYPE_X64_STORE_RBP_SIZED ||
+                                tm == OP_TYPE_X64_STORE_RBP_XMM) {
+                                int32_t offm = (int32_t)(uint32_t)((uint64_t)MLIR_GetOpInlineI64(ctx, opm) >> 32);
+                                if (offm == off0) break;
+                            }
+                            if (tm == OP_TYPE_X64_LOAD_RBP || tm == OP_TYPE_X64_LOAD_RBP_SIZED ||
+                                tm == OP_TYPE_X64_LOAD_RBP_XMM || tm == OP_TYPE_X64_ALU_RM_RBP ||
+                                tm == OP_TYPE_X64_ADD_RBP_IMM || tm == OP_TYPE_X64_LEA_RBP) {
+                                int32_t offm = (int32_t)(uint32_t)((uint64_t)MLIR_GetOpInlineI64(ctx, opm) >> 32);
+                                if (offm == off0) { has_other_read = true; break; }
+                            }
+                        }
+                        if (!has_other_read)
+                            MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+            // 1b. Copy propagation into IMUL_RR:
+            //     mov r1, r0 (w0) ; imul dst, r1 (w1, r1 != dst, r1 dead) -> imul dst, r0
+            if (t0 == OP_TYPE_X64_MOV_RR && t1 == OP_TYPE_X64_IMUL_RR) {
+                uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
+                uint64_t v1 = (uint64_t)MLIR_GetOpInlineI64(ctx, op1);
+                uint8_t d0 = (uint8_t)(v0 & 15), s0 = (uint8_t)((v0 >> 4) & 15);
+                int w0 = (int)((v0 >> 8) & 1);
+                uint8_t d1 = (uint8_t)(v1 & 15), s1 = (uint8_t)((v1 >> 4) & 15);
+                int w1 = (int)((v1 >> 8) & 1);
+                if (d0 == s1 && d0 != d1 && (w0 >= w1) &&
+                    x64_reg_dead_after(ctx, blk, j + 1, n_ops, d0)) {
+                    MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                    MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_IMUL_RR,
+                        (int64_t)d1 | ((int64_t)s0 << 4) | ((int64_t)w1 << 8));
                     changed = true;
                     continue;
                 }
@@ -6134,6 +6209,17 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
             uint8_t reg = (uint8_t)(v & 15); int w = (int)((v >> 8) & 1);
             if ((v >> 12) & 1) {
                 rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 5, reg); // imul reg
+            } else if (g_x64_opt_level >= 2 && w == 1 && reg != RAX && reg != RDX) {
+                // BypassSlowDivision: when 0 <= dividend, divisor < 2^31, 32-bit
+                // unsigned `divl` (~12 cyc) is exact and 3-5x faster than 64-bit `idivq`.
+                mov_rr(F, RDX, RAX, 1);
+                alu_rr(F, 0x09, RDX, reg, 1); // or reg, %rdx
+                rex(F, 1, 0, 0, RDX); eb(F, 0xC1); modrm(F, 3, 5, RDX); eb(F, 31); // shr $31, %rdx
+                eb(F, 0x75); eb(F, (uint8_t)((reg >= 8 ? 3 : 2) + 2)); // jne .slow
+                rex(F, 0, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 6, reg); // divl reg32 (RDX==0)
+                eb(F, 0xEB); eb(F, 5); // jmp .done (skips 2-byte cqo + 3-byte idivq)
+                eb(F, 0x48); eb(F, 0x99); // cqo
+                rex(F, 1, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 7, reg); // idivq reg64
             } else {
                 if (w) eb(F, 0x48);
                 eb(F, 0x99);
@@ -6146,6 +6232,17 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
             uint8_t reg = (uint8_t)(v & 15); int w = (int)((v >> 8) & 1);
             if ((v >> 12) & 1) {
                 rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 4, reg); // mul reg
+            } else if (g_x64_opt_level >= 2 && w == 1 && reg != RAX && reg != RDX) {
+                // BypassSlowDivision: when (dividend | divisor) < 2^32, 32-bit
+                // `divl` (~12 cyc) is exact and 3-5x faster than 64-bit `divq`.
+                mov_rr(F, RDX, RAX, 1);
+                alu_rr(F, 0x09, RDX, reg, 1); // or reg, %rdx
+                rex(F, 1, 0, 0, RDX); eb(F, 0xC1); modrm(F, 3, 5, RDX); eb(F, 32); // shr $32, %rdx
+                eb(F, 0x75); eb(F, (uint8_t)((reg >= 8 ? 3 : 2) + 2)); // jne .slow
+                rex(F, 0, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 6, reg); // divl reg32 (RDX==0)
+                eb(F, 0xEB); eb(F, 5); // jmp .done (skips 2-byte xor edx,edx + 3-byte divq)
+                alu_rr(F, 0x31, RDX, RDX, 0); // xor %edx, %edx
+                rex(F, 1, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 6, reg); // divq reg64
             } else {
                 alu_rr(F, 0x31, RDX, RDX, 0);
                 rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 6, reg);

@@ -966,7 +966,14 @@ static void store_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
     if (val_in_reg(F, v, &rH)) { mov_rr(F, rH, reg, w); return; }
     int32_t slot;
     if (F->has_spill && sm_get_fast(&F->spill, v, &slot)) {
-        store_rbp(F, (slot + 1) * 8, reg, w);
+        int su = 0;
+        if (F->use_cnt && MLIR_GetValueKind(F->ctx, v) == MLIR_VALUE_OP_RESULT) {
+            uintptr_t idx = (uintptr_t)v - F->use_base;
+            if (idx < F->use_len && F->use_cnt[idx] == 1) su = 1;
+        }
+        x64_emit1(F, OP_TYPE_X64_STORE_RBP,
+                  (int64_t)reg | ((int64_t)w << 8) | ((int64_t)su << 9) |
+                  ((int64_t)(uint32_t)((slot + 1) * 8) << 32));
         return;
     }
     if (!vmap_get(&F->slots, v, &slot)) {
