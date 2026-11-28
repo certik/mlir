@@ -4888,6 +4888,10 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
     int32_t   *hv = (int32_t   *)malloc(hcap * sizeof(int32_t));
     size_t hmask = hcap - 1;
 
+    int32_t *fp_dblk = (int32_t *)malloc(n_fp * sizeof(int32_t));
+    int32_t *fp_ublk = (int32_t *)malloc(n_fp * sizeof(int32_t));
+    for (size_t k = 0; k < n_fp; k++) { fp_dblk[k] = -1; fp_ublk[k] = -1; }
+
     size_t fi = 0, ci = 0;
     int32_t pos = 1;
     for (size_t b = 0; b < nb; b++) {
@@ -4900,6 +4904,7 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
                 if (fp_bytes(ctx, v) > 0) {
                     fp_val[fi] = v; fp_hint[fi] = MLIR_INVALID_HANDLE;
                     fp_def[fi] = pos; fp_end[fi] = pos; fp_reg[fi] = -1;
+                    fp_dblk[fi] = (int32_t)b;
                     uintptr_t k = (uintptr_t)v;
                     size_t s = (k * 1099511628211ull) & hmask;
                     while (hk[s]) s = (s + 1) & hmask;
@@ -4925,6 +4930,7 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
                         fp_hint[fi] = MLIR_GetOpOperand(ctx, op, 0);
                     }
                     fp_def[fi] = pos; fp_end[fi] = pos; fp_reg[fi] = -1;
+                    fp_dblk[fi] = (int32_t)b;
                     uintptr_t k = (uintptr_t)r;
                     size_t s = (k * 1099511628211ull) & hmask;
                     while (hk[s]) s = (s + 1) & hmask;
@@ -4952,6 +4958,8 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
                 while (hk[s]) {
                     if (hk[s] == uv) {
                         int32_t idx = hv[s];
+                        if (fp_ublk[idx] == -1) fp_ublk[idx] = (int32_t)b;
+                        else if (fp_ublk[idx] != (int32_t)b) fp_ublk[idx] = -2;
                         if (opos < fp_def[idx]) fp_bad[idx] = 1;
                         else if (opos > fp_end[idx]) fp_end[idx] = opos;
                         break;
@@ -4970,6 +4978,8 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
                         while (hk[s]) {
                             if (hk[s] == uv) {
                                 int32_t idx = hv[s];
+                                if (fp_ublk[idx] == -1) fp_ublk[idx] = (int32_t)b;
+                                else if (fp_ublk[idx] != (int32_t)b) fp_ublk[idx] = -2;
                                 if (epos < fp_def[idx]) fp_bad[idx] = 1;
                                 else if (epos > fp_end[idx]) fp_end[idx] = epos;
                                 break;
@@ -5023,15 +5033,45 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
         if (!ext) break;
     }
 
-    // Exclude any FP value whose live interval spans a call.
+    // Exclude any FP value whose live interval spans a call (unless all uses are in a
+    // single direct-successor block with no call between def and use!).
     for (size_t k = 0; k < fi; k++) {
         if (fp_bad[k]) continue;
+        bool lin_cross = false;
         for (size_t c = 0; c < ci; c++) {
             if (fp_def[k] < call_pos[c] && call_pos[c] < fp_end[k]) {
-                fp_bad[k] = 1;
+                lin_cross = true;
                 break;
             }
         }
+        if (!lin_cross) continue;
+        // Rescue 1-hop direct-successor FP values (e.g. luaV_execute OP_DIV/OP_ADD
+        // tonumberns diamond where a cold metamethod call sits between def_blk and use_blk).
+        int32_t db = fp_dblk[k], ub = fp_ublk[k];
+        bool safe_1hop = false;
+        if (db >= 0 && ub >= 0 && db != ub && fp_end[k] <= blk_end[ub]) {
+            MLIR_BlockHandle dbk = MLIR_GetRegionBlock(ctx, reg, (size_t)db);
+            MLIR_BlockHandle ubk = MLIR_GetRegionBlock(ctx, reg, (size_t)ub);
+            MLIR_OpHandle dterm = MLIR_GetBlockTerminator(ctx, dbk);
+            bool is_succ = false;
+            if (dterm != MLIR_INVALID_HANDLE) {
+                size_t dns = MLIR_GetOpNumSuccessors(ctx, dterm);
+                for (size_t si = 0; si < dns; si++) {
+                    if (MLIR_GetOpSuccessor(ctx, dterm, si) == ubk) { is_succ = true; break; }
+                }
+            }
+            if (is_succ) {
+                safe_1hop = true;
+                for (size_t c = 0; c < ci; c++) {
+                    int32_t cp = call_pos[c];
+                    if ((cp > fp_def[k] && cp <= blk_end[db]) ||
+                        (cp >= blk_start[ub] && cp < fp_end[k])) {
+                        safe_1hop = false; break;
+                    }
+                }
+            }
+        }
+        if (!safe_1hop) fp_bad[k] = 1;
     }
 
     // Linear scan over xmm2..xmm15 (14 caller-saved registers).
@@ -5071,6 +5111,7 @@ static void x64_alloc_xmm(FnCtx *F, MLIR_RegionHandle reg, size_t nb) {
         }
     }
 
+    free(fp_dblk); free(fp_ublk);
     free(bhk); free(bhv);
     free(hk); free(hv);
     free(blk_start); free(blk_end); free(call_pos);
