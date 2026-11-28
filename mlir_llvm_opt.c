@@ -129,6 +129,57 @@ static bool licm_is_remat_const(MLIR_Context *ctx, MLIR_OpHandle op) {
     }
 }
 
+// Structural value equivalence (up to depth 3) for LICM accumulator promotion
+// when `g_pp` in preheader and hoisted `g_acc` have distinct but identical index
+// expressions (e.g. `gep(C, add(i*N, j))` before DomCSE merges the two adds).
+static bool licm_same_val(MLIR_Context *ctx, MLIR_ValueHandle a, MLIR_ValueHandle b, int depth) {
+    if (a == b) return true;
+    if (depth <= 0) return false;
+    MLIR_OpHandle oa = MLIR_GetValueDefiningOp(ctx, a);
+    MLIR_OpHandle ob = MLIR_GetValueDefiningOp(ctx, b);
+    if (oa == MLIR_INVALID_HANDLE || ob == MLIR_INVALID_HANDLE) return false;
+    MLIR_OpType ta = MLIR_GetOpType(ctx, oa);
+    if (ta != MLIR_GetOpType(ctx, ob)) return false;
+    if (MLIR_GetValueType(ctx, a) != MLIR_GetValueType(ctx, b)) return false;
+    if (ta == OP_TYPE_LLVM_MLIR_CONSTANT) {
+        MLIR_AttributeHandle va = MLIR_GetOpAttr(ctx, oa, MLIR_KEY_VALUE);
+        MLIR_AttributeHandle vb = MLIR_GetOpAttr(ctx, ob, MLIR_KEY_VALUE);
+        return va != MLIR_INVALID_HANDLE && vb != MLIR_INVALID_HANDLE &&
+               MLIR_GetAttributeInteger(ctx, va) == MLIR_GetAttributeInteger(ctx, vb);
+    }
+    if (ta != OP_TYPE_LLVM_ADD && ta != OP_TYPE_LLVM_SUB && ta != OP_TYPE_LLVM_MUL &&
+        ta != OP_TYPE_LLVM_SHL && ta != OP_TYPE_LLVM_LSHR && ta != OP_TYPE_LLVM_ASHR &&
+        ta != OP_TYPE_LLVM_AND && ta != OP_TYPE_LLVM_OR && ta != OP_TYPE_LLVM_XOR &&
+        ta != OP_TYPE_LLVM_SEXT && ta != OP_TYPE_LLVM_ZEXT && ta != OP_TYPE_LLVM_TRUNC &&
+        ta != OP_TYPE_LLVM_GEP)
+        return false;
+    size_t nop = MLIR_GetOpNumOperands(ctx, oa);
+    if (nop != MLIR_GetOpNumOperands(ctx, ob)) return false;
+    if (ta == OP_TYPE_LLVM_GEP) {
+        MLIR_AttributeHandle e1 = MLIR_GetOpAttr(ctx, oa, MLIR_KEY_ELEM_TYPE);
+        MLIR_AttributeHandle e2 = MLIR_GetOpAttr(ctx, ob, MLIR_KEY_ELEM_TYPE);
+        if (e1 == MLIR_INVALID_HANDLE || e2 == MLIR_INVALID_HANDLE ||
+            MLIR_GetAttributeTypeValue(ctx, e1) != MLIR_GetAttributeTypeValue(ctx, e2))
+            return false;
+        MLIR_AttributeHandle r1 = MLIR_GetOpAttr(ctx, oa, MLIR_KEY_RAW_CONSTANT_INDICES);
+        MLIR_AttributeHandle r2 = MLIR_GetOpAttr(ctx, ob, MLIR_KEY_RAW_CONSTANT_INDICES);
+        if (r1 != MLIR_INVALID_HANDLE && r2 != MLIR_INVALID_HANDLE) {
+            int32_t c1[16], c2[16];
+            size_t n1 = MLIR_GetAttributeDenseI32(ctx, r1, c1, 16);
+            size_t n2 = MLIR_GetAttributeDenseI32(ctx, r2, c2, 16);
+            if (n1 == 0 || n1 != n2) return false;
+            for (size_t k = 0; k < n1; k++) if (c1[k] != c2[k]) return false;
+        } else if (r1 != r2) {
+            return false;
+        }
+    }
+    for (size_t k = 0; k < nop; k++) {
+        if (!licm_same_val(ctx, MLIR_GetOpOperand(ctx, oa, k), MLIR_GetOpOperand(ctx, ob, k), depth - 1))
+            return false;
+    }
+    return true;
+}
+
 static void licm_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
     if (MLIR_GetOpNumRegions(ctx, fn) == 0) return;
     MLIR_RegionHandle reg = MLIR_GetOpRegion(ctx, fn, 0);
@@ -439,44 +490,7 @@ static void licm_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                         MLIR_OpType pot = MLIR_GetOpType(ctx, pop);
                                         if (pot == OP_TYPE_LLVM_STORE) {
                                             MLIR_ValueHandle pp = MLIR_GetOpOperand(ctx, pop, 1);
-                                            bool same_p = (pp == acc_ptr);
-                                            if (!same_p && g_acc != MLIR_INVALID_HANDLE &&
-                                                MLIR_GetOpType(ctx, g_acc) == OP_TYPE_LLVM_GEP) {
-                                                MLIR_OpHandle g_pp = MLIR_GetValueDefiningOp(ctx, pp);
-                                                if (g_pp != MLIR_INVALID_HANDLE &&
-                                                    MLIR_GetOpType(ctx, g_pp) == OP_TYPE_LLVM_GEP &&
-                                                    MLIR_GetOpNumOperands(ctx, g_pp) == MLIR_GetOpNumOperands(ctx, g_acc)) {
-                                                    same_p = true;
-                                                    for (size_t k = 0; k < MLIR_GetOpNumOperands(ctx, g_acc); k++) {
-                                                        if (MLIR_GetOpOperand(ctx, g_pp, k) != MLIR_GetOpOperand(ctx, g_acc, k)) {
-                                                            same_p = false; break;
-                                                        }
-                                                    }
-                                                    if (same_p) {
-                                                        MLIR_AttributeHandle e1 = MLIR_GetOpAttr(ctx, g_pp, MLIR_KEY_ELEM_TYPE);
-                                                        MLIR_AttributeHandle e2 = MLIR_GetOpAttr(ctx, g_acc, MLIR_KEY_ELEM_TYPE);
-                                                        if (e1 == MLIR_INVALID_HANDLE || e2 == MLIR_INVALID_HANDLE ||
-                                                            MLIR_GetAttributeTypeValue(ctx, e1) != MLIR_GetAttributeTypeValue(ctx, e2))
-                                                            same_p = false;
-                                                    }
-                                                    if (same_p) {
-                                                        MLIR_AttributeHandle r1 = MLIR_GetOpAttr(ctx, g_pp, MLIR_KEY_RAW_CONSTANT_INDICES);
-                                                        MLIR_AttributeHandle r2 = MLIR_GetOpAttr(ctx, g_acc, MLIR_KEY_RAW_CONSTANT_INDICES);
-                                                        if (r1 != MLIR_INVALID_HANDLE && r2 != MLIR_INVALID_HANDLE) {
-                                                            int32_t c1[16], c2[16];
-                                                            size_t n1 = MLIR_GetAttributeDenseI32(ctx, r1, c1, 16);
-                                                            size_t n2 = MLIR_GetAttributeDenseI32(ctx, r2, c2, 16);
-                                                            if (n1 == 0 || n1 != n2) same_p = false;
-                                                            else {
-                                                                for (size_t k = 0; k < n1; k++)
-                                                                    if (c1[k] != c2[k]) { same_p = false; break; }
-                                                            }
-                                                        } else if (r1 != r2) {
-                                                            same_p = false;
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            bool same_p = licm_same_val(ctx, pp, acc_ptr, 3);
                                             if (same_p &&
                                                 MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, pop, 0)) == acc_ty) {
                                                 pre_st = pop;
@@ -869,7 +883,18 @@ static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *ou
             if (t == OP_TYPE_LLVM_INTR_VASTART || t == OP_TYPE_LLVM_INTR_VAEND ||
                 t == OP_TYPE_LLVM_INTR_VACOPY || t == OP_TYPE_LLVM_UNREACHABLE)
                 return false;
-            if (t == OP_TYPE_LLVM_ALLOCA) has_alloca = true;
+            if (t == OP_TYPE_LLVM_ALLOCA) {
+                has_alloca = true;
+                // Don't inline callees with large aggregate stack buffers (e.g. sqlite3CorruptError's
+                // 600-byte log struct into moveToChild), which bloat hot callers' stack frames.
+                MLIR_AttributeHandle ea = MLIR_GetOpAttr(ctx, op, MLIR_KEY_ELEM_TYPE);
+                if (ea != MLIR_INVALID_HANDLE) {
+                    MLIR_TypeHandle ety = MLIR_GetAttributeTypeValue(ctx, ea);
+                    MLIR_TypeKind ek = MLIR_GetTypeKind(ctx, ety);
+                    if (ek == MLIR_TYPE_KIND_LLVM_STRUCT && MLIR_GetTypeLLVMStructNumFields(ctx, ety) > 4)
+                        return false;
+                }
+            }
             if (t == OP_TYPE_LLVM_CALL || t == OP_TYPE_FUNC_CALL) {
                 has_call = true;
                 string cn = opt_strip_at(opt_attr_str(ctx, op, MLIR_KEY_CALLEE));
@@ -2233,6 +2258,44 @@ static MLIR_ValueHandle cf_unwrap_bool_i1(MLIR_Context *ctx, MLIR_ValueHandle v)
     return MLIR_INVALID_HANDLE;
 }
 
+// Upper bound on bits that may be 1 in `v` (up to recursion depth `depth`).
+static uint64_t cf_known_mask(MLIR_Context *ctx, MLIR_ValueHandle v, uint32_t rw, int depth) {
+    uint64_t all = (rw >= 64) ? ~(uint64_t)0 : ((1ull << rw) - 1ull);
+    int64_t c = 0;
+    if (cf_get_int_const(ctx, v, &c, NULL)) return (uint64_t)cf_mask(c, rw);
+    if (depth <= 0) return all;
+    MLIR_OpHandle d = MLIR_GetValueDefiningOp(ctx, v);
+    if (d == MLIR_INVALID_HANDLE) return all;
+    MLIR_OpType dt = MLIR_GetOpType(ctx, d);
+    if (dt == OP_TYPE_LLVM_ZEXT) {
+        MLIR_TypeHandle sty = MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, d, 0));
+        if (MLIR_GetTypeKind(ctx, sty) == MLIR_TYPE_KIND_INTEGER) {
+            uint32_t sw = MLIR_GetTypeWidth(ctx, sty);
+            if (sw > 0 && sw < rw) return (1ull << sw) - 1ull;
+        }
+    } else if (dt == OP_TYPE_LLVM_AND && MLIR_GetOpNumOperands(ctx, d) == 2) {
+        return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) &
+               cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1);
+    } else if ((dt == OP_TYPE_LLVM_OR || dt == OP_TYPE_LLVM_XOR) && MLIR_GetOpNumOperands(ctx, d) == 2) {
+        return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) |
+               cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1);
+    } else if (dt == OP_TYPE_LLVM_LSHR && MLIR_GetOpNumOperands(ctx, d) == 2) {
+        int64_t sh = 0;
+        if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d, 1), &sh, NULL) && sh >= 0 && (uint32_t)sh < rw)
+            return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) >> (uint32_t)sh;
+    } else if (dt == OP_TYPE_LLVM_ASHR && MLIR_GetOpNumOperands(ctx, d) == 2) {
+        int64_t sh = 0;
+        if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d, 1), &sh, NULL) && sh >= 0 && (uint32_t)sh < rw) {
+            uint64_t m0 = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1);
+            if ((m0 & (1ull << (rw - 1))) == 0) return m0 >> (uint32_t)sh;
+        }
+    } else if (dt == OP_TYPE_LLVM_SELECT && MLIR_GetOpNumOperands(ctx, d) == 3) {
+        return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1) |
+               cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 2), rw, depth - 1);
+    }
+    return all;
+}
+
 static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
     if (MLIR_GetOpNumRegions(ctx, fn) == 0) return;
     MLIR_RegionHandle reg = MLIR_GetOpRegion(ctx, fn, 0);
@@ -2578,31 +2641,32 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         if (ot == OP_TYPE_LLVM_SUB || ot == OP_TYPE_LLVM_XOR) repl_zero = true;
                         else if (ot == OP_TYPE_LLVM_AND || ot == OP_TYPE_LLVM_OR) repl = a0;
                     }
-                    // Redundant mask elimination:
-                    //   and(zext(iW), C) / and(select(i1, 1, 0), C) -> a0 when C covers all low bits
-                    //   and(and(x, C1), C2) -> and(x, C1) when (C1 & C2) == C1
+                    // Redundant mask elimination & nested AND combining:
+                    //   and(x, C) -> x when all possibly-set bits of x are already inside C
+                    //   and(and(x, C1), C2) -> and(x, C1 & C2)
                     if (ot == OP_TYPE_LLVM_AND && k1 && rw > 0 && rw <= 64) {
                         uint64_t m1 = (uint64_t)cf_mask(c1, rw);
                         if ((m1 & 1ull) && cf_unwrap_bool_i1(ctx, a0) != MLIR_INVALID_HANDLE) {
                             repl = a0;
+                        } else if ((cf_known_mask(ctx, a0, rw, 3) & ~m1) == 0) {
+                            repl = a0;
                         } else {
                             MLIR_OpHandle d0 = MLIR_GetValueDefiningOp(ctx, a0);
-                            if (d0 != MLIR_INVALID_HANDLE) {
-                                MLIR_OpType d0t = MLIR_GetOpType(ctx, d0);
-                                if (d0t == OP_TYPE_LLVM_ZEXT) {
-                                    MLIR_TypeHandle sty = MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, d0, 0));
-                                    if (MLIR_GetTypeKind(ctx, sty) == MLIR_TYPE_KIND_INTEGER) {
-                                        uint32_t sw = MLIR_GetTypeWidth(ctx, sty);
-                                        if (sw > 0 && sw < rw) {
-                                            uint64_t sm = (1ull << sw) - 1ull;
-                                            if ((m1 & sm) == sm) repl = a0;
-                                        }
-                                    }
-                                } else if (d0t == OP_TYPE_LLVM_AND && MLIR_GetOpNumOperands(ctx, d0) == 2) {
-                                    int64_t ic = 0;
-                                    if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d0, 1), &ic, NULL)) {
-                                        uint64_t m0 = (uint64_t)cf_mask(ic, rw);
-                                        if ((m0 & m1) == m0) repl = a0;
+                            if (d0 != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, d0) == OP_TYPE_LLVM_AND &&
+                                MLIR_GetOpNumOperands(ctx, d0) == 2) {
+                                int64_t ic = 0;
+                                if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d0, 1), &ic, NULL)) {
+                                    uint64_t m0 = (uint64_t)cf_mask(ic, rw);
+                                    uint64_t comb = m0 & m1;
+                                    if (comb == m0) {
+                                        repl = a0;
+                                    } else {
+                                        MLIR_ValueHandle nc = cf_make_int_const(ctx, bk, i, rty, cf_mask((int64_t)comb, rw));
+                                        MLIR_SetOpOperand(ctx, op, 0, MLIR_GetOpOperand(ctx, d0, 0));
+                                        MLIR_SetOpOperand(ctx, op, 1, nc);
+                                        changed = true;
+                                        i += 2;
+                                        continue;
                                     }
                                 }
                             }
@@ -2618,6 +2682,18 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         if ((pred == 1 /*ne*/ && c1 == 0) || (pred == 0 /*eq*/ && c1 == 1)) {
                             MLIR_ValueHandle bv = cf_unwrap_bool_i1(ctx, a0);
                             if (bv != MLIR_INVALID_HANDLE) repl = bv;
+                        }
+                        if (repl == MLIR_INVALID_HANDLE && pred == 0 /*eq*/ && c1 == 1 &&
+                            w1 > 1 && w1 <= 64 && cf_known_mask(ctx, a0, w1, 2) <= 1ull) {
+                            // `icmp eq (0/1 val), 1` -> `icmp ne (0/1 val), 0` (enables `test; cmovne`!).
+                            MLIR_TypeHandle aty = MLIR_GetValueType(ctx, a0);
+                            MLIR_ValueHandle z = cf_make_int_const(ctx, bk, i, aty, 0);
+                            MLIR_SetOpOperand(ctx, op, 1, z);
+                            MLIR_SetOpAttr(ctx, op, MLIR_KEY_PREDICATE,
+                                           MLIR_CreateAttributeInteger(ctx, 1 /*ne*/, MLIR_CreateTypeInteger(ctx, 64, false)));
+                            changed = true;
+                            i += 2;
+                            continue;
                         }
                         // Impossible-constant block-arg folding:
                         // If `a0` is a block arg of `b_def > 0` whose incoming values
