@@ -1614,6 +1614,79 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         if (n_idx == 0) { fail(F, "getelementptr with no indices", (string){0}); return; }
         MLIR_ValueHandle base = MLIR_GetOpOperand(ctx, op, 0);
         int32_t aoff;
+        // Fast path: single dynamic index with stride 1/2/4/8 and non-alloca base -> 3-op LEA_SIB.
+        {
+            int dyn_pos = -1;
+            unsigned dyn_stride = 0;
+            bool simple_sib = !alloca_slot(F, base, &aoff);
+            MLIR_TypeHandle ct = elem_ty;
+            for (size_t i = 0; i < n_idx && simple_sib; i++) {
+                int32_t ci = cidx[i];
+                bool is_dyn = (ci == (int32_t)0x80000000);
+                unsigned st = 0;
+                if (i == 0) {
+                    if (ci == 0) continue;
+                    st = x64_type_size(ctx, elem_ty);
+                } else if (MLIR_GetTypeKind(ctx, ct) == MLIR_TYPE_KIND_LLVM_ARRAY) {
+                    MLIR_TypeHandle et = MLIR_GetTypeElement(ctx, ct);
+                    ct = et;
+                    if (ci == 0) continue;
+                    st = x64_type_size(ctx, et);
+                } else {
+                    simple_sib = false; break;
+                }
+                if (!is_dyn || dyn_pos >= 0 || !(st == 1 || st == 2 || st == 4 || st == 8)) {
+                    simple_sib = false; break;
+                }
+                dyn_pos = (int)i;
+                dyn_stride = st;
+            }
+            if (simple_sib && dyn_pos >= 0 && MLIR_GetOpNumOperands(ctx, op) >= 2) {
+                MLIR_ValueHandle idx_v = MLIR_GetOpOperand(ctx, op, 1);
+                int ib = int_bits(ctx, idx_v);
+                int sc = (dyn_stride == 1) ? 0 : (dyn_stride == 2) ? 1 : (dyn_stride == 4) ? 2 : 3;
+                uint8_t rD;
+                bool has_rD = val_in_reg(F, r, &rD);
+                uint8_t dst = has_rD ? rD : RAX;
+                uint8_t rb = val_reg_or_load(F, base, RAX, 1);
+                uint8_t ri = RCX;
+                bool use_reg_idx = (ib == 0 || ib > 32) && val_in_reg(F, idx_v, &ri) && ri != RSP;
+                if (!use_reg_idx) {
+                    ri = RCX;
+                    load_val_w(F, idx_v, RCX, (ib == 0 || ib > 32) ? 1 : 0);
+                    if (ib == 32 || ib == 16 || (ib && ib < 16)) {
+                        bool known_nonneg_i32 = false;
+                        if (ib == 32) {
+                            MLIR_OpHandle id = MLIR_GetValueDefiningOp(ctx, idx_v);
+                            if (id != MLIR_INVALID_HANDLE) {
+                                MLIR_OpType idt = MLIR_GetOpType(ctx, id);
+                                int64_t c = 0;
+                                if (idt == OP_TYPE_LLVM_AND &&
+                                    is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, id, 1)), &c) &&
+                                    c >= 0 && c <= 0x7fffffffll) {
+                                    known_nonneg_i32 = true;
+                                } else if (idt == OP_TYPE_LLVM_LSHR &&
+                                           is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, id, 1)), &c) &&
+                                           c >= 1 && c < 32) {
+                                    known_nonneg_i32 = true;
+                                } else if (idt == OP_TYPE_LLVM_ZEXT &&
+                                           int_bits(ctx, MLIR_GetOpOperand(ctx, id, 0)) < 32) {
+                                    known_nonneg_i32 = true;
+                                }
+                            }
+                        }
+                        if (!known_nonneg_i32) {
+                            int bits = (ib == 32) ? 32 : (ib == 16) ? 16 : 8;
+                            x64_emit1(F, OP_TYPE_X64_MOVSX, (int64_t)RCX | ((int64_t)RCX << 4) | ((int64_t)bits << 8));
+                        }
+                    }
+                }
+                x64_emit1(F, OP_TYPE_X64_LEA_SIB,
+                          (int64_t)dst | ((int64_t)rb << 4) | ((int64_t)ri << 8) | ((int64_t)sc << 12));
+                if (!has_rD) store_val_w(F, r, dst, 1);
+                return;
+            }
+        }
         if (alloca_slot(F, base, &aoff)) lea_rbp(F, RAX, aoff);
         else                             load_val_w(F, base, RAX, 1);  // running address (ptr = 64-bit)
         size_t op_idx = 1;                                 // next dynamic operand
@@ -3522,6 +3595,53 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                 }
             }
 
+            // 0u2. Fold `lea_sib(p, base, idx, sc, disp0) ; load_mem[_disp](d, p, nb, sgn, disp1)`
+            //      -> `load_mem_sib(d, base, idx, sc, nb, sgn, disp0+disp1)` (when `p == d` or `p` dead),
+            //      and `lea_sib(p, base, idx, sc, disp0) ; store_mem[_disp](p, val, nb, disp1)`
+            //      -> `store_mem_sib(base, idx, val, sc, nb, disp0+disp1)` (when `val != p` and `p` dead).
+            if (t0 == OP_TYPE_X64_LEA_SIB &&
+                (t1 == OP_TYPE_X64_LOAD_MEM || t1 == OP_TYPE_X64_LOAD_MEM_DISP ||
+                 t1 == OP_TYPE_X64_STORE_MEM || t1 == OP_TYPE_X64_STORE_MEM_DISP)) {
+                uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
+                uint8_t p0 = (uint8_t)(v0 & 15), base0 = (uint8_t)((v0 >> 4) & 15), idx0 = (uint8_t)((v0 >> 8) & 15);
+                int sc0 = (int)((v0 >> 12) & 3), is32_0 = (int)((v0 >> 14) & 1);
+                int64_t disp0 = (int64_t)(int32_t)(uint32_t)(v0 >> 32);
+                if (!is32_0 && idx0 != RSP) {
+                    uint64_t v1 = (uint64_t)MLIR_GetOpInlineI64(ctx, op1);
+                    if (t1 == OP_TYPE_X64_LOAD_MEM || t1 == OP_TYPE_X64_LOAD_MEM_DISP) {
+                        uint8_t d1 = (uint8_t)(v1 & 15), b1 = (uint8_t)((v1 >> 4) & 15);
+                        int nb1 = (int)((v1 >> 8) & 15), sgn1 = (int)((v1 >> 12) & 1);
+                        int64_t disp1 = (t1 == OP_TYPE_X64_LOAD_MEM_DISP) ? (int64_t)(int32_t)(uint32_t)(v1 >> 32) : 0;
+                        int64_t sum = disp0 + disp1;
+                        if (b1 == p0 && sum >= -2147483648ll && sum <= 2147483647ll &&
+                            (p0 == d1 || x64_reg_dead_after(ctx, blk, j + 1, n_ops, p0))) {
+                            uint64_t nv = (uint64_t)d1 | ((uint64_t)base0 << 4) | ((uint64_t)idx0 << 8) |
+                                          ((uint64_t)sc0 << 12) | ((uint64_t)nb1 << 16) | ((uint64_t)sgn1 << 20) |
+                                          ((uint64_t)(uint32_t)(int32_t)sum << 32);
+                            MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                            MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_LOAD_MEM_SIB, (int64_t)nv);
+                            changed = true;
+                            continue;
+                        }
+                    } else {
+                        uint8_t b1 = (uint8_t)(v1 & 15), val1 = (uint8_t)((v1 >> 4) & 15);
+                        int nb1 = (int)((v1 >> 8) & 15);
+                        int64_t disp1 = (t1 == OP_TYPE_X64_STORE_MEM_DISP) ? (int64_t)(int32_t)(uint32_t)(v1 >> 32) : 0;
+                        int64_t sum = disp0 + disp1;
+                        if (b1 == p0 && val1 != p0 && sum >= -2147483648ll && sum <= 2147483647ll &&
+                            x64_reg_dead_after(ctx, blk, j + 1, n_ops, p0)) {
+                            uint64_t nv = (uint64_t)base0 | ((uint64_t)idx0 << 4) | ((uint64_t)val1 << 8) |
+                                          ((uint64_t)sc0 << 12) | ((uint64_t)nb1 << 16) |
+                                          ((uint64_t)(uint32_t)(int32_t)sum << 32);
+                            MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                            MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_STORE_MEM_SIB, (int64_t)nv);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // 0v. Fold `load_mem[_disp](d, base, nb=1/2, sx=0) ; shl $24/$16, d(32) ; sar $24/$16, d(32)`
             //     -> `load_mem[_disp](d, base, nb=1/2, sx=1)` (e.g. sqlite3VdbeSerialGet signed byte load!).
             if ((t0 == OP_TYPE_X64_LOAD_MEM || t0 == OP_TYPE_X64_LOAD_MEM_DISP) &&
@@ -3759,21 +3879,32 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                 }
             }
 
-            // 0i. Redundant `and $0xff` / `and $0xffff` after zero-extending 1B/2B load:
-            //     load_mem*(d, ..., nb=1/2, sgn=0) ; and d, (0xff / 0xffff) (flags dead) -> nop
+            // 0i. Redundant `and $0xff` / `and $0xffff` after 1B/2B load:
+            //     load_mem*(d, ..., nb=1/2, sgn=0/1) ; and d, (0xff / 0xffff) (flags dead)
+            //     -> clear sgn (if set, turning movsbq/movswq into movzbq/movzwq) & nop `and`.
             if ((t0 == OP_TYPE_X64_LOAD_MEM || t0 == OP_TYPE_X64_LOAD_MEM_DISP || t0 == OP_TYPE_X64_LOAD_MEM_SIB) &&
-                t1 == OP_TYPE_X64_ALU_RI) {
+                (t1 == OP_TYPE_X64_ALU_RI || t1 == OP_TYPE_X64_AND_EAX_IMM)) {
                 uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
-                uint64_t v1 = (uint64_t)MLIR_GetOpInlineI64(ctx, op1);
                 uint8_t d0 = (uint8_t)(v0 & 15);
                 int nb  = (t0 == OP_TYPE_X64_LOAD_MEM_SIB) ? (int)((v0 >> 16) & 15) : (int)((v0 >> 8) & 15);
-                int sgn = (t0 == OP_TYPE_X64_LOAD_MEM_SIB) ? (int)((v0 >> 20) & 1)  : (int)((v0 >> 12) & 1);
-                uint8_t rm1 = (uint8_t)(v1 & 15);
-                int ext1 = (int)((v1 >> 4) & 7);
-                int32_t imm1 = (int32_t)(uint32_t)(v1 >> 32);
-                if (!sgn && rm1 == d0 && ext1 == 4 &&
+                int sgn_sh = (t0 == OP_TYPE_X64_LOAD_MEM_SIB) ? 20 : 12;
+                int sgn = (int)((v0 >> sgn_sh) & 1);
+                uint8_t rm1; int ext1; int32_t imm1;
+                if (t1 == OP_TYPE_X64_AND_EAX_IMM) {
+                    rm1 = RAX; ext1 = 4; imm1 = (int32_t)MLIR_GetOpInlineI64(ctx, op1);
+                } else {
+                    uint64_t v1 = (uint64_t)MLIR_GetOpInlineI64(ctx, op1);
+                    rm1 = (uint8_t)(v1 & 15);
+                    ext1 = (int)((v1 >> 4) & 7);
+                    imm1 = (int32_t)(uint32_t)(v1 >> 32);
+                }
+                if (rm1 == d0 && ext1 == 4 &&
                     ((nb == 1 && imm1 == 0xff) || (nb == 2 && imm1 == 0xffff)) &&
                     x64_flags_dead_after(ctx, blk, j + 1, n_ops)) {
+                    if (sgn) {
+                        v0 &= ~(1ull << sgn_sh);
+                        MLIR_RewriteVoidInlineI64(ctx, op0, t0, (int64_t)v0);
+                    }
                     MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_NOP, 0);
                     changed = true;
                     continue;
@@ -3965,33 +4096,6 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                     MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
                     MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_IMUL_RR,
                         (int64_t)d1 | ((int64_t)s0 << 4) | ((int64_t)w1 << 8));
-                    changed = true;
-                    continue;
-                }
-            }
-            // 1c. Redundant zero-extension mask elimination:
-            //     movzbq [mem], r ; and r, 0xff -> nop `and`
-            //     movzwq [mem], r ; and r, 0xffff -> nop `and`
-            if ((t0 == OP_TYPE_X64_LOAD_MEM || t0 == OP_TYPE_X64_LOAD_MEM_DISP ||
-                 t0 == OP_TYPE_X64_LOAD_MEM_SIB) && t1 == OP_TYPE_X64_ALU_RI) {
-                uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
-                uint64_t v1 = (uint64_t)MLIR_GetOpInlineI64(ctx, op1);
-                uint8_t d0 = (uint8_t)(v0 & 15);
-                int sz0 = 0; bool sx0 = false;
-                if (t0 == OP_TYPE_X64_LOAD_MEM_SIB) {
-                    sz0 = (int)((v0 >> 14) & 15);
-                    sx0 = ((v0 >> 18) & 1) != 0;
-                } else {
-                    sz0 = (int)((v0 >> 8) & 15);
-                    sx0 = ((v0 >> 12) & 1) != 0;
-                }
-                uint8_t d1 = (uint8_t)(v1 & 15);
-                int ext1 = (int)((v1 >> 4) & 7);
-                int32_t imm1 = (int32_t)(uint32_t)(v1 >> 32);
-                if (!sx0 && d0 == d1 && ext1 == 4 /*and*/ &&
-                    ((sz0 == 1 && imm1 == 0xff) || (sz0 == 2 && imm1 == 0xffff)) &&
-                    x64_flags_dead_after(ctx, blk, j + 1, n_ops)) {
-                    MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_NOP, 0);
                     changed = true;
                     continue;
                 }
@@ -5970,14 +6074,17 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
             if (jtab_reg < 0 && (!has_stack_ops || (F->use_rsp_frame && !F->has_vastart))) {
                 bool has_loop_lbl = false;
                 for (size_t li = 0; li < need; li++) if (g_lbl_loop[li]) { has_loop_lbl = true; break; }
-                size_t n_jdisp = 0;
-                for (size_t oi = 0; oi < n_ops && !has_loop_lbl; oi++) {
-                    if (MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, oi)) == OP_TYPE_X64_JTAB_DISPATCH) {
+                size_t n_jdisp = 0, n_rets = 0;
+                for (size_t oi = 0; oi < n_ops; oi++) {
+                    MLIR_OpType oty = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, oi));
+                    if (oty == OP_TYPE_X64_JTAB_DISPATCH) {
                         n_jdisp++;
                         if (n_jdisp >= 2) has_loop_lbl = true;
+                    } else if (oty == OP_TYPE_X64_RET) {
+                        n_rets++;
                     }
                 }
-                if (has_loop_lbl) {
+                if (has_loop_lbl && (!has_stack_ops || n_rets <= 2)) {
                     static const uint8_t cs_cands[5] = { R14, R15, R13, R12, RBX };
                     for (int c = 0; c < 5; c++) {
                         if ((fn_regs & (1u << cs_cands[c])) == 0) {
