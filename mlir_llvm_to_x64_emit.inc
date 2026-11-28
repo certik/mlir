@@ -4320,11 +4320,13 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                                    t0 == OP_TYPE_X64_ALU_RM_SIB || t0 == OP_TYPE_X64_LEA_SIB);
                 bool is_xmm  = (t0 == OP_TYPE_X64_LOAD_MEM_XMM_SIB || t0 == OP_TYPE_X64_STORE_MEM_XMM_SIB);
                 uint8_t base = base_in_hi ? (uint8_t)((v0 >> 4) & 15) : (uint8_t)(v0 & 15);
+                uint8_t idx0 = base_in_hi ? (uint8_t)((v0 >> 8) & 15) : (uint8_t)((v0 >> 4) & 15);
                 bool clobbers_base = ((t0 == OP_TYPE_X64_LOAD_MEM_SIB || t0 == OP_TYPE_X64_LEA_SIB) && (uint8_t)(v0 & 15) == base) ||
                                      (t0 == OP_TYPE_X64_ALU_RM_SIB && (uint8_t)(v0 & 15) == base &&
                                       (uint8_t)((v0 >> 20) & 0xff) != 0x39 && (uint8_t)((v0 >> 20) & 0xff) != 0x3B);
                 bool base_is_val = (t0 == OP_TYPE_X64_STORE_MEM_SIB && (uint8_t)((v0 >> 8) & 15) == base) ||
-                                   (t0 == OP_TYPE_X64_ALU_RM_SIB && (uint8_t)(v0 & 15) == base);
+                                   (t0 == OP_TYPE_X64_ALU_RM_SIB && (uint8_t)(v0 & 15) == base) ||
+                                   (base == idx0);
                 bool base_dead = clobbers_base || x64_reg_dead_after(ctx, blk, i + 1, n_ops, base);
                 if (base_dead && !base_is_val) {
                     uint16_t clob = 0;
