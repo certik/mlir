@@ -1758,9 +1758,14 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         }
         if (n_spilled > 0) {
             size_t nb_w = (n_blocks + 63u) / 64u;
-            uint64_t *reg_blks = (uint64_t *)calloc((size_t)T->npool * nb_w, sizeof(uint64_t));
-            uint64_t *v_blks   = (uint64_t *)malloc(nb_w * sizeof(uint64_t));
-            uint32_t *sp_list  = (uint32_t *)malloc(n_spilled * sizeof(uint32_t));
+            uint64_t *reg_blks      = (uint64_t *)calloc((size_t)T->npool * nb_w, sizeof(uint64_t));
+            uint64_t *reg_glob_blks = (uint64_t *)calloc((size_t)T->npool * nb_w, sizeof(uint64_t));
+            uint64_t *v_blks        = (uint64_t *)malloc(nb_w * sizeof(uint64_t));
+            uint32_t *sp_list       = (uint32_t *)malloc(n_spilled * sizeof(uint32_t));
+            int32_t  *b_reg_head    = (int32_t  *)malloc((size_t)T->npool * sizeof(int32_t));
+            int32_t  *b_val_next    = (int32_t  *)malloc(nv_sz * sizeof(int32_t));
+            for (int pk = 0; pk < T->npool; pk++) b_reg_head[pk] = -1;
+            for (uint32_t vi = 0; vi < nv; vi++) b_val_next[vi] = -1;
             // Build predecessor CSR from succ_off / succ_idx so block-arg defs
             // conservatively occupy their predecessor blocks (edge-copy safety).
             uint32_t *pred_off = (uint32_t *)calloc(n_blocks + 1u, sizeof(uint32_t));
@@ -1793,21 +1798,33 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     sp_list[sp_n++] = vi;
                     continue;
                 }
-                uint64_t *rb = reg_blks + (size_t)pk * nb_w;
+                uint64_t *rb  = reg_blks      + (size_t)pk * nb_w;
+                uint64_t *rgb = reg_glob_blks + (size_t)pk * nb_w;
                 uint32_t db = def_blk[vi];
                 a64_bs_set(rb, db);
-                if (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE) {
-                    for (uint32_t pe = pred_off[db]; pe < pred_off[db + 1]; pe++)
-                        a64_bs_set(rb, pred_idx[pe]);
+                bool is_ba = (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE);
+                if (is_ba) {
+                    a64_bs_set(rgb, db);
+                    for (uint32_t pe = pred_off[db]; pe < pred_off[db + 1]; pe++) {
+                        a64_bs_set(rb,  pred_idx[pe]);
+                        a64_bs_set(rgb, pred_idx[pe]);
+                    }
                 }
                 uint32_t g = glob_id[vi];
                 if (g != UINT32_MAX) {
+                    a64_bs_set(rgb, db);
                     size_t gw = g >> 6;
                     uint64_t gbit = 1ull << (g & 63u);
                     for (size_t b = 0; b < n_blocks; b++) {
-                        if ((live_in[b * bw_g + gw] & gbit) || (live_out[b * bw_g + gw] & gbit))
-                            a64_bs_set(rb, (uint32_t)b);
+                        if ((live_in[b * bw_g + gw] & gbit) || (live_out[b * bw_g + gw] & gbit)) {
+                            a64_bs_set(rb,  (uint32_t)b);
+                            a64_bs_set(rgb, (uint32_t)b);
+                        }
                     }
+                } else if (!is_ba) {
+                    // Track pure block-local values in per-reg list for exact sub-block rescue.
+                    b_val_next[vi] = b_reg_head[pk];
+                    b_reg_head[pk] = (int32_t)vi;
                 }
             }
 
@@ -1869,27 +1886,47 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     masks[nmasks++] = callee_mask;
                     if (allow_cs_fallback) masks[nmasks++] = caller_mask;
                 }
+                bool vi_is_ba = (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE);
+                bool vi_pure_local = (g == UINT32_MAX && !vi_is_ba);
                 for (int mi = 0; mi < nmasks && chosen < 0; mi++) {
                     uint32_t m = masks[mi];
                     while (m) {
                         uint32_t pk = ra_ctz64((uint64_t)m);
                         m &= m - 1u;
-                        const uint64_t *rb = reg_blks + (size_t)pk * nb_w;
+                        const uint64_t *rb  = reg_blks      + (size_t)pk * nb_w;
+                        const uint64_t *rgb = reg_glob_blks + (size_t)pk * nb_w;
                         bool disj = true;
                         for (size_t w = 0; w < nb_w; w++) {
                             if (rb[w] & v_blks[w]) { disj = false; break; }
+                        }
+                        if (!disj && vi_pure_local && !(rgb[db >> 6] & (1ull << (db & 63u)))) {
+                            // Exact sub-block interference check against block-local values in `pk` in block `db`.
+                            disj = true;
+                            uint32_t vfp = first_pos[vi], vlu = last_use[vi];
+                            for (int32_t u = b_reg_head[pk]; u >= 0; u = b_val_next[u]) {
+                                if (def_blk[u] != db) continue;
+                                if (!(last_use[u] < vfp || vlu < first_pos[u])) { disj = false; break; }
+                            }
                         }
                         if (disj) { chosen = (int8_t)pk; break; }
                     }
                 }
                 if (chosen >= 0) {
                     home_pk[vi] = chosen;
-                    uint64_t *rb = reg_blks + (size_t)chosen * nb_w;
+                    uint64_t *rb  = reg_blks      + (size_t)chosen * nb_w;
+                    uint64_t *rgb = reg_glob_blks + (size_t)chosen * nb_w;
                     for (size_t w = 0; w < nb_w; w++) rb[w] |= v_blks[w];
+                    if (vi_pure_local) {
+                        b_val_next[vi] = b_reg_head[chosen];
+                        b_reg_head[chosen] = (int32_t)vi;
+                    } else {
+                        for (size_t w = 0; w < nb_w; w++) rgb[w] |= v_blks[w];
+                    }
                 }
             }
 
-            free(pred_idx); free(pred_off); free(sp_list); free(v_blks); free(reg_blks);
+            free(b_val_next); free(b_reg_head); free(pred_idx); free(pred_off);
+            free(sp_list); free(v_blks); free(reg_glob_blks); free(reg_blks);
         }
     }
 
