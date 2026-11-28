@@ -3424,7 +3424,7 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 }
             }
         }
-        if (factor == 0 && !masked_iv && n_body <= 20 && hna <= 4) {
+        if (factor == 0 && !masked_iv && n_body <= 28 && hna <= 4) {
             bool ok_rt = false;
             if ((pred == 2 || pred == 6) && has_const_init && init_c == 0 &&
                 has_const_step && step_c == 1 && iv_w >= 32) {
@@ -3968,6 +3968,127 @@ static void iv_sr_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 break; // one SR per loop to keep register pressure clean
             }
             break;
+        }
+
+        // Invariant-offset GEP base hoisting:
+        //   gep(base, [sext|zext](add(inv, var))) where `base` and `inv` are loop-invariant
+        //   -> hoist `base2 = gep(base, [sext|zext](inv))` into `pre_blk`, replace with
+        //      `gep(base2, [sext|zext](var))`! Eliminates `add` + index remat in 2D matrix
+        //      loops (CoreMark `matrix_mul_matrix`, `matrix_mul_matrix_bitextract`, `matmul`).
+        bno = MLIR_GetBlockNumOps(ctx, bblk);
+        for (size_t i = 0; i + 1 < bno; i++) {
+            MLIR_OpHandle gop = MLIR_GetBlockOp(ctx, bblk, i);
+            if (MLIR_GetOpType(ctx, gop) != OP_TYPE_LLVM_GEP) continue;
+            if (MLIR_GetOpNumOperands(ctx, gop) != 2 || MLIR_GetOpNumResults(ctx, gop) != 1) continue;
+            MLIR_AttributeHandle ria = MLIR_GetOpAttr(ctx, gop, MLIR_KEY_RAW_CONSTANT_INDICES);
+            MLIR_AttributeHandle eta = MLIR_GetOpAttr(ctx, gop, MLIR_KEY_ELEM_TYPE);
+            if (!ria || !eta) continue;
+            int32_t cidx[4];
+            if (MLIR_GetAttributeDenseI32(ctx, ria, cidx, 4) != 1 || cidx[0] != (int32_t)0x80000000) continue;
+
+            MLIR_ValueHandle base_v = MLIR_GetOpOperand(ctx, gop, 0);
+            MLIR_ValueHandle idx_v  = MLIR_GetOpOperand(ctx, gop, 1);
+            // Check `base_v` is loop-invariant (not defined in hblk or bblk).
+            bool base_inv = true;
+            MLIR_OpHandle bdef = MLIR_GetValueDefiningOp(ctx, base_v);
+            if (bdef == MLIR_INVALID_HANDLE) {
+                for (size_t ha = 0; ha < hna; ha++)
+                    if (MLIR_GetBlockArg(ctx, hblk, ha) == base_v) { base_inv = false; break; }
+            } else {
+                for (size_t k = 0; k < hno && base_inv; k++)
+                    if (MLIR_GetBlockOp(ctx, hblk, k) == bdef) base_inv = false;
+                for (size_t k = 0; k < bno && base_inv; k++)
+                    if (MLIR_GetBlockOp(ctx, bblk, k) == bdef) base_inv = false;
+            }
+            if (!base_inv) continue;
+
+            // Unwrap optional sext/zext around `add(a0, a1)`.
+            MLIR_OpType cast_ty = (MLIR_OpType)0;
+            MLIR_TypeHandle idx_ty = MLIR_GetValueType(ctx, idx_v);
+            MLIR_ValueHandle add_v = idx_v;
+            MLIR_OpHandle adef = MLIR_GetValueDefiningOp(ctx, add_v);
+            if (adef != MLIR_INVALID_HANDLE &&
+                (MLIR_GetOpType(ctx, adef) == OP_TYPE_LLVM_SEXT ||
+                 MLIR_GetOpType(ctx, adef) == OP_TYPE_LLVM_ZEXT)) {
+                cast_ty = MLIR_GetOpType(ctx, adef);
+                add_v = MLIR_GetOpOperand(ctx, adef, 0);
+                adef = MLIR_GetValueDefiningOp(ctx, add_v);
+            }
+            if (adef == MLIR_INVALID_HANDLE || MLIR_GetOpType(ctx, adef) != OP_TYPE_LLVM_ADD) continue;
+            // Require `adef` to be in `bblk`.
+            bool adef_in_b = false;
+            for (size_t k = 0; k < bno; k++)
+                if (MLIR_GetBlockOp(ctx, bblk, k) == adef) { adef_in_b = true; break; }
+            if (!adef_in_b) continue;
+
+            MLIR_ValueHandle o0 = MLIR_GetOpOperand(ctx, adef, 0);
+            MLIR_ValueHandle o1 = MLIR_GetOpOperand(ctx, adef, 1);
+            // Determine which operand is loop-invariant (non-const) and which is varying.
+            MLIR_ValueHandle inv_o = MLIR_INVALID_HANDLE, var_o = MLIR_INVALID_HANDLE;
+            for (int side = 0; side < 2; side++) {
+                MLIR_ValueHandle cand = (side == 0) ? o0 : o1;
+                MLIR_ValueHandle other = (side == 0) ? o1 : o0;
+                int64_t cc = 0;
+                if (cf_get_int_const(ctx, cand, &cc, NULL)) continue;
+                bool c_inv = true;
+                MLIR_OpHandle cdef = MLIR_GetValueDefiningOp(ctx, cand);
+                if (cdef == MLIR_INVALID_HANDLE) {
+                    for (size_t ha = 0; ha < hna; ha++)
+                        if (MLIR_GetBlockArg(ctx, hblk, ha) == cand) { c_inv = false; break; }
+                } else {
+                    for (size_t k = 0; k < hno && c_inv; k++)
+                        if (MLIR_GetBlockOp(ctx, hblk, k) == cdef) c_inv = false;
+                    for (size_t k = 0; k < bno && c_inv; k++)
+                        if (MLIR_GetBlockOp(ctx, bblk, k) == cdef) c_inv = false;
+                }
+                if (c_inv) { inv_o = cand; var_o = other; break; }
+            }
+            if (inv_o == MLIR_INVALID_HANDLE) continue;
+            // Only hoist if `var_o` is a block arg of `hblk` (direct IV!).
+            bool var_is_barg = false;
+            for (size_t ha = 0; ha < hna; ha++)
+                if (MLIR_GetBlockArg(ctx, hblk, ha) == var_o) { var_is_barg = true; break; }
+            if (!var_is_barg) continue;
+
+            // Emit `inv_idx = [cast](inv_o)` and `base2 = gep(base_v, inv_idx)` in `pre_blk`.
+            size_t p_ins = MLIR_GetBlockNumOps(ctx, pre_blk) - 1;
+            MLIR_ValueHandle inv_idx = inv_o;
+            if (cast_ty != (MLIR_OpType)0) {
+                MLIR_OpSpec csp; memset(&csp, 0, sizeof(csp));
+                csp.type = cast_ty; csp.operands = &inv_o; csp.n_operands = 1;
+                csp.result_types = &idx_ty; csp.n_results = 1;
+                MLIR_OpHandle cop = MLIR_CreateOpFromSpec(ctx, &csp);
+                MLIR_InsertBlockOpAtIndex(ctx, pre_blk, cop, p_ins++);
+                inv_idx = MLIR_GetOpResult(ctx, cop, 0);
+            }
+            MLIR_TypeHandle ptr_ty = MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, gop, 0));
+            MLIR_ValueHandle gops[2] = { base_v, inv_idx };
+            MLIR_NamedAttr gattrs[2] = {
+                MLIR_Named(MLIR_KEY_ELEM_TYPE, eta),
+                MLIR_Named(MLIR_KEY_RAW_CONSTANT_INDICES, ria)
+            };
+            MLIR_OpSpec gsp; memset(&gsp, 0, sizeof(gsp));
+            gsp.type = OP_TYPE_LLVM_GEP; gsp.operands = gops; gsp.n_operands = 2;
+            gsp.result_types = &ptr_ty; gsp.n_results = 1;
+            gsp.attrs = gattrs; gsp.n_attrs = 2;
+            MLIR_OpHandle pre_gep = MLIR_CreateOpFromSpec(ctx, &gsp);
+            MLIR_InsertBlockOpAtIndex(ctx, pre_blk, pre_gep, p_ins);
+            MLIR_ValueHandle base2 = MLIR_GetOpResult(ctx, pre_gep, 0);
+
+            // Emit `var_idx = [cast](var_o)` in `bblk` before `gop` and update `gop` operands!
+            MLIR_ValueHandle var_idx = var_o;
+            if (cast_ty != (MLIR_OpType)0) {
+                MLIR_OpSpec csp; memset(&csp, 0, sizeof(csp));
+                csp.type = cast_ty; csp.operands = &var_o; csp.n_operands = 1;
+                csp.result_types = &idx_ty; csp.n_results = 1;
+                MLIR_OpHandle cop = MLIR_CreateOpFromSpec(ctx, &csp);
+                MLIR_InsertBlockOpAtIndex(ctx, bblk, cop, i);
+                i++;
+                bno = MLIR_GetBlockNumOps(ctx, bblk);
+                var_idx = MLIR_GetOpResult(ctx, cop, 0);
+            }
+            MLIR_SetOpOperand(ctx, gop, 0, base2);
+            MLIR_SetOpOperand(ctx, gop, 1, var_idx);
         }
     }
 
