@@ -1489,6 +1489,44 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             }
         }
     }
+    // --- 3d. Two-address ALU coalescing hints (e.g. `j1 = add(j0, i)` where `j0` dies at `j1`). ---
+    if (hint_src) {
+        uint32_t die_delta = halfopen ? 1u : 0u;
+        for (size_t b = 0; b < n_blocks; b++) {
+            MLIR_BlockHandle bk = blk_h[b];
+            size_t no = MLIR_GetBlockNumOps(ctx, bk);
+            for (size_t oi = 0; oi < no; oi++) {
+                MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, oi);
+                MLIR_OpType ot = MLIR_GetOpType(ctx, op);
+                bool is_2addr = (ot == OP_TYPE_LLVM_ADD || ot == OP_TYPE_LLVM_SUB ||
+                                 ot == OP_TYPE_LLVM_AND || ot == OP_TYPE_LLVM_OR ||
+                                 ot == OP_TYPE_LLVM_XOR || ot == OP_TYPE_LLVM_MUL ||
+                                 ot == OP_TYPE_LLVM_SHL || ot == OP_TYPE_LLVM_LSHR ||
+                                 ot == OP_TYPE_LLVM_ASHR);
+                if (!is_2addr || MLIR_GetOpNumResults(ctx, op) != 1 || MLIR_GetOpNumOperands(ctx, op) != 2)
+                    continue;
+                uint32_t vD;
+                if (!RA_VMAP_GET(MLIR_GetOpResult(ctx, op, 0), &vD)) continue;
+                if (hint_src[vD] >= 0) continue;
+                MLIR_ValueHandle oh0 = MLIR_GetOpOperand(ctx, op, 0);
+                MLIR_ValueHandle oh1 = MLIR_GetOpOperand(ctx, op, 1);
+                bool is_comm = (ot == OP_TYPE_LLVM_ADD || ot == OP_TYPE_LLVM_AND ||
+                                ot == OP_TYPE_LLVM_OR  || ot == OP_TYPE_LLVM_XOR ||
+                                ot == OP_TYPE_LLVM_MUL);
+                uint32_t v0 = 0, v1 = 0;
+                bool ok0 = RA_VMAP_GET(oh0, &v0) && last_use[v0] + die_delta == first_pos[vD];
+                bool ok1 = is_comm && RA_VMAP_GET(oh1, &v1) && last_use[v1] + die_delta == first_pos[vD];
+                bool ba0 = ok0 && (MLIR_GetValueDefiningOp(ctx, oh0) == MLIR_INVALID_HANDLE);
+                bool ba1 = ok1 && (MLIR_GetValueDefiningOp(ctx, oh1) == MLIR_INVALID_HANDLE);
+                // Prefer a dying non-block-arg operand (immune to 4.0c phi recoloring)
+                // before falling back to a dying block arg.
+                if (ok0 && !ba0) { hint_src[vD] = (int32_t)v0; has_hints = true; }
+                else if (ok1 && !ba1) { hint_src[vD] = (int32_t)v1; has_hints = true; }
+                else if (ok0) { hint_src[vD] = (int32_t)v0; has_hints = true; }
+                else if (ok1) { hint_src[vD] = (int32_t)v1; has_hints = true; }
+            }
+        }
+    }
 
     // --- 4. Linear scan over the pool, loop-weighted eviction. ---
     uint32_t *order = (uint32_t *)ra_bump(mbuf, &moff, nv_sz * sizeof(uint32_t));
@@ -1598,6 +1636,12 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         uint32_t avail = (~(busy_mask | hole_busy_mask)) & (callee_only ? callee_mask : pool_mask);
         if (avail) {
             uint32_t found = ra_ctz64((uint64_t)avail);
+            if (has_hints && hint_src[vi] >= 0) {
+                int8_t hpk = home_pk[hint_src[vi]];
+                if (hpk >= 0 && (avail & (1u << (uint32_t)hpk)) &&
+                    (callee_only || hpk < T->ncaller || n_calls_tot == 0))
+                    found = (uint32_t)hpk;
+            }
             busy_mask |= (1u << found);
             act_vi[nact] = vi; act_end[nact] = lu; act_pk[nact] = (uint8_t)found; nact++;
             home_pk[vi] = (int8_t)found;
@@ -2447,6 +2491,11 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     sl_heap_pop(sl_end, sl_slot, &n_sact);
                 }
                 if (home_pk[vi] >= 0) continue;           // register-homed: no slot
+                // Skip spill slots for dead 0-use non-entry block args (e.g. widened IVs)
+                // so x64 edge-copy emission drops dead stores to them completely.
+                if (last_use[vi] <= fp && def_blk[vi] > 0 &&
+                    MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE)
+                    continue;
                 uint32_t slot;
                 if (coal_slot && coal_slot[vi] >= 0) {
                     slot = (uint32_t)coal_slot[vi];

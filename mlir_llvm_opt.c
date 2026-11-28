@@ -3093,6 +3093,23 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         if ((pred == 1 /*ne*/ && c1 == 0) || (pred == 0 /*eq*/ && c1 == 1)) {
                             MLIR_ValueHandle bv = cf_unwrap_bool_i1(ctx, a0);
                             if (bv != MLIR_INVALID_HANDLE) repl = bv;
+                        } else if ((pred == 0 /*eq*/ && c1 == 0) || (pred == 1 /*ne*/ && c1 == 1)) {
+                            MLIR_ValueHandle bv = cf_unwrap_bool_i1(ctx, a0);
+                            MLIR_OpHandle bop = (bv != MLIR_INVALID_HANDLE) ? MLIR_GetValueDefiningOp(ctx, bv) : MLIR_INVALID_HANDLE;
+                            if (bop != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, bop) == OP_TYPE_LLVM_ICMP) {
+                                MLIR_AttributeHandle bpa = MLIR_GetOpAttr(ctx, bop, MLIR_KEY_PREDICATE);
+                                int64_t bpred = bpa ? MLIR_GetAttributeInteger(ctx, bpa) : -1;
+                                static const int64_t inv_pred[10] = { 1, 0, 5, 4, 3, 2, 9, 8, 7, 6 };
+                                if (bpred >= 0 && bpred < 10) {
+                                    MLIR_SetOpOperand(ctx, op, 0, MLIR_GetOpOperand(ctx, bop, 0));
+                                    MLIR_SetOpOperand(ctx, op, 1, MLIR_GetOpOperand(ctx, bop, 1));
+                                    MLIR_SetOpAttr(ctx, op, MLIR_KEY_PREDICATE,
+                                                   MLIR_CreateAttributeInteger(ctx, inv_pred[bpred], MLIR_CreateTypeInteger(ctx, 64, false)));
+                                    changed = true;
+                                    i++;
+                                    continue;
+                                }
+                            }
                         }
                         if (repl == MLIR_INVALID_HANDLE && pred == 0 /*eq*/ && c1 == 1 &&
                             w1 > 1 && w1 <= 64 && cf_known_mask(ctx, a0, w1, 2) <= 1ull) {
