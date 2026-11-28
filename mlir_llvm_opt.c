@@ -1605,7 +1605,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
 
         uint32_t *call_cnt = (uint32_t *)calloc(nc, sizeof(uint32_t));
         bool any_few = false;
-        for (size_t i = 0; i < nc; i++) if (cands[i].only_few_calls) { any_few = true; break; }
+        for (size_t i = 0; i < nc; i++) if (cands[i].only_few_calls || cands[i].only_devirt) { any_few = true; break; }
         if (any_few) {
             for (size_t fi = 0; fi < n_fns; fi++) {
                 MLIR_OpHandle fn = MLIR_GetBlockOp(ctx, mb, fi);
@@ -1767,7 +1767,11 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                                 passes_fnptr = true; break;
                             }
                         }
-                        if (!passes_fnptr) continue;
+                        bool few_internal = (!is_large_caller && round >= 2 &&
+                                             found->has_loop && caller_has_loop &&
+                                             found->n_ops <= 110 && call_cnt[found - cands] <= 2u &&
+                                             MLIR_GetOpAttr(ctx, found->fn, MLIR_KEY_LLVM_LINKAGE) != MLIR_INVALID_HANDLE);
+                        if (!passes_fnptr && !few_internal) continue;
                     }
                     if (inl_inline_call(ctx, creg, bk, i, op, found->fn)) {
                         caller_ops += found->n_ops;
