@@ -4902,9 +4902,10 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             MLIR_OpHandle add64 = MLIR_CreateOpFromSpec(ctx, &asp);
             MLIR_InsertBlockOpAtIndex(ctx, latch_blk, add64, l_ins + 1);
             {
+                MLIR_ValueHandle dead_zero = cf_make_int_const(ctx, latch_blk, l_ins, iv_ty, 0);
                 MLIR_ValueHandle new_bargs[8];
                 for (size_t ha = 0; ha < hna; ha++)
-                    new_bargs[ha] = (ha == a) ? iv : MLIR_GetOpSuccessorOperand(ctx, bterm, 0, ha);
+                    new_bargs[ha] = (ha == a) ? dead_zero : MLIR_GetOpSuccessorOperand(ctx, bterm, 0, ha);
                 new_bargs[hna] = MLIR_GetOpResult(ctx, add64, 0);
                 MLIR_SetOpSuccessorOperands(ctx, bterm, 0, new_bargs, hna + 1);
             }

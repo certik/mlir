@@ -1741,7 +1741,51 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                     emit_parallel_arg_moves(F, op, 0, 3);    // RDI=dst, RSI=src, RDX=n
                     mov_rr(F, RAX, RDI, 1);                  // return original dst
                     mov_rr(F, RCX, RDX, 1);                  // count = n
+                    int lbl_rep = F->x64_next_label++;
+                    int lbl_lt8 = F->x64_next_label++;
+                    int lbl_lt4 = F->x64_next_label++;
+                    int lbl_dn  = F->x64_next_label++;
+                    alu_ri(F, 7 /*cmp*/, RCX, 16, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_A | ((int64_t)lbl_rep << 32));
+                    alu_ri(F, 7 /*cmp*/, RCX, 8, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)lbl_lt8 << 32));
+                    // 8..16 bytes: two overlapping 8-byte loads+stores (avoids ~25-cycle rep movsb startup)
+                    load_mem(F, R11, RSI, 8, false);
+                    alu_rr(F, 0x01 /*add*/, RSI, RCX, 1);
+                    load_mem_disp(F, RDX, RSI, 8, false, -8);
+                    store_mem(F, RDI, R11, 8);
+                    alu_rr(F, 0x01 /*add*/, RDI, RCX, 1);
+                    store_mem_disp(F, RDI, RDX, 8, -8);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_lt8);
+                    alu_ri(F, 7 /*cmp*/, RCX, 4, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)lbl_lt4 << 32));
+                    // 4..7 bytes: two overlapping 4-byte loads+stores
+                    load_mem(F, R11, RSI, 4, false);
+                    alu_rr(F, 0x01 /*add*/, RSI, RCX, 1);
+                    load_mem_disp(F, RDX, RSI, 4, false, -4);
+                    store_mem(F, RDI, R11, 4);
+                    alu_rr(F, 0x01 /*add*/, RDI, RCX, 1);
+                    store_mem_disp(F, RDI, RDX, 4, -4);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_lt4);
+                    alu_rr(F, 0x85 /*test*/, RCX, RCX, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_dn << 32));
+                    // 1..3 bytes
+                    load_mem(F, R11, RSI, 1, false);
+                    store_mem(F, RDI, R11, 1);
+                    alu_ri(F, 7 /*cmp*/, RCX, 1, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_dn << 32));
+                    load_mem_disp(F, R11, RSI, 1, false, 1);
+                    store_mem_disp(F, RDI, R11, 1, 1);
+                    alu_ri(F, 7 /*cmp*/, RCX, 2, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_dn << 32));
+                    load_mem_disp(F, R11, RSI, 1, false, 2);
+                    store_mem_disp(F, RDI, R11, 1, 2);
+                    x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_dn);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_rep);
                     x64_emit0(F, OP_TYPE_X64_REP_MOVSB);
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_dn);
                     X64_RESTORE_CALL_SAVES();
                     if (MLIR_GetOpNumResults(ctx, op) == 1)
                         store_val(F, MLIR_GetOpResult(ctx, op, 0), RAX);
@@ -1782,14 +1826,34 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                     emit_parallel_arg_moves(F, op, 0, 3);    // RDI=a, RSI=b, RDX=n
                     mov_ri(F, RAX, 0, 0);
                     mov_rr(F, RCX, RDX, 1);
+                    int lbl_qw   = F->x64_next_label++;
+                    int lbl_byte = F->x64_next_label++;
+                    int lbl_blp  = F->x64_next_label++;
                     int lbl_done = F->x64_next_label++;
-                    alu_rr(F, 0x85, RCX, RCX, 1);            // test rcx, rcx
+                    alu_ri(F, 7 /*cmp*/, RCX, 8, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)lbl_byte << 32));
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_qw);
+                    load_mem(F, R11, RDI, 8, false);
+                    load_mem(F, RDX, RSI, 8, false);
+                    alu_rr(F, 0x39 /*cmp*/, R11, RDX, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_NE | ((int64_t)lbl_blp << 32));
+                    alu_ri(F, 0 /*add*/, RDI, 8, 1);
+                    alu_ri(F, 0 /*add*/, RSI, 8, 1);
+                    alu_ri(F, 5 /*sub*/, RCX, 8, 1);
+                    alu_ri(F, 7 /*cmp*/, RCX, 8, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_AE | ((int64_t)lbl_qw << 32));
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_byte);
+                    alu_rr(F, 0x85 /*test*/, RCX, RCX, 1);
                     x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_done << 32));
-                    x64_emit0(F, OP_TYPE_X64_REPE_CMPSB);
-                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_done << 32));
-                    load_mem_disp(F, RAX, RDI, 1, false, -1);
-                    load_mem_disp(F, RCX, RSI, 1, false, -1);
-                    alu_rr(F, 0x29, RAX, RCX, 0);            // sub eax, ecx
+                    x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_blp);
+                    load_mem(F, RAX, RDI, 1, false);
+                    load_mem(F, R11, RSI, 1, false);
+                    alu_rr(F, 0x29 /*sub*/, RAX, R11, 0);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_NE | ((int64_t)lbl_done << 32));
+                    alu_ri(F, 0 /*add*/, RDI, 1, 1);
+                    alu_ri(F, 0 /*add*/, RSI, 1, 1);
+                    alu_ri(F, 5 /*sub*/, RCX, 1, 1);
+                    x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_NE | ((int64_t)lbl_blp << 32));
                     x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_done);
                     X64_RESTORE_CALL_SAVES();
                     if (MLIR_GetOpNumResults(ctx, op) == 1)
@@ -1822,12 +1886,31 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
             if (g_x64_opt_level >= 2 && !F->wasm_lifted && no == 1 &&
                 (str_eqz(callee, "strlen") || str_eqz(callee, "base_strlen"))) {
                 emit_parallel_arg_moves(F, op, 0, 1);        // RDI=s
-                mov_ri(F, RCX, -1, 1);
-                mov_ri(F, RAX, 0, 0);
-                x64_emit0(F, OP_TYPE_X64_REPNE_SCASB);
-                // len = (~rcx) - 1 = (-rcx) - 2  ->  mov rax, -2; sub rax, rcx
-                mov_ri(F, RAX, -2, 1);
-                alu_rr(F, 0x29 /*sub*/, RAX, RCX, 1);
+                mov_rr(F, RAX, RDI, 1);
+                int lbl_lp = F->x64_next_label++;
+                int lbl_d1 = F->x64_next_label++;
+                int lbl_d2 = F->x64_next_label++;
+                int lbl_d3 = F->x64_next_label++;
+                int lbl_dn = F->x64_next_label++;
+                x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_lp);
+                x64_emit1(F, OP_TYPE_X64_CMP_MEM_DISP_IMM, (int64_t)RAX | (1ll << 4) | (0ll << 8));
+                x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_dn << 32));
+                x64_emit1(F, OP_TYPE_X64_CMP_MEM_DISP_IMM, (int64_t)RAX | (1ll << 4) | (0ll << 8) | (1ll << 32));
+                x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_d1 << 32));
+                x64_emit1(F, OP_TYPE_X64_CMP_MEM_DISP_IMM, (int64_t)RAX | (1ll << 4) | (0ll << 8) | (2ll << 32));
+                x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_d2 << 32));
+                x64_emit1(F, OP_TYPE_X64_CMP_MEM_DISP_IMM, (int64_t)RAX | (1ll << 4) | (0ll << 8) | (3ll << 32));
+                x64_emit1(F, OP_TYPE_X64_JCC, (int64_t)CC_E | ((int64_t)lbl_d3 << 32));
+                alu_ri(F, 0 /*add*/, RAX, 4, 1);
+                x64_emit1(F, OP_TYPE_X64_JMP, (int64_t)lbl_lp);
+                x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_d3);
+                alu_ri(F, 0 /*add*/, RAX, 1, 1);
+                x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_d2);
+                alu_ri(F, 0 /*add*/, RAX, 1, 1);
+                x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_d1);
+                alu_ri(F, 0 /*add*/, RAX, 1, 1);
+                x64_emit1(F, OP_TYPE_X64_LABEL, (int64_t)lbl_dn);
+                alu_rr(F, 0x29 /*sub*/, RAX, RDI, 1);
                 X64_RESTORE_CALL_SAVES();
                 if (MLIR_GetOpNumResults(ctx, op) == 1)
                     store_val(F, MLIR_GetOpResult(ctx, op, 0), RAX);
