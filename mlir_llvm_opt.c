@@ -2258,42 +2258,61 @@ static MLIR_ValueHandle cf_unwrap_bool_i1(MLIR_Context *ctx, MLIR_ValueHandle v)
     return MLIR_INVALID_HANDLE;
 }
 
-// Upper bound on bits that may be 1 in `v` (up to recursion depth `depth`).
+// Upper bound on bits that may be 1 in `v` (memoized per-pass so deep unrolled
+// chains like CoreMark's 16-bit crcu16 resolve in O(N) time with no depth cliff).
+#define CF_KM_SZ 512u
+static MLIR_ValueHandle g_cf_km_k[CF_KM_SZ];
+static uint64_t         g_cf_km_v[CF_KM_SZ];
+static uint32_t         g_cf_km_gen[CF_KM_SZ];
+static uint32_t         g_cf_km_cur_gen = 1;
+
 static uint64_t cf_known_mask(MLIR_Context *ctx, MLIR_ValueHandle v, uint32_t rw, int depth) {
     uint64_t all = (rw >= 64) ? ~(uint64_t)0 : ((1ull << rw) - 1ull);
     int64_t c = 0;
     if (cf_get_int_const(ctx, v, &c, NULL)) return (uint64_t)cf_mask(c, rw);
     if (depth <= 0) return all;
+    size_t slot = (((uintptr_t)v * 11400714819323198485ull) >> 55) & (CF_KM_SZ - 1u);
+    if (g_cf_km_gen[slot] == g_cf_km_cur_gen && g_cf_km_k[slot] == v)
+        return g_cf_km_v[slot] & all;
+    // Mark in-progress as `all` to guard against any cycle in CFG.
+    g_cf_km_gen[slot] = g_cf_km_cur_gen;
+    g_cf_km_k[slot] = v;
+    g_cf_km_v[slot] = all;
+    uint64_t res = all;
     MLIR_OpHandle d = MLIR_GetValueDefiningOp(ctx, v);
-    if (d == MLIR_INVALID_HANDLE) return all;
-    MLIR_OpType dt = MLIR_GetOpType(ctx, d);
-    if (dt == OP_TYPE_LLVM_ZEXT) {
-        MLIR_TypeHandle sty = MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, d, 0));
-        if (MLIR_GetTypeKind(ctx, sty) == MLIR_TYPE_KIND_INTEGER) {
-            uint32_t sw = MLIR_GetTypeWidth(ctx, sty);
-            if (sw > 0 && sw < rw) return (1ull << sw) - 1ull;
+    if (d != MLIR_INVALID_HANDLE) {
+        MLIR_OpType dt = MLIR_GetOpType(ctx, d);
+        if (dt == OP_TYPE_LLVM_ZEXT) {
+            MLIR_TypeHandle sty = MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, d, 0));
+            if (MLIR_GetTypeKind(ctx, sty) == MLIR_TYPE_KIND_INTEGER) {
+                uint32_t sw = MLIR_GetTypeWidth(ctx, sty);
+                if (sw > 0 && sw < rw) res = (1ull << sw) - 1ull;
+            }
+        } else if (dt == OP_TYPE_LLVM_AND && MLIR_GetOpNumOperands(ctx, d) == 2) {
+            res = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) &
+                  cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1);
+        } else if ((dt == OP_TYPE_LLVM_OR || dt == OP_TYPE_LLVM_XOR) && MLIR_GetOpNumOperands(ctx, d) == 2) {
+            res = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) |
+                  cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1);
+        } else if (dt == OP_TYPE_LLVM_LSHR && MLIR_GetOpNumOperands(ctx, d) == 2) {
+            int64_t sh = 0;
+            if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d, 1), &sh, NULL) && sh >= 0 && (uint32_t)sh < rw)
+                res = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) >> (uint32_t)sh;
+        } else if (dt == OP_TYPE_LLVM_ASHR && MLIR_GetOpNumOperands(ctx, d) == 2) {
+            int64_t sh = 0;
+            if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d, 1), &sh, NULL) && sh >= 0 && (uint32_t)sh < rw) {
+                uint64_t m0 = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1);
+                if ((m0 & (1ull << (rw - 1))) == 0) res = m0 >> (uint32_t)sh;
+            }
+        } else if (dt == OP_TYPE_LLVM_SELECT && MLIR_GetOpNumOperands(ctx, d) == 3) {
+            res = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1) |
+                  cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 2), rw, depth - 1);
         }
-    } else if (dt == OP_TYPE_LLVM_AND && MLIR_GetOpNumOperands(ctx, d) == 2) {
-        return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) &
-               cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1);
-    } else if ((dt == OP_TYPE_LLVM_OR || dt == OP_TYPE_LLVM_XOR) && MLIR_GetOpNumOperands(ctx, d) == 2) {
-        return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) |
-               cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1);
-    } else if (dt == OP_TYPE_LLVM_LSHR && MLIR_GetOpNumOperands(ctx, d) == 2) {
-        int64_t sh = 0;
-        if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d, 1), &sh, NULL) && sh >= 0 && (uint32_t)sh < rw)
-            return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1) >> (uint32_t)sh;
-    } else if (dt == OP_TYPE_LLVM_ASHR && MLIR_GetOpNumOperands(ctx, d) == 2) {
-        int64_t sh = 0;
-        if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d, 1), &sh, NULL) && sh >= 0 && (uint32_t)sh < rw) {
-            uint64_t m0 = cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 0), rw, depth - 1);
-            if ((m0 & (1ull << (rw - 1))) == 0) return m0 >> (uint32_t)sh;
-        }
-    } else if (dt == OP_TYPE_LLVM_SELECT && MLIR_GetOpNumOperands(ctx, d) == 3) {
-        return cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 1), rw, depth - 1) |
-               cf_known_mask(ctx, MLIR_GetOpOperand(ctx, d, 2), rw, depth - 1);
     }
-    return all;
+    g_cf_km_gen[slot] = g_cf_km_cur_gen;
+    g_cf_km_k[slot] = v;
+    g_cf_km_v[slot] = res;
+    return res & all;
 }
 
 static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
@@ -2302,6 +2321,8 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
     size_t nb = MLIR_GetRegionNumBlocks(ctx, reg);
     for (int round = 0; round < 4; round++) {
         bool changed = false;
+        g_cf_km_cur_gen++;
+        if (g_cf_km_cur_gen == 0) { memset(g_cf_km_gen, 0, sizeof(g_cf_km_gen)); g_cf_km_cur_gen = 1; }
         for (size_t b = 0; b < nb; b++) {
             MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, reg, b);
             size_t i = 0;
@@ -2529,6 +2550,75 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         MLIR_DetachOp(ctx, op);
                         changed = true; continue;
                     }
+                    // Collapse nested same-condition select chain:
+                    //   s1 = select(c, xor(x, K1), x)
+                    //   sh = ashr/lshr(s1, shc)   (where x is non-negative if ashr)
+                    //   select(c, or(sh, K2), sh) ->
+                    //     sx = ashr/lshr(x, shc)
+                    //     select(c, xor(sx, (K1 >> shc) | K2), sx)  [when (sx & K2) == 0]
+                    // Collapses 2 cmovs + 2 tests + or into 1 cmov + 1 test + xor (CoreMark crcu16!).
+                    MLIR_OpHandle dt = MLIR_GetValueDefiningOp(ctx, vt);
+                    MLIR_OpHandle df = MLIR_GetValueDefiningOp(ctx, vf);
+                    if (dt != MLIR_INVALID_HANDLE && df != MLIR_INVALID_HANDLE &&
+                        MLIR_GetOpType(ctx, dt) == OP_TYPE_LLVM_OR &&
+                        MLIR_GetOpOperand(ctx, dt, 0) == vf &&
+                        (MLIR_GetOpType(ctx, df) == OP_TYPE_LLVM_ASHR || MLIR_GetOpType(ctx, df) == OP_TYPE_LLVM_LSHR)) {
+                        int64_t k2 = 0, shc = 0;
+                        uint32_t rw_s = MLIR_GetTypeWidth(ctx, rty);
+                        if (rw_s > 0 && rw_s <= 64 &&
+                            cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, dt, 1), &k2, NULL) &&
+                            cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, df, 1), &shc, NULL) &&
+                            shc > 0 && (uint32_t)shc < rw_s) {
+                            MLIR_OpHandle s1 = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, df, 0));
+                            if (s1 != MLIR_INVALID_HANDLE &&
+                                MLIR_GetOpType(ctx, s1) == OP_TYPE_LLVM_SELECT &&
+                                MLIR_GetOpOperand(ctx, s1, 0) == vc) {
+                                MLIR_ValueHandle s1t = MLIR_GetOpOperand(ctx, s1, 1);
+                                MLIR_ValueHandle s1f = MLIR_GetOpOperand(ctx, s1, 2);
+                                MLIR_OpHandle xop = MLIR_GetValueDefiningOp(ctx, s1t);
+                                int64_t k1 = 0;
+                                if (xop != MLIR_INVALID_HANDLE &&
+                                    MLIR_GetOpType(ctx, xop) == OP_TYPE_LLVM_XOR &&
+                                    MLIR_GetOpOperand(ctx, xop, 0) == s1f &&
+                                    cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, xop, 1), &k1, NULL)) {
+                                    uint64_t xm = cf_known_mask(ctx, s1f, rw_s, 64);
+                                    uint64_t uk1 = (uint64_t)cf_mask(k1, rw_s);
+                                    uint64_t uk2 = (uint64_t)cf_mask(k2, rw_s);
+                                    uint64_t sign_bit = 1ull << (rw_s - 1);
+                                    bool shift_ok = (MLIR_GetOpType(ctx, df) == OP_TYPE_LLVM_LSHR) ||
+                                                    (((xm | uk1) & sign_bit) == 0);
+                                    uint64_t sxm = xm >> (uint32_t)shc;
+                                    uint64_t k1s = uk1 >> (uint32_t)shc;
+                                    if (shift_ok && (sxm & uk2) == 0 && (k1s & uk2) == 0) {
+                                        size_t ins = i;
+                                        MLIR_ValueHandle sh_ops[2] = { s1f, MLIR_GetOpOperand(ctx, df, 1) };
+                                        MLIR_OpSpec sh_sp; memset(&sh_sp, 0, sizeof(sh_sp));
+                                        sh_sp.type = MLIR_GetOpType(ctx, df);
+                                        sh_sp.operands = sh_ops; sh_sp.n_operands = 2;
+                                        sh_sp.result_types = &rty; sh_sp.n_results = 1;
+                                        MLIR_OpHandle sx = MLIR_CreateOpFromSpec(ctx, &sh_sp);
+                                        MLIR_InsertBlockOpAtIndex(ctx, bk, sx, ins++);
+                                        MLIR_ValueHandle sxv = MLIR_GetOpResult(ctx, sx, 0);
+
+                                        MLIR_ValueHandle kc = cf_make_int_const(ctx, bk, ins++, rty, cf_mask((int64_t)(k1s | uk2), rw_s));
+                                        MLIR_ValueHandle xr_ops[2] = { sxv, kc };
+                                        MLIR_OpSpec xr_sp; memset(&xr_sp, 0, sizeof(xr_sp));
+                                        xr_sp.type = OP_TYPE_LLVM_XOR;
+                                        xr_sp.operands = xr_ops; xr_sp.n_operands = 2;
+                                        xr_sp.result_types = &rty; xr_sp.n_results = 1;
+                                        MLIR_OpHandle xrn = MLIR_CreateOpFromSpec(ctx, &xr_sp);
+                                        MLIR_InsertBlockOpAtIndex(ctx, bk, xrn, ins++);
+
+                                        MLIR_SetOpOperand(ctx, op, 1, MLIR_GetOpResult(ctx, xrn, 0));
+                                        MLIR_SetOpOperand(ctx, op, 2, sxv);
+                                        changed = true;
+                                        i = ins + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     i++; continue;
                 }
 
@@ -2648,7 +2738,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         uint64_t m1 = (uint64_t)cf_mask(c1, rw);
                         if ((m1 & 1ull) && cf_unwrap_bool_i1(ctx, a0) != MLIR_INVALID_HANDLE) {
                             repl = a0;
-                        } else if ((cf_known_mask(ctx, a0, rw, 3) & ~m1) == 0) {
+                        } else if ((cf_known_mask(ctx, a0, rw, 64) & ~m1) == 0) {
                             repl = a0;
                         } else {
                             MLIR_OpHandle d0 = MLIR_GetValueDefiningOp(ctx, a0);
@@ -2669,6 +2759,39 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                         continue;
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Factor common bitmask out of XOR: `xor(and(x, C), and(y, C))` -> `and(xor(x, y), C)`
+                    // (saves 1 `and` + 1 `mov` per bit in CoreMark `crcu16`).
+                    if (ot == OP_TYPE_LLVM_XOR && !k0 && !k1 && rw > 0 && rw <= 64) {
+                        MLIR_OpHandle d0 = MLIR_GetValueDefiningOp(ctx, a0);
+                        MLIR_OpHandle d1 = MLIR_GetValueDefiningOp(ctx, a1);
+                        if (d0 != MLIR_INVALID_HANDLE && d1 != MLIR_INVALID_HANDLE &&
+                            MLIR_GetOpType(ctx, d0) == OP_TYPE_LLVM_AND &&
+                            MLIR_GetOpType(ctx, d1) == OP_TYPE_LLVM_AND) {
+                            int64_t m0 = 0, m1 = 0;
+                            if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d0, 1), &m0, NULL) &&
+                                cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, d1, 1), &m1, NULL) &&
+                                cf_mask(m0, rw) == cf_mask(m1, rw)) {
+                                MLIR_ValueHandle xops[2] = { MLIR_GetOpOperand(ctx, d0, 0), MLIR_GetOpOperand(ctx, d1, 0) };
+                                MLIR_OpSpec xsp; memset(&xsp, 0, sizeof(xsp));
+                                xsp.type = OP_TYPE_LLVM_XOR; xsp.operands = xops; xsp.n_operands = 2;
+                                xsp.result_types = &rty; xsp.n_results = 1;
+                                MLIR_OpHandle xop = MLIR_CreateOpFromSpec(ctx, &xsp);
+                                MLIR_InsertBlockOpAtIndex(ctx, bk, xop, i);
+                                MLIR_ValueHandle aops[2] = { MLIR_GetOpResult(ctx, xop, 0), MLIR_GetOpOperand(ctx, d0, 1) };
+                                MLIR_OpSpec asp; memset(&asp, 0, sizeof(asp));
+                                asp.type = OP_TYPE_LLVM_AND; asp.operands = aops; asp.n_operands = 2;
+                                asp.result_types = &rty; asp.n_results = 1;
+                                MLIR_OpHandle aop = MLIR_CreateOpFromSpec(ctx, &asp);
+                                MLIR_InsertBlockOpAtIndex(ctx, bk, aop, i + 1);
+                                MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, aop, 0));
+                                MLIR_DetachOp(ctx, op);
+                                changed = true;
+                                i += 2;
+                                continue;
                             }
                         }
                     }
@@ -3488,8 +3611,9 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
         size_t factor = 0;
         bool complete = false;
         size_t runtime_uf = 0;
-        if (has_const_init && has_const_lim && has_const_step && step_c > 0 && (pred == 2 || pred == 3)) {
-            int64_t diff = lim_c - init_c + (pred == 3 ? 1 : 0);
+        if (has_const_init && has_const_lim && has_const_step && step_c > 0 &&
+            (pred == 2 || pred == 3 || ((pred == 6 || pred == 7) && init_c >= 0 && lim_c >= 0))) {
+            int64_t diff = lim_c - init_c + ((pred == 3 || pred == 7) ? 1 : 0);
             if (diff > 0 && (diff % step_c) == 0) {
                 int64_t trips = diff / step_c;
                 if (trips >= 2 && trips <= 8 && n_body * (size_t)trips <= 256) {

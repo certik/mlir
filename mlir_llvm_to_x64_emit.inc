@@ -1208,10 +1208,48 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         int64_t pred = 0;
         MLIR_AttributeHandle pa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_PREDICATE);
         if (pa) pred = MLIR_GetAttributeInteger(ctx, pa);
+        int64_t imm = 0;
+        bool a1_const = is_const(ctx, MLIR_GetValueDefiningOp(ctx, a1), &imm);
+        // Fast path: `icmp ne (0/1 val), 0` is already 0/1 (no test/setne/movzbl needed!).
+        if (pred == 1 /*ne*/ && a1_const && imm == 0) {
+            bool is_01 = (int_bits(ctx, a0) == 1);
+            if (!is_01) {
+                MLIR_OpHandle d0 = MLIR_GetValueDefiningOp(ctx, a0);
+                if (d0 != MLIR_INVALID_HANDLE) {
+                    MLIR_OpType dt = MLIR_GetOpType(ctx, d0);
+                    int64_t mc = 0;
+                    if (dt == OP_TYPE_LLVM_AND &&
+                        is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, d0, 1)), &mc) &&
+                        mc == 1) {
+                        is_01 = true;
+                    } else if (dt == OP_TYPE_LLVM_XOR || dt == OP_TYPE_LLVM_OR) {
+                        MLIR_OpHandle da = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, d0, 0));
+                        MLIR_OpHandle db = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, d0, 1));
+                        int64_t ma = 0, mb = 0;
+                        if (da != MLIR_INVALID_HANDLE && db != MLIR_INVALID_HANDLE &&
+                            MLIR_GetOpType(ctx, da) == OP_TYPE_LLVM_AND &&
+                            MLIR_GetOpType(ctx, db) == OP_TYPE_LLVM_AND &&
+                            is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, da, 1)), &ma) && ma == 1 &&
+                            is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, db, 1)), &mb) && mb == 1)
+                            is_01 = true;
+                    } else if (dt == OP_TYPE_LLVM_ZEXT && int_bits(ctx, MLIR_GetOpOperand(ctx, d0, 0)) == 1) {
+                        is_01 = true;
+                    }
+                }
+            }
+            if (is_01) {
+                uint8_t rD;
+                if (val_in_reg(F, r, &rD)) {
+                    load_val_w(F, a0, rD, 0);
+                } else {
+                    uint8_t r0 = val_reg_or_load(F, a0, RAX, 0);
+                    store_val_w(F, r, r0, 0);
+                }
+                return;
+            }
+        }
         uint8_t r0 = val_reg_or_load(F, a0, RAX, w);
-        int64_t imm;
-        if (is_const(ctx, MLIR_GetValueDefiningOp(ctx, a1), &imm) &&
-            imm >= INT32_MIN && imm <= INT32_MAX) {
+        if (a1_const && imm >= INT32_MIN && imm <= INT32_MAX) {
             if (imm == 0) alu_rr(F, 0x85, r0, r0, w);
             else          alu_ri(F, 7, r0, (int32_t)imm, w);
         } else {
