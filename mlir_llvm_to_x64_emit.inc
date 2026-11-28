@@ -4016,6 +4016,52 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                 }
             }
 
+            // 0p2. Dead sign-extension shifts before narrow zero-mask:
+            //      shl $24/$16, r0(32) ; sar $24/$16, r0(32) ; [mov r1, r0 (r0 dead)] ; and $0xff/$0xffff, cur_r
+            //      -> nop both shifts (upper sign bits are immediately masked off by `and`).
+            if (t0 == OP_TYPE_X64_SHIFT_IMM && t1 == OP_TYPE_X64_SHIFT_IMM) {
+                uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
+                uint64_t v1 = (uint64_t)MLIR_GetOpInlineI64(ctx, op1);
+                uint8_t r0 = (uint8_t)(v0 & 15), r1 = (uint8_t)(v1 & 15);
+                int ext0 = (int)((v0 >> 4) & 7), ext1 = (int)((v1 >> 4) & 7);
+                int w0 = (int)((v0 >> 8) & 1), w1 = (int)((v1 >> 8) & 1);
+                int sh0 = (int)((v0 >> 12) & 0xff), sh1 = (int)((v1 >> 12) & 0xff);
+                if (r0 == r1 && ext0 == 4 /*shl*/ && ext1 == 7 /*sar*/ &&
+                    w0 == 0 && w1 == 0 && sh0 == sh1 && (sh0 == 24 || sh0 == 16)) {
+                    int32_t want_mask = (sh0 == 24) ? 0xff : 0xffff;
+                    uint8_t cur_r = r0;
+                    size_t ak = x64_next_live(ctx, blk, j + 1, n_ops);
+                    if (ak < n_ops && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, ak)) == OP_TYPE_X64_MOV_RR) {
+                        uint64_t vm = (uint64_t)MLIR_GetOpInlineI64(ctx, MLIR_GetBlockOp(ctx, blk, ak));
+                        uint8_t dm = (uint8_t)(vm & 15), sm = (uint8_t)((vm >> 4) & 15);
+                        if (sm == r0 && x64_reg_dead_after(ctx, blk, ak + 1, n_ops, r0)) {
+                            cur_r = dm;
+                            ak = x64_next_live(ctx, blk, ak + 1, n_ops);
+                        }
+                    }
+                    if (ak < n_ops) {
+                        MLIR_OpHandle opa = MLIR_GetBlockOp(ctx, blk, ak);
+                        MLIR_OpType ta = MLIR_GetOpType(ctx, opa);
+                        bool match_and = false;
+                        if (ta == OP_TYPE_X64_AND_EAX_IMM && cur_r == RAX &&
+                            (int32_t)MLIR_GetOpInlineI64(ctx, opa) == want_mask) {
+                            match_and = true;
+                        } else if (ta == OP_TYPE_X64_ALU_RI) {
+                            uint64_t va = (uint64_t)MLIR_GetOpInlineI64(ctx, opa);
+                            if ((uint8_t)(va & 15) == cur_r && ((va >> 4) & 7) == 4 &&
+                                (int32_t)(uint32_t)(va >> 32) == want_mask)
+                                match_and = true;
+                        }
+                        if (match_and) {
+                            MLIR_RewriteVoidInlineI64(ctx, op0, OP_TYPE_X64_NOP, 0);
+                            MLIR_RewriteVoidInlineI64(ctx, op1, OP_TYPE_X64_NOP, 0);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // 0q. Dead narrow-mask elimination before narrow store:
             //     and $0xff/$0xffff, r0 ; [mov r, r0 (dead r0)] ; store_mem*(base, r, nb=1/2)
             //     -> eliminate the redundant `and` (and dead `mov` if `r` is dead after store).

@@ -1059,6 +1059,8 @@ static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *ou
                     MLIR_TypeKind ek = MLIR_GetTypeKind(ctx, ety);
                     if (ek == MLIR_TYPE_KIND_LLVM_STRUCT && MLIR_GetTypeLLVMStructNumFields(ctx, ety) > 4)
                         return false;
+                    if (ek == MLIR_TYPE_KIND_LLVM_ARRAY && MLIR_GetTypeNumElements(ctx, ety) >= 16)
+                        return false;
                 }
             }
             if (t == OP_TYPE_LLVM_CALL || t == OP_TYPE_FUNC_CALL) {
@@ -3340,6 +3342,72 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                         continue;
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Combine matching `urem/srem(x, C)` + `udiv/sdiv(x, C)` in the same block:
+                    // rewrite `rem(x, C)` -> `sub(x, mul(div_res, C))` so `x / C` (e.g. `v / 10`
+                    // in decimal formatting loops) is computed once instead of twice.
+                    if ((ot == OP_TYPE_LLVM_UREM || ot == OP_TYPE_LLVM_SREM) &&
+                        !k0 && k1 && (rw == 32 || rw == 64)) {
+                        uint64_t u1 = (uint64_t)cf_mask(c1, rw);
+                        int64_t  s1 = cf_sext(c1, rw);
+                        bool c_ok = (ot == OP_TYPE_LLVM_UREM)
+                            ? (u1 > 1 && (u1 & (u1 - 1)) != 0)
+                            : (s1 != 0 && s1 != 1 && s1 != -1);
+                        if (c_ok) {
+                            MLIR_OpType div_ot = (ot == OP_TYPE_LLVM_UREM) ? OP_TYPE_LLVM_UDIV : OP_TYPE_LLVM_SDIV;
+                            size_t bno_cur = MLIR_GetBlockNumOps(ctx, bk);
+                            MLIR_OpHandle found_div = MLIR_INVALID_HANDLE;
+                            size_t found_j = bno_cur;
+                            for (size_t jj = 0; jj < bno_cur; jj++) {
+                                if (jj == i) continue;
+                                MLIR_OpHandle oj = MLIR_GetBlockOp(ctx, bk, jj);
+                                if (MLIR_GetOpType(ctx, oj) != div_ot || MLIR_GetOpNumOperands(ctx, oj) != 2) continue;
+                                if (MLIR_GetOpOperand(ctx, oj, 0) != a0) continue;
+                                int64_t dc = 0; uint32_t dw = 0;
+                                if (!cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, oj, 1), &dc, &dw)) continue;
+                                if (dw != rw || cf_mask(dc, rw) != cf_mask(c1, rw)) continue;
+                                found_div = oj; found_j = jj; break;
+                            }
+                            if (found_div != MLIR_INVALID_HANDLE) {
+                                MLIR_ValueHandle qv = MLIR_GetOpResult(ctx, found_div, 0);
+                                if (found_j > i) {
+                                    MLIR_ValueHandle dops[2] = { a0, a1 };
+                                    MLIR_OpSpec dsp; memset(&dsp, 0, sizeof(dsp));
+                                    dsp.type = div_ot;
+                                    dsp.operands = dops; dsp.n_operands = 2;
+                                    dsp.result_types = &rty; dsp.n_results = 1;
+                                    MLIR_OpHandle new_div = MLIR_CreateOpFromSpec(ctx, &dsp);
+                                    MLIR_InsertBlockOpAtIndex(ctx, bk, new_div, i);
+                                    i++;
+                                    MLIR_ValueHandle new_q = MLIR_GetOpResult(ctx, new_div, 0);
+                                    MLIR_ReplaceAllUsesOfValue(ctx, qv, new_q);
+                                    MLIR_DetachOp(ctx, found_div);
+                                    qv = new_q;
+                                }
+                                MLIR_ValueHandle mops[2] = { qv, a1 };
+                                MLIR_OpSpec msp; memset(&msp, 0, sizeof(msp));
+                                msp.type = OP_TYPE_LLVM_MUL;
+                                msp.operands = mops; msp.n_operands = 2;
+                                msp.result_types = &rty; msp.n_results = 1;
+                                MLIR_OpHandle mop = MLIR_CreateOpFromSpec(ctx, &msp);
+                                MLIR_InsertBlockOpAtIndex(ctx, bk, mop, i);
+                                i++;
+                                MLIR_ValueHandle prod = MLIR_GetOpResult(ctx, mop, 0);
+                                MLIR_ValueHandle sops[2] = { a0, prod };
+                                MLIR_OpSpec ssp; memset(&ssp, 0, sizeof(ssp));
+                                ssp.type = OP_TYPE_LLVM_SUB;
+                                ssp.operands = sops; ssp.n_operands = 2;
+                                ssp.result_types = &rty; ssp.n_results = 1;
+                                MLIR_OpHandle sop = MLIR_CreateOpFromSpec(ctx, &ssp);
+                                MLIR_InsertBlockOpAtIndex(ctx, bk, sop, i);
+                                i++;
+                                MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, sop, 0));
+                                MLIR_DetachOp(ctx, op);
+                                changed = true;
+                                continue;
                             }
                         }
                     }
