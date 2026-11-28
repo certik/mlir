@@ -1614,10 +1614,14 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
         if (n_idx == 0) { fail(F, "getelementptr with no indices", (string){0}); return; }
         MLIR_ValueHandle base = MLIR_GetOpOperand(ctx, op, 0);
         int32_t aoff;
-        // Fast path: single dynamic index with stride 1/2/4/8 and non-alloca base -> 3-op LEA_SIB.
+        // Fast path: single dynamic index with any constant stride >= 1 (plus optional
+        // constant struct-field / array offsets folded into 32-bit disp) and non-alloca base
+        // -> 3-operand LEA_SIB (avoids `mov base, %rax; ...; add %rcx, %rax; add $disp, %rax; mov %rax, dst`
+        // and enables `LEA_SIB + LOAD/STORE_MEM -> LOAD/STORE_MEM_SIB` fusion).
         {
             int dyn_pos = -1;
             unsigned dyn_stride = 0;
+            int64_t const_disp = 0;
             bool simple_sib = !alloca_slot(F, base, &aoff);
             MLIR_TypeHandle ct = elem_ty;
             for (size_t i = 0; i < n_idx && simple_sib; i++) {
@@ -1627,30 +1631,73 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                 if (i == 0) {
                     if (ci == 0) continue;
                     st = x64_type_size(ctx, elem_ty);
+                    if (st == 0) { simple_sib = false; break; }
+                    if (!is_dyn) { const_disp += (int64_t)ci * (int64_t)st; continue; }
+                } else if (MLIR_GetTypeKind(ctx, ct) == MLIR_TYPE_KIND_LLVM_STRUCT) {
+                    if (is_dyn) { simple_sib = false; break; }
+                    MLIR_TypeHandle next_ty = MLIR_INVALID_HANDLE;
+                    unsigned foff = x64_struct_field_info(ctx, ct, (size_t)ci, &next_ty);
+                    ct = next_ty;
+                    const_disp += (int64_t)foff;
+                    continue;
                 } else if (MLIR_GetTypeKind(ctx, ct) == MLIR_TYPE_KIND_LLVM_ARRAY) {
                     MLIR_TypeHandle et = MLIR_GetTypeElement(ctx, ct);
                     ct = et;
                     if (ci == 0) continue;
                     st = x64_type_size(ctx, et);
+                    if (st == 0) { simple_sib = false; break; }
+                    if (!is_dyn) { const_disp += (int64_t)ci * (int64_t)st; continue; }
                 } else {
                     simple_sib = false; break;
                 }
-                if (!is_dyn || dyn_pos >= 0 || !(st == 1 || st == 2 || st == 4 || st == 8)) {
-                    simple_sib = false; break;
-                }
+                if (dyn_pos >= 0) { simple_sib = false; break; }
                 dyn_pos = (int)i;
                 dyn_stride = st;
             }
-            if (simple_sib && dyn_pos >= 0 && MLIR_GetOpNumOperands(ctx, op) >= 2) {
+            if (simple_sib && dyn_pos >= 0 &&
+                const_disp >= -2147483648ll && const_disp <= 2147483647ll &&
+                MLIR_GetOpNumOperands(ctx, op) >= 2) {
                 MLIR_ValueHandle idx_v = MLIR_GetOpOperand(ctx, op, 1);
                 int ib = int_bits(ctx, idx_v);
-                int sc = (dyn_stride == 1) ? 0 : (dyn_stride == 2) ? 1 : (dyn_stride == 4) ? 2 : 3;
                 uint8_t rD;
                 bool has_rD = val_in_reg(F, r, &rD);
                 uint8_t dst = has_rD ? rD : RAX;
                 uint8_t rb = val_reg_or_load(F, base, RAX, 1);
+                uint64_t disp_hi = ((uint64_t)(uint32_t)(int32_t)const_disp) << 32;
+                // Bitfield-scaled GEP index (e.g. Lua `base + GETARG_A(i)` with stride 16):
+                // `and(lshr(x, s1), mask) * (1 << sh)` -> `(x >> (s1 - sh)) & (mask << sh)` + LEA_SIB.
+                if (ib == 32 && dyn_stride > 1 && (dyn_stride & (dyn_stride - 1)) == 0) {
+                    int sh = 0;
+                    unsigned u = dyn_stride;
+                    while ((u >>= 1) != 0) sh++;
+                    MLIR_OpHandle id = MLIR_GetValueDefiningOp(ctx, idx_v);
+                    int64_t mask = 0, s1 = 0;
+                    if (id != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, id) == OP_TYPE_LLVM_AND &&
+                        is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, id, 1)), &mask) &&
+                        mask >= 0 && ((uint64_t)mask << sh) <= 0x7fffffffll) {
+                        MLIR_ValueHandle lhs = MLIR_GetOpOperand(ctx, id, 0);
+                        MLIR_OpHandle ld = MLIR_GetValueDefiningOp(ctx, lhs);
+                        if (ld != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, ld) == OP_TYPE_LLVM_LSHR &&
+                            is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, ld, 1)), &s1) &&
+                            s1 >= sh && s1 < 32) {
+                            MLIR_ValueHandle xv = MLIR_GetOpOperand(ctx, ld, 0);
+                            load_val_w(F, xv, RCX, 0);
+                            if (s1 > sh)
+                                x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                                          (int64_t)RCX | (5ll << 4) | (0ll << 8) | ((int64_t)(s1 - sh) << 12));
+                            alu_ri(F, 4 /*and*/, RCX, (int32_t)((uint32_t)mask << sh), 0);
+                            x64_emit1(F, OP_TYPE_X64_LEA_SIB,
+                                      (int64_t)((uint64_t)dst | ((uint64_t)rb << 4) | ((uint64_t)RCX << 8) | disp_hi));
+                            if (!has_rD) store_val_w(F, r, dst, 1);
+                            return;
+                        }
+                    }
+                }
+                int sc = (dyn_stride == 1) ? 0 : (dyn_stride == 2) ? 1 :
+                         (dyn_stride == 4) ? 2 : (dyn_stride == 8) ? 3 : -1;
                 uint8_t ri = RCX;
-                bool use_reg_idx = (ib == 0 || ib > 32) && val_in_reg(F, idx_v, &ri) && ri != RSP;
+                bool use_reg_idx = (sc >= 0) && (ib == 0 || ib > 32) &&
+                                   val_in_reg(F, idx_v, &ri) && ri != RSP;
                 if (!use_reg_idx) {
                     ri = RCX;
                     load_val_w(F, idx_v, RCX, (ib == 0 || ib > 32) ? 1 : 0);
@@ -1680,9 +1727,27 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                             x64_emit1(F, OP_TYPE_X64_MOVSX, (int64_t)RCX | ((int64_t)RCX << 4) | ((int64_t)bits << 8));
                         }
                     }
+                    if (sc < 0) {
+                        if (dyn_stride == 24) {
+                            // rcx = rcx * 3; lea disp(rb, rcx, 8), dst (2-cycle LEA instead of 3-cycle imul)
+                            x64_emit1(F, OP_TYPE_X64_LEA_SIB,
+                                      (int64_t)RCX | ((int64_t)RCX << 4) | ((int64_t)RCX << 8) | (1ll << 12));
+                            sc = 3;
+                        } else if ((dyn_stride & (dyn_stride - 1)) == 0) {
+                            int sh = 0;
+                            unsigned u = dyn_stride;
+                            while ((u >>= 1) != 0) sh++;
+                            x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                                      (int64_t)RCX | (4ll << 4) | (1ll << 8) | ((int64_t)sh << 12));
+                            sc = 0;
+                        } else {
+                            imul_ri(F, RCX, RCX, (int32_t)dyn_stride, 1);
+                            sc = 0;
+                        }
+                    }
                 }
                 x64_emit1(F, OP_TYPE_X64_LEA_SIB,
-                          (int64_t)dst | ((int64_t)rb << 4) | ((int64_t)ri << 8) | ((int64_t)sc << 12));
+                          (int64_t)((uint64_t)dst | ((uint64_t)rb << 4) | ((uint64_t)ri << 8) | ((uint64_t)sc << 12) | disp_hi));
                 if (!has_rD) store_val_w(F, r, dst, 1);
                 return;
             }
