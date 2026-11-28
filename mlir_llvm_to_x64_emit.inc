@@ -1099,6 +1099,25 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                 if (!has_rD) store_val_w(F, r, dst, w);
                 return;
             }
+            if ((sdiv || srem) && int_bits(ctx, r) >= 32 && sh >= 1 && sh <= 31 && (w == 1 || sh <= 30)) {
+                // Signed div/rem by power of 2: bias negative dividend by (2^sh - 1), cmovns, sar.
+                load_val_w(F, a0, RAX, w);
+                mov_rr(F, RCX, RAX, w);
+                alu_ri(F, 0 /*add*/, RCX, (int32_t)(imm - 1), w);
+                alu_rr(F, 0x85 /*test*/, RAX, RAX, w);
+                cmovcc(F, RCX, RAX, 9 /*CC_NS*/, w);
+                x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                          (int64_t)RCX | (7ll /*sar*/ << 4) | ((int64_t)w << 8) | ((int64_t)sh << 12));
+                if (sdiv) {
+                    store_val_w(F, r, RCX, w);
+                } else {
+                    x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                              (int64_t)RCX | (4ll /*shl*/ << 4) | ((int64_t)w << 8) | ((int64_t)sh << 12));
+                    alu_rr(F, 0x29 /*sub*/, RAX, RCX, w);
+                    store_val_w(F, r, RAX, w);
+                }
+                return;
+            }
             if (!sdiv && !srem && imm <= (int64_t)INT32_MAX + 1) { // urem by power of 2
                 load_val_w(F, a0, dst, w);
                 alu_ri(F, 4 /*and*/, dst, (int32_t)(imm - 1), w);
@@ -1161,6 +1180,63 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
                     }
                     return;
                 }
+            }
+        }
+        // 64-bit magic-number strength reduction for hot constants (3, 5, 10, 24):
+        // avoids 45-cycle 64-bit div/idiv in uint64_to_str, sqlite3_snprintf, luaO_tostringbuff, ltable.
+        if (w == 1 && is_const(ctx, MLIR_GetValueDefiningOp(ctx, a1), &imm)) {
+            uint64_t m = 0; int sh = -1;
+            if (sdiv || srem) {
+                if      (imm == 3)  { m = 0x5555555555555556ULL; sh = 0; }
+                else if (imm == 5)  { m = 0x6666666666666667ULL; sh = 1; }
+                else if (imm == 10) { m = 0x6666666666666667ULL; sh = 2; }
+                else if (imm == 24) { m = 0x2AAAAAAAAAAAAAABULL; sh = 2; }
+            } else {
+                if      (imm == 3)  { m = 0xAAAAAAAAAAAAAAABULL; sh = 1; }
+                else if (imm == 5)  { m = 0xCCCCCCCCCCCCCCCDULL; sh = 2; }
+                else if (imm == 10) { m = 0xCCCCCCCCCCCCCCCDULL; sh = 3; }
+                else if (imm == 24) { m = 0xAAAAAAAAAAAAAAABULL; sh = 4; }
+            }
+            if (sh >= 0) {
+                mov_rr(F, R11, RDX, 1);
+                load_val(F, a0, RAX);
+                mov_ri(F, RCX, (int64_t)m, 1);
+                if (sdiv || srem) {
+                    x64_emit1(F, OP_TYPE_X64_IDIV, (int64_t)RCX | (1ll << 8) | (1ll << 12)); // imul rcx
+                    if (sh > 0)
+                        x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                                  (int64_t)RDX | (7ll /*sar*/ << 4) | (1ll << 8) | ((int64_t)sh << 12));
+                    mov_rr(F, RCX, RDX, 1);
+                    mov_rr(F, RDX, R11, 1);
+                    load_val(F, a0, RAX);
+                    mov_rr(F, R11, RAX, 1);
+                    x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                              (int64_t)R11 | (5ll /*shr*/ << 4) | (1ll << 8) | (63ll << 12));
+                    alu_rr(F, 0x01 /*add*/, RCX, R11, 1);
+                    if (sdiv) {
+                        store_val(F, r, RCX);
+                    } else {
+                        imul_ri(F, RCX, RCX, (int32_t)imm, 1);
+                        alu_rr(F, 0x29 /*sub*/, RAX, RCX, 1);
+                        store_val(F, r, RAX);
+                    }
+                } else {
+                    x64_emit1(F, OP_TYPE_X64_DIV, (int64_t)RCX | (1ll << 8) | (1ll << 12)); // mul rcx
+                    if (sh > 0)
+                        x64_emit1(F, OP_TYPE_X64_SHIFT_IMM,
+                                  (int64_t)RDX | (5ll /*shr*/ << 4) | (1ll << 8) | ((int64_t)sh << 12));
+                    mov_rr(F, RCX, RDX, 1);
+                    mov_rr(F, RDX, R11, 1);
+                    if (udiv) {
+                        store_val(F, r, RCX);
+                    } else {
+                        load_val(F, a0, RAX);
+                        imul_ri(F, RCX, RCX, (int32_t)imm, 1);
+                        alu_rr(F, 0x29 /*sub*/, RAX, RCX, 1);
+                        store_val(F, r, RAX);
+                    }
+                }
+                return;
             }
         }
         load_val(F, a0, RAX);
@@ -5347,7 +5423,7 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
                     uint64_t sv = (uint64_t)MLIR_GetOpInlineI64(ctx, sop);
                     uint8_t sr = (uint8_t)(sv & 15);
                     int is8 = (sty == OP_TYPE_X64_STORE_RBP) ? ((int)((sv >> 8) & 1) == 1)
-                                                             : ((int)((sv >> 8) & 15) == 8);
+                                                             : ((int)((sv >> 4) & 15) == 8);
                     int32_t soff = (int32_t)(uint32_t)(sv >> 32);
                     if (sr != r || !is8) break;
                     if (cnt > 0 && soff != offs[cnt - 1] - 8) break;
@@ -5461,16 +5537,24 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
         case OP_TYPE_X64_IDIV: {
             uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
             uint8_t reg = (uint8_t)(v & 15); int w = (int)((v >> 8) & 1);
-            if (w) eb(F, 0x48);
-            eb(F, 0x99);
-            rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 7, reg);
+            if ((v >> 12) & 1) {
+                rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 5, reg); // imul reg
+            } else {
+                if (w) eb(F, 0x48);
+                eb(F, 0x99);
+                rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 7, reg);
+            }
             break;
         }
         case OP_TYPE_X64_DIV: {
             uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
             uint8_t reg = (uint8_t)(v & 15); int w = (int)((v >> 8) & 1);
-            alu_rr(F, 0x31, RDX, RDX, 0);
-            rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 6, reg);
+            if ((v >> 12) & 1) {
+                rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 4, reg); // mul reg
+            } else {
+                alu_rr(F, 0x31, RDX, RDX, 0);
+                rex(F, w, 0, 0, reg); eb(F, 0xF7); modrm(F, 3, 6, reg);
+            }
             break;
         }
         case OP_TYPE_X64_SHIFT_CL: {

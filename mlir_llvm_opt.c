@@ -2,6 +2,7 @@
 // Plain C99 (no VLAs, no function pointers) so tinyC self-host compiles it.
 
 #include "mlir_llvm_opt.h"
+#include "mlir_llvm_dce.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -5045,6 +5046,11 @@ void mlir_llvm_unroll(MLIR_Context *ctx, MLIR_OpHandle module) {
         MLIR_OpHandle fn = MLIR_GetBlockOp(ctx, mb, i);
         if (MLIR_GetOpType(ctx, fn) != OP_TYPE_LLVM_FUNC) continue;
         iv_sr_func(ctx, fn);
+    }
+    mlir_llvm_dce(ctx, module);
+    for (size_t i = 0; i < n; i++) {
+        MLIR_OpHandle fn = MLIR_GetBlockOp(ctx, mb, i);
+        if (MLIR_GetOpType(ctx, fn) != OP_TYPE_LLVM_FUNC) continue;
         iv_widen_func(ctx, fn);
         constfold_func(ctx, fn);
         unroll_func(ctx, fn);
