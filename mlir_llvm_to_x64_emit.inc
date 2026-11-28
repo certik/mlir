@@ -2557,6 +2557,8 @@ static bool x64_flags_dead_after(MLIR_Context *ctx, MLIR_BlockHandle blk, size_t
     return false;
 }
 
+static int32_t g_x64_spill_end = 0;
+
 static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
     size_t n_ops = MLIR_GetBlockNumOps(ctx, blk);
     if (n_ops < 2) return;
@@ -2708,16 +2710,21 @@ static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
                 }
             }
 
-            // 0h. Intra-block spill-slot store-to-load forwarding:
-            //     store_rbp [off], r1 ; ... (<=10 ops, r1 & off untouched) ; load_rbp r2, [off]
-            //     -> mov r2, r1 (or nop if r2 == r1).
-            if (t0 == OP_TYPE_X64_STORE_RBP) {
+            // 0h. Intra-block spill-slot store-to-load & load-to-load forwarding:
+            //     store_rbp/load_rbp r0, [off] ; ... (<=16 ops, r0 & off untouched) ; load_rbp rk, [off]
+            //     -> mov rk, r0 (or nop if rk == r0 && w0 == 1 && wk == 1).
+            //     Non-address-taken SSA spill slots (`off0 > 0 && off0 <= g_x64_spill_end`)
+            //     cannot alias `STORE_MEM*` / `STORE_MEM_XMM*`, so we forward right across
+            //     memory stores (eliminating duplicate spill reloads in luaV_execute,
+            //     sqlite3VdbeExec, and core_bench_list!).
+            if (t0 == OP_TYPE_X64_STORE_RBP || t0 == OP_TYPE_X64_LOAD_RBP) {
                 uint64_t v0 = (uint64_t)MLIR_GetOpInlineI64(ctx, op0);
                 uint8_t r0 = (uint8_t)(v0 & 15);
                 int w0 = (int)((v0 >> 8) & 1);
                 int32_t off0 = (int32_t)(uint32_t)(v0 >> 32);
+                bool is_spill = (off0 > 0 && off0 <= g_x64_spill_end);
                 int seen_ops = 0;
-                for (size_t k = i + 1; k < n_ops && seen_ops < 10; k++) {
+                for (size_t k = i + 1; k < n_ops && seen_ops < 16; k++) {
                     MLIR_OpHandle opk = MLIR_GetBlockOp(ctx, blk, k);
                     MLIR_OpType tk = MLIR_GetOpType(ctx, opk);
                     if (tk == OP_TYPE_X64_NOP) continue;
@@ -2725,12 +2732,17 @@ static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
                     if (tk == OP_TYPE_X64_LABEL || tk == OP_TYPE_X64_JMP || tk == OP_TYPE_X64_JCC ||
                         tk == OP_TYPE_X64_RET || tk == OP_TYPE_X64_CALL_SYM || tk == OP_TYPE_X64_CALL_REG ||
                         tk == OP_TYPE_X64_JTAB_DISPATCH || tk == OP_TYPE_X64_LEA_RBP ||
-                        tk == OP_TYPE_X64_STORE_MEM || tk == OP_TYPE_X64_STORE_MEM_DISP ||
-                        tk == OP_TYPE_X64_STORE_MEM_DISP_IMM ||
-                        tk == OP_TYPE_X64_STORE_MEM_SIB || tk == OP_TYPE_X64_STORE_MEM_SIB_IMM8 ||
-                        tk == OP_TYPE_X64_ALU_MR_SIB || tk == OP_TYPE_X64_STORE_RBP_SIZED ||
                         tk == OP_TYPE_X64_PUSH_R || tk == OP_TYPE_X64_POP_R ||
-                        tk == OP_TYPE_X64_SUB_RSP || tk == OP_TYPE_X64_ADD_RSP)
+                        tk == OP_TYPE_X64_SUB_RSP || tk == OP_TYPE_X64_ADD_RSP ||
+                        tk == OP_TYPE_X64_REP_MOVSB || tk == OP_TYPE_X64_REP_STOSB)
+                        break;
+                    if (!is_spill &&
+                        (tk == OP_TYPE_X64_STORE_MEM || tk == OP_TYPE_X64_STORE_MEM_DISP ||
+                         tk == OP_TYPE_X64_STORE_MEM_DISP_IMM ||
+                         tk == OP_TYPE_X64_STORE_MEM_SIB || tk == OP_TYPE_X64_STORE_MEM_SIB_IMM8 ||
+                         tk == OP_TYPE_X64_ALU_MR_SIB ||
+                         tk == OP_TYPE_X64_STORE_MEM_XMM || tk == OP_TYPE_X64_STORE_MEM_XMM_DISP ||
+                         tk == OP_TYPE_X64_STORE_MEM_XMM_SIB))
                         break;
                     if (tk == OP_TYPE_X64_LOAD_RBP) {
                         uint64_t vk = (uint64_t)MLIR_GetOpInlineI64(ctx, opk);
@@ -2738,7 +2750,7 @@ static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
                         int wk = (int)((vk >> 8) & 1);
                         int32_t offk = (int32_t)(uint32_t)(vk >> 32);
                         if (offk == off0 && (wk == w0 || (w0 == 1 && wk == 0))) {
-                            if (rk == r0 && wk == 1 && w0 == 1) {
+                            if (rk == r0 && ((wk == 1 && w0 == 1) || (t0 == OP_TYPE_X64_LOAD_RBP && wk == 0 && w0 == 0))) {
                                 MLIR_RewriteVoidInlineI64(ctx, opk, OP_TYPE_X64_NOP, 0);
                             } else {
                                 uint64_t nv = (uint64_t)rk | ((uint64_t)r0 << 4) | ((uint64_t)wk << 8);
@@ -2749,9 +2761,10 @@ static void x64_optimize_block(MLIR_Context *ctx, MLIR_BlockHandle blk) {
                             continue;
                         }
                     }
-                    if (tk == OP_TYPE_X64_STORE_RBP) {
+                    if (tk == OP_TYPE_X64_STORE_RBP || tk == OP_TYPE_X64_STORE_RBP_SIZED ||
+                        tk == OP_TYPE_X64_STORE_RBP_XMM) {
                         int32_t offk = (int32_t)(uint32_t)((uint64_t)MLIR_GetOpInlineI64(ctx, opk) >> 32);
-                        if (offk == off0) break;
+                        if (offk == off0 || (offk >= off0 - 8 && offk <= off0 + 8)) break;
                         continue;
                     }
                     uint16_t kr = 0, kw = 0;
@@ -6450,8 +6463,10 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
     }
 
     // --- x64.* MLIR dialect peephole optimization pass (-O1/-O2) ---
-    if (F.ok && g_x64_opt_level >= 1)
+    if (F.ok && g_x64_opt_level >= 1) {
+        g_x64_spill_end = used_global ? (nslots * 8) : 0;
         x64_optimize_block(ctx, x64_blk);
+    }
 
     // --- encode x64.* MLIR block to x86_64 machine bytes (unless retaining IR) ---
     if (retain_blk == MLIR_INVALID_HANDLE) {

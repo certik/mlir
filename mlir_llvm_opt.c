@@ -1273,7 +1273,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                     if (!found) continue;
                     if (round < 2 && !found->only_devirt && (found->is_fast_ret || found->has_loop || found->n_ops > 30)) continue;
                     if (round == 2 && !found->only_devirt && found->has_loop) continue;
-                    if (found->has_loop && !found->only_devirt && caller_has_loop && found->n_ops > 20) continue;
+                    if (found->has_loop && !found->only_devirt && !found->is_fast_ret && caller_has_loop && found->n_ops > 20) continue;
                     if (is_large_caller && (found->n_ops > 180 || found->n_blocks > 24)) continue;
                     if (found->only_devirt) {
                         bool passes_fnptr = false;
