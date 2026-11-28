@@ -843,6 +843,7 @@ typedef struct {
     bool only_partial;   // too large for full inlining; only eligible for partial inlining
     bool need_const_arg; // medium callee with calls: inline only when call passes a constant arg (e.g. lua_callk, lua_settop)
     bool only_few_calls; // call-free loop-free internal helper (151..240 ops): inline only when <= 2 call sites
+    bool has_call;       // callee contains at least one call op
 } InlCand;
 
 static bool inl_op_is_pure_for_partial(MLIR_Context *ctx, MLIR_OpHandle op) {
@@ -978,6 +979,7 @@ static bool inl_find_fast_ret_arm(MLIR_Context *ctx, MLIR_RegionHandle reg,
 }
 
 static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *out) {
+    memset(out, 0, sizeof(*out));
     if (MLIR_GetOpType(ctx, fn) != OP_TYPE_LLVM_FUNC) return false;
     if (MLIR_GetOpNumRegions(ctx, fn) == 0) return false;
     MLIR_RegionHandle reg = MLIR_GetOpRegion(ctx, fn, 0);
@@ -1153,6 +1155,7 @@ static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *ou
     out->has_alloca = has_alloca;
     out->only_devirt = only_devirt;
     out->is_fast_ret = is_fast_ret;
+    out->has_call = has_call;
     out->has_loop = has_loop;
     out->can_partial = can_partial;
     out->only_partial = false;
@@ -1661,6 +1664,36 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
             size_t caller_lim = is_large_caller ? 13000 : 2000;
             int max_inl = is_large_caller ? 64 : 20;
 
+            // Count how many times each candidate callee is called within this caller.
+            // Repeatedly full-inlining a large `is_fast_ret` callee (>= 3 call sites in
+            // the same caller, e.g. lua_seti/lua_geti in auxsort, prepbuffsize in
+            // str_format) bloats the caller and explodes register spills; prefer partial
+            // inlining (fast path only) or leaving out-of-line instead.
+            uint16_t *per_caller_cnt = (uint16_t *)calloc(nc, sizeof(uint16_t));
+            if (per_caller_cnt) {
+                for (size_t b = 0; b < cnb; b++) {
+                    MLIR_BlockHandle cbk = MLIR_GetRegionBlock(ctx, creg, b);
+                    size_t cno = MLIR_GetBlockNumOps(ctx, cbk);
+                    for (size_t oi = 0; oi < cno; oi++) {
+                        MLIR_OpHandle cop = MLIR_GetBlockOp(ctx, cbk, oi);
+                        MLIR_OpType cot = MLIR_GetOpType(ctx, cop);
+                        if (cot != OP_TYPE_LLVM_CALL && cot != OP_TYPE_FUNC_CALL) continue;
+                        string cn = opt_strip_at(opt_attr_str(ctx, cop, MLIR_KEY_CALLEE));
+                        if (!cn.size) cn = opt_strip_at(opt_attr_str(ctx, cop, MLIR_KEY_CALLEE_NAME));
+                        if (!cn.size) continue;
+                        size_t cj = opt_str_hash(cn) & hmask;
+                        while (ht[cj]) {
+                            size_t ci = ht[cj] - 1;
+                            if (opt_str_eq(cands[ci].name, cn)) {
+                                if (per_caller_cnt[ci] < 65535u) per_caller_cnt[ci]++;
+                                break;
+                            }
+                            cj = (cj + 1) & hmask;
+                        }
+                    }
+                }
+            }
+
             int n_inlined = 0;
             MLIR_BlockHandle partial_slow[64];
             size_t n_pslow = 0;
@@ -1686,7 +1719,10 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                         j = (j + 1) & hmask;
                     }
                     if (!found) continue;
-                    bool reject_full = found->only_partial ||
+                    bool many_in_caller = per_caller_cnt && !is_large_caller &&
+                        found->has_call && found->is_fast_ret && found->n_ops > 80 &&
+                        per_caller_cnt[found - cands] >= 3u;
+                    bool reject_full = found->only_partial || many_in_caller ||
                         (found->has_loop && found->has_alloca && !caller_has_loop && caller_ops <= 40) ||
                         (found->only_few_calls && (round < 2 || is_large_caller || call_cnt[found - cands] > 2u)) ||
                         (round < 2 && !found->only_devirt && (found->is_fast_ret || found->has_loop || found->n_ops > 30 || found->need_const_arg)) ||
@@ -1741,6 +1777,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                     }
                 }
             }
+            if (per_caller_cnt) free(per_caller_cnt);
         }
         free(call_cnt);
         free(ht);
