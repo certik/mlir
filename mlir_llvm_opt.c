@@ -2104,6 +2104,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
             // str_format) bloats the caller and explodes register spills; prefer partial
             // inlining (fast path only) or leaving out-of-line instead.
             uint16_t *per_caller_cnt = (uint16_t *)calloc(nc, sizeof(uint16_t));
+            bool caller_has_nontail_call = false;
             if (per_caller_cnt) {
                 for (size_t b = 0; b < cnb; b++) {
                     MLIR_BlockHandle cbk = MLIR_GetRegionBlock(ctx, creg, b);
@@ -2112,6 +2113,20 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                         MLIR_OpHandle cop = MLIR_GetBlockOp(ctx, cbk, oi);
                         MLIR_OpType cot = MLIR_GetOpType(ctx, cop);
                         if (cot != OP_TYPE_LLVM_CALL && cot != OP_TYPE_FUNC_CALL) continue;
+                        if (!caller_has_nontail_call) {
+                            bool tc = false;
+                            if (oi + 2 == cno) {
+                                MLIR_OpHandle nx = MLIR_GetBlockOp(ctx, cbk, oi + 1);
+                                if (MLIR_GetOpType(ctx, nx) == OP_TYPE_LLVM_RETURN) {
+                                    size_t rn = MLIR_GetOpNumOperands(ctx, nx);
+                                    size_t cn_r = MLIR_GetOpNumResults(ctx, cop);
+                                    if ((rn == 0 && cn_r == 0) ||
+                                        (rn == 1 && cn_r == 1 && MLIR_GetOpOperand(ctx, nx, 0) == MLIR_GetOpResult(ctx, cop, 0)))
+                                        tc = true;
+                                }
+                            }
+                            if (!tc) caller_has_nontail_call = true;
+                        }
                         string cn = opt_strip_at(opt_attr_str(ctx, cop, MLIR_KEY_CALLEE));
                         if (!cn.size) cn = opt_strip_at(opt_attr_str(ctx, cop, MLIR_KEY_CALLEE_NAME));
                         if (!cn.size) continue;
@@ -2156,12 +2171,27 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                     bool many_in_caller = per_caller_cnt && !is_large_caller &&
                         found->has_call && found->is_fast_ret && found->n_ops > 80 &&
                         per_caller_cnt[found - cands] >= 3u;
-                    bool reject_full = found->only_partial || many_in_caller ||
+                    bool leaf_tail_poison = false;
+                    if (!caller_has_nontail_call && caller_ops > 40 && found->has_call && !found->only_devirt) {
+                        size_t bk_no = MLIR_GetBlockNumOps(ctx, bk);
+                        if (i + 2 == bk_no) {
+                            MLIR_OpHandle nx = MLIR_GetBlockOp(ctx, bk, i + 1);
+                            if (MLIR_GetOpType(ctx, nx) == OP_TYPE_LLVM_RETURN) {
+                                size_t rn = MLIR_GetOpNumOperands(ctx, nx);
+                                size_t cn_r = MLIR_GetOpNumResults(ctx, op);
+                                if ((rn == 0 && cn_r == 0) ||
+                                    (rn == 1 && cn_r == 1 && MLIR_GetOpOperand(ctx, nx, 0) == MLIR_GetOpResult(ctx, op, 0)))
+                                    leaf_tail_poison = true;
+                            }
+                        }
+                    }
+                    bool reject_full = found->only_partial || many_in_caller || leaf_tail_poison ||
                         (found->has_loop && found->has_alloca && !caller_has_loop && caller_ops <= 40) ||
                         (found->only_few_calls && (round < 2 || is_large_caller || call_cnt[found - cands] > 2u)) ||
                         (round < 2 && !found->only_devirt && (found->is_fast_ret || found->has_loop || found->n_ops > 30 || found->need_const_arg)) ||
                         (round == 2 && !found->only_devirt && !found->need_const_arg && found->has_loop) ||
-                        (found->has_loop && !found->only_devirt && !found->is_fast_ret && !found->need_const_arg && caller_has_loop && found->n_ops > 20) ||
+                        (found->has_loop && !found->only_devirt && !found->is_fast_ret && !found->need_const_arg && caller_has_loop &&
+                         found->n_ops > (found->has_call ? 20u : 45u)) ||
                         (is_large_caller && (found->n_ops > 200 || found->n_blocks > 28)) ||
                         (caller_ops > 5000 && found->has_loop);
                     if (reject_full) {
