@@ -70,7 +70,7 @@ static void agkb_bytes(AgKB *k, const char *b, size_t n) {
 static void agkb_u64(AgKB *k, uint64_t v) { agkb_bytes(k, (char *)&v, sizeof(v)); }
 static void agkb_i64(AgKB *k, int64_t v)  { agkb_bytes(k, (char *)&v, sizeof(v)); }
 
-typedef struct { uint64_t hash; size_t koff, klen; int64_t leader; } AgEnt;
+typedef struct { uint64_t hash; size_t koff, klen; int64_t leader; uint32_t cgen; size_t def_blk; int next; } AgEnt;
 typedef struct {
     AgEnt *ents; size_t n, cap;
     char  *kbytes; size_t kn, kcap;
@@ -95,31 +95,41 @@ static void aghash_reset(AgHash *m) {
     m->n = 0; m->kn = 0;
     for (size_t i = 0; i < m->nbuckets; i++) m->buckets[i] = -1;
 }
-// Look up `key`; if present return its leader (out!=NULL), else insert with
-// `leader` and return false.
+static void aghash_pop_to(AgHash *m, size_t saved_n, size_t saved_kn) {
+    while (m->n > saved_n) {
+        m->n--;
+        AgEnt *e = &m->ents[m->n];
+        size_t b = (size_t)(e->hash & (m->nbuckets - 1));
+        m->buckets[b] = e->next;
+    }
+    m->kn = saved_kn;
+}
+// Look up `key` at current call generation `cgen` (and optionally require same block
+// `bi` when `same_blk_only` is true); if present return its leader, else insert.
 static bool aghash_get_or_put(AgHash *m, const char *key, size_t klen,
-                              int64_t leader, int64_t *found) {
+                              int64_t leader, uint32_t cgen, size_t bi,
+                              bool same_blk_only, int64_t *found) {
     uint64_t h = ag_hash(key, klen);
     size_t b = (size_t)(h & (m->nbuckets - 1));
-    // linear scan of the bucket chain via open addressing on buckets[]
-    for (size_t probe = b; ; probe = (probe + 1) & (m->nbuckets - 1)) {
-        int idx = m->buckets[probe];
-        if (idx < 0) {
-            // empty bucket -> insert here
-            if ((size_t)m->n + 1 > m->cap) { m->cap <<= 1; m->ents = (AgEnt *)realloc(m->ents, m->cap * sizeof(AgEnt)); }
-            if (m->kn + klen > m->kcap) { while (m->kn + klen > m->kcap) m->kcap <<= 1; m->kbytes = (char *)realloc(m->kbytes, m->kcap); }
-            size_t koff = m->kn; memcpy(m->kbytes + koff, key, klen); m->kn += klen;
-            m->ents[m->n].hash = h; m->ents[m->n].koff = koff; m->ents[m->n].klen = klen;
-            m->ents[m->n].leader = leader;
-            m->buckets[probe] = (int)m->n; m->n++;
-            return false;
-        }
+    for (int idx = m->buckets[b]; idx >= 0; idx = m->ents[idx].next) {
         AgEnt *e = &m->ents[idx];
-        if (e->hash == h && e->klen == klen && memcmp(m->kbytes + e->koff, key, klen) == 0) {
+        if (e->hash == h && e->klen == klen && e->cgen == cgen &&
+            (!same_blk_only || e->def_blk == bi) &&
+            memcmp(m->kbytes + e->koff, key, klen) == 0) {
             if (found) *found = e->leader;
             return true;
         }
     }
+    if (m->n + 1 > m->cap) { m->cap <<= 1; m->ents = (AgEnt *)realloc(m->ents, m->cap * sizeof(AgEnt)); }
+    if (m->kn + klen > m->kcap) { while (m->kn + klen > m->kcap) m->kcap <<= 1; m->kbytes = (char *)realloc(m->kbytes, m->kcap); }
+    size_t koff = m->kn; memcpy(m->kbytes + koff, key, klen); m->kn += klen;
+    AgEnt *e = &m->ents[m->n];
+    e->hash = h; e->koff = koff; e->klen = klen;
+    e->leader = leader; e->cgen = cgen; e->def_blk = bi;
+    e->next = m->buckets[b];
+    m->buckets[b] = (int)m->n;
+    m->n++;
+    return false;
 }
 
 // ===========================================================================
@@ -134,6 +144,7 @@ static bool ag_is_arith(MLIR_Context *ctx, MLIR_OpHandle op) {
     case OP_TYPE_LLVM_SHL: case OP_TYPE_LLVM_LSHR: case OP_TYPE_LLVM_ASHR:
     case OP_TYPE_LLVM_SDIV: case OP_TYPE_LLVM_UDIV:
     case OP_TYPE_LLVM_SREM: case OP_TYPE_LLVM_UREM:
+    case OP_TYPE_LLVM_SEXT: case OP_TYPE_LLVM_ZEXT:
     case OP_TYPE_LLVM_ICMP:
         return true;
     default: return false;
@@ -359,22 +370,153 @@ static void ag_run_region(MLIR_Context *ctx, MLIR_RegionHandle region) {
     AgKB kb; agkb_init(&kb);
     AgList redundant; memset(&redundant, 0, sizeof(redundant));
 
-    for (size_t b = 0; b < nb; b++) {
-        aghash_reset(&tbl);                       // intra-block: reset per block
-        MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, region, b);
-        size_t no = MLIR_GetBlockNumOps(ctx, bk);
-        for (size_t i = 0; i < no; i++) {
-            MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
-            if (!ag_is_arith(ctx, op) || MLIR_GetOpNumResults(ctx, op) != 1) continue;
-            MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
-            int64_t dummy;
-            if (agmap_get(&spine, (uintptr_t)res, &dummy)) continue;   // spine add
-            ag_build_key(&kb, ctx, &repl, op);
-            int64_t leader;
-            if (aghash_get_or_put(&tbl, kb.p, kb.n, (int64_t)res, &leader)) {
-                // Redundant: forward this result to the earlier identical value.
-                agmap_put(&repl, (uintptr_t)res, leader);
-                aglist_push(&redundant, op);
+    if (nb > 1 && nb <= 4096) {
+        // Call-free dominator-tree GVN: CSE identical pure arithmetic across
+        // dominated blocks as long as no call intervenes (avoiding extra spills).
+        MLIR_BlockHandle *blks = (MLIR_BlockHandle *)malloc(nb * sizeof(MLIR_BlockHandle));
+        AgMap bidx; agmap_init(&bidx, nb);
+        for (size_t b = 0; b < nb; b++) {
+            blks[b] = MLIR_GetRegionBlock(ctx, region, b);
+            agmap_put(&bidx, (uintptr_t)blks[b], (int64_t)b);
+        }
+        size_t *succ_off = (size_t *)calloc(nb + 1, sizeof(size_t));
+        size_t *pred_off = (size_t *)calloc(nb + 1, sizeof(size_t));
+        size_t nedge = 0;
+        for (size_t b = 0; b < nb; b++) {
+            size_t no = MLIR_GetBlockNumOps(ctx, blks[b]);
+            if (no == 0) continue;
+            MLIR_OpHandle t = MLIR_GetBlockOp(ctx, blks[b], no - 1);
+            size_t ns = MLIR_GetOpNumSuccessors(ctx, t);
+            for (size_t s = 0; s < ns; s++) {
+                int64_t ti;
+                if (agmap_get(&bidx, (uintptr_t)MLIR_GetOpSuccessor(ctx, t, s), &ti)) {
+                    succ_off[b + 1]++; pred_off[(size_t)ti + 1]++; nedge++;
+                }
+            }
+        }
+        for (size_t b = 0; b < nb; b++) { succ_off[b + 1] += succ_off[b]; pred_off[b + 1] += pred_off[b]; }
+        size_t *succ = (size_t *)malloc((nedge ? nedge : 1) * sizeof(size_t));
+        size_t *pred = (size_t *)malloc((nedge ? nedge : 1) * sizeof(size_t));
+        size_t *sc = (size_t *)calloc(nb, sizeof(size_t));
+        size_t *pc = (size_t *)calloc(nb, sizeof(size_t));
+        for (size_t b = 0; b < nb; b++) {
+            size_t no = MLIR_GetBlockNumOps(ctx, blks[b]);
+            if (no == 0) continue;
+            MLIR_OpHandle t = MLIR_GetBlockOp(ctx, blks[b], no - 1);
+            size_t ns = MLIR_GetOpNumSuccessors(ctx, t);
+            for (size_t s = 0; s < ns; s++) {
+                int64_t ti;
+                if (agmap_get(&bidx, (uintptr_t)MLIR_GetOpSuccessor(ctx, t, s), &ti)) {
+                    succ[succ_off[b] + sc[b]++] = (size_t)ti;
+                    pred[pred_off[(size_t)ti] + pc[(size_t)ti]++] = b;
+                }
+            }
+        }
+        free(sc); free(pc); agmap_free(&bidx);
+
+        // Compute RPO + Cooper-Harvey-Kennedy idoms.
+        char *vis = (char *)calloc(nb, 1);
+        size_t *stk = (size_t *)malloc(nb * sizeof(size_t));
+        size_t *it  = (size_t *)malloc(nb * sizeof(size_t));
+        size_t *po  = (size_t *)malloc(nb * sizeof(size_t));
+        size_t *po_num = (size_t *)malloc(nb * sizeof(size_t));
+        size_t *rpo = (size_t *)malloc(nb * sizeof(size_t));
+        size_t *idom = (size_t *)malloc(nb * sizeof(size_t));
+        for (size_t i = 0; i < nb; i++) { po_num[i] = SIZE_MAX; idom[i] = SIZE_MAX; }
+        size_t sp = 0, npo = 0;
+        stk[sp] = 0; it[sp] = 0; vis[0] = 1; sp++;
+        while (sp > 0) {
+            size_t b = stk[sp - 1];
+            size_t e0 = succ_off[b], e1 = succ_off[b + 1];
+            if (it[sp - 1] < e1 - e0) {
+                size_t s = succ[e0 + it[sp - 1]++];
+                if (!vis[s]) { vis[s] = 1; stk[sp] = s; it[sp] = 0; sp++; }
+            } else { po[npo++] = b; sp--; }
+        }
+        for (size_t i = 0; i < npo; i++) { po_num[po[i]] = i; rpo[i] = po[npo - 1 - i]; }
+        idom[0] = 0;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 1; i < npo; i++) {
+                size_t b = rpo[i], ni = SIZE_MAX;
+                for (size_t e = pred_off[b]; e < pred_off[b + 1]; e++) {
+                    size_t p = pred[e];
+                    if (po_num[p] == SIZE_MAX || idom[p] == SIZE_MAX) continue;
+                    if (ni == SIZE_MAX) ni = p;
+                    else {
+                        size_t a = p, c = ni;
+                        while (a != c) {
+                            while (po_num[a] < po_num[c]) a = idom[a];
+                            while (po_num[c] < po_num[a]) c = idom[c];
+                        }
+                        ni = a;
+                    }
+                }
+                if (ni != SIZE_MAX && idom[b] != ni) { idom[b] = ni; changed = true; }
+            }
+        }
+        size_t *dom_off = (size_t *)calloc(nb + 1, sizeof(size_t));
+        for (size_t b = 1; b < nb; b++) if (idom[b] != SIZE_MAX) dom_off[idom[b] + 1]++;
+        for (size_t b = 0; b < nb; b++) dom_off[b + 1] += dom_off[b];
+        size_t *dom_ch = (size_t *)malloc((dom_off[nb] ? dom_off[nb] : 1) * sizeof(size_t));
+        size_t *dfill = (size_t *)calloc(nb, sizeof(size_t));
+        for (size_t b = 1; b < nb; b++) if (idom[b] != SIZE_MAX) dom_ch[dom_off[idom[b]] + dfill[idom[b]]++] = b;
+        free(dfill); free(vis); free(stk); free(it); free(po); free(po_num); free(rpo);
+        free(succ_off); free(pred_off); free(succ); free(pred); free(idom);
+
+        // Iterative DFS walk of the dominator tree with scoped hash table.
+        typedef struct { size_t bi, sn, skn; uint32_t cgen; bool exit; } AgFrame;
+        size_t fcap = 64, fsp = 0;
+        AgFrame *fst = (AgFrame *)malloc(fcap * sizeof(AgFrame));
+        fst[fsp++] = (AgFrame){ 0, 0, 0, 0, false };
+        uint32_t cur_cgen = 0;
+        while (fsp > 0) {
+            AgFrame fr = fst[--fsp];
+            if (fr.exit) { aghash_pop_to(&tbl, fr.sn, fr.skn); cur_cgen = fr.cgen; continue; }
+            size_t sn = tbl.n, skn = tbl.kn; uint32_t scg = cur_cgen;
+            MLIR_BlockHandle bk = blks[fr.bi];
+            size_t no = MLIR_GetBlockNumOps(ctx, bk);
+            for (size_t i = 0; i < no; i++) {
+                MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
+                MLIR_OpType ot = MLIR_GetOpType(ctx, op);
+                if (ot == OP_TYPE_LLVM_CALL || ot == OP_TYPE_FUNC_CALL) { cur_cgen++; continue; }
+                if (!ag_is_arith(ctx, op) || MLIR_GetOpNumResults(ctx, op) != 1) continue;
+                MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
+                int64_t dummy;
+                if (agmap_get(&spine, (uintptr_t)res, &dummy)) continue;
+                ag_build_key(&kb, ctx, &repl, op);
+                int64_t leader;
+                bool same_blk = (ot == OP_TYPE_LLVM_ICMP); // keep icmp->cond_br fusion local
+                if (aghash_get_or_put(&tbl, kb.p, kb.n, (int64_t)res, cur_cgen, fr.bi, same_blk, &leader)) {
+                    agmap_put(&repl, (uintptr_t)res, leader);
+                    aglist_push(&redundant, op);
+                }
+            }
+            size_t nch = dom_off[fr.bi + 1] - dom_off[fr.bi];
+            if (fsp + nch + 2 > fcap) { while (fsp + nch + 2 > fcap) fcap <<= 1; fst = (AgFrame *)realloc(fst, fcap * sizeof(AgFrame)); }
+            fst[fsp++] = (AgFrame){ fr.bi, sn, skn, scg, true };
+            for (size_t e = dom_off[fr.bi]; e < dom_off[fr.bi + 1]; e++)
+                fst[fsp++] = (AgFrame){ dom_ch[e], 0, 0, 0, false };
+        }
+        free(fst); free(dom_off); free(dom_ch); free(blks);
+    } else {
+        for (size_t b = 0; b < nb; b++) {
+            aghash_reset(&tbl);
+            MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, region, b);
+            size_t no = MLIR_GetBlockNumOps(ctx, bk);
+            for (size_t i = 0; i < no; i++) {
+                MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
+                if (!ag_is_arith(ctx, op) || MLIR_GetOpNumResults(ctx, op) != 1) continue;
+                MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
+                int64_t dummy;
+                if (agmap_get(&spine, (uintptr_t)res, &dummy)) continue;
+                ag_build_key(&kb, ctx, &repl, op);
+                int64_t leader;
+                if (aghash_get_or_put(&tbl, kb.p, kb.n, (int64_t)res, 0, b, true, &leader)) {
+                    agmap_put(&repl, (uintptr_t)res, leader);
+                    aglist_push(&redundant, op);
+                }
             }
         }
     }
