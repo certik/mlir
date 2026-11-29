@@ -628,6 +628,22 @@ uint32_t mlir_regalloc_fast(MLIR_Context *ctx, MLIR_RegionHandle reg,
 // ===========================================================================
 // Global (whole-function) linear-scan allocator + block-local fallback.
 // ===========================================================================
+static inline bool ra_is_remat_passthrough(MLIR_OpType ot) {
+    return ot == OP_TYPE_LLVM_GEP || ot == OP_TYPE_LLVM_PTRTOINT || ot == OP_TYPE_LLVM_INTTOPTR;
+}
+
+static inline MLIR_ValueHandle ra_unwrap_remat_skip(MLIR_Context *ctx, const RegTarget *T, MLIR_ValueHandle ov) {
+    if (!T->remat_skip) return ov;
+    int32_t dmy = 0;
+    for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+        MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+        if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
+            ov = MLIR_GetOpOperand(ctx, gd, 0);
+        else break;
+    }
+    return ov;
+}
+
 uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                   size_t n_blocks, SlotMap *rm,
                                   SlotMap *sm, int32_t *out_nslots,
@@ -938,7 +954,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         for (size_t i = 0; i < no; i++) {
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
             if (ra_is_folded(T, ctx, op)) { op_pos++; continue; }
-            if (T->remat_skip && MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_GEP &&
+            if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
                 MLIR_GetOpNumResults(ctx, op) == 1) {
                 int32_t dmy = 0;
                 if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) { op_pos++; continue; }
@@ -951,7 +967,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     int32_t dmy = 0;
                     for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
                         MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
-                        if (gd != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, gd) == OP_TYPE_LLVM_GEP)
+                        if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
                             ov = MLIR_GetOpOperand(ctx, gd, 0);
                         else break;
                     }
@@ -1044,7 +1060,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             for (size_t i = 0; i < no; i++) {
                 MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
                 if (ra_is_folded(T, ctx, op)) { op_pos++; continue; }
-                if (T->remat_skip && MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_GEP &&
+                if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
                     MLIR_GetOpNumResults(ctx, op) == 1) {
                     int32_t dmy = 0;
                     if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) { op_pos++; continue; }
@@ -1057,7 +1073,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         int32_t dmy = 0;
                         for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
                             MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
-                            if (gd != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, gd) == OP_TYPE_LLVM_GEP)
+                            if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
                                 ov = MLIR_GetOpOperand(ctx, gd, 0);
                             else break;
                         }
@@ -1088,7 +1104,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
                     for (size_t k = 0; k < nso; k++) {
                         uint32_t vi;
-                        if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &vi))
+                        if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi))
                             RA_RECORD_USE(vi, b, up, w);
                         uint32_t avi;
                         if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &avi) &&
@@ -1337,7 +1353,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
                             for (size_t k = 0; k < nso; k++) {
                                 uint32_t vi;
-                                if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &vi) &&
+                                if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi) &&
                                     glob_id[vi] != UINT32_MAX) a64_bs_set(live_g, glob_id[vi]);
                             }
                         }
@@ -1347,7 +1363,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     for (size_t ii = no; ii-- > (size_t)fci; ) {
                         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, ii);
                         if (ra_is_folded(T, ctx, op)) continue;
-                        if (T->remat_skip && MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_GEP &&
+                        if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
                             MLIR_GetOpNumResults(ctx, op) == 1) {
                             int32_t dmy = 0;
                             if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) continue;
@@ -1391,7 +1407,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                 int32_t dmy = 0;
                                 for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
                                     MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
-                                    if (gd != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, gd) == OP_TYPE_LLVM_GEP)
+                                    if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
                                         ov = MLIR_GetOpOperand(ctx, gd, 0);
                                     else break;
                                 }
@@ -2172,7 +2188,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                             int32_t dmy = 0;
                                             for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
                                                 MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
-                                                if (gd != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, gd) == OP_TYPE_LLVM_GEP) {
+                                                if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd))) {
                                                     ov = MLIR_GetOpOperand(ctx, gd, 0);
                                                     if (ov == uh) { ok = false; break; }
                                                 } else break;
@@ -2337,7 +2353,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                 size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
                                 for (size_t k = 0; k < nso; k++) {
                                     uint32_t vi;
-                                    if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &vi) &&
+                                    if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi) &&
                                         glob_id[vi] != UINT32_MAX) a64_bs_set(live_g, glob_id[vi]);
                                 }
                             }
@@ -2347,7 +2363,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         for (size_t ii = no; ii-- > (size_t)fci; ) {
                             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, ii);
                             if (ra_is_folded(T, ctx, op)) continue;
-                            if (T->remat_skip && MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_GEP &&
+                            if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
                                 MLIR_GetOpNumResults(ctx, op) == 1) {
                                 int32_t dmy = 0;
                                 if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) continue;
@@ -2399,7 +2415,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                     int32_t dmy = 0;
                                     for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
                                         MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
-                                        if (gd != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, gd) == OP_TYPE_LLVM_GEP)
+                                        if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
                                             ov = MLIR_GetOpOperand(ctx, gd, 0);
                                         else break;
                                     }

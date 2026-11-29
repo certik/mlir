@@ -383,8 +383,23 @@ static RegTarget x64_regtarget(void) {
     T.remat_alloca = true;
     return T;
 }
+// Unwrap zero-cost 64-bit ptrtoint/inttoptr casts tracked in `F->gep_skip`.
+static inline MLIR_ValueHandle x64_unwrap_noop_cast(FnCtx *F, MLIR_ValueHandle v) {
+    if (!F->has_gep_skip) return v;
+    int32_t dmy = 0;
+    for (int hop = 0; hop < 4 && sm_get_fast(&F->gep_skip, v, &dmy); hop++) {
+        MLIR_OpHandle d = MLIR_GetValueDefiningOp(F->ctx, v);
+        if (d == MLIR_INVALID_HANDLE) break;
+        MLIR_OpType dt = MLIR_GetOpType(F->ctx, d);
+        if (dt == OP_TYPE_LLVM_PTRTOINT || dt == OP_TYPE_LLVM_INTTOPTR)
+            v = MLIR_GetOpOperand(F->ctx, d, 0);
+        else break;
+    }
+    return v;
+}
 // True (with *reg set) if value `v` has a physical-register home.
 static inline bool val_in_reg(FnCtx *F, MLIR_ValueHandle v, uint8_t *reg) {
+    v = x64_unwrap_noop_cast(F, v);
     int32_t r;
     if (sm_get_fast(&F->rm, v, &r)) { *reg = (uint8_t)r; return true; }
     return false;
@@ -877,6 +892,7 @@ static bool op_is_addressof(MLIR_Context *ctx, MLIR_OpHandle op) {
 
 // Load an operand value into `reg`, using caller-supplied width `w` (0=32b, 1=64b).
 static void load_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
+    v = x64_unwrap_noop_cast(F, v);
     // Fast path: mlir_regalloc_fast never puts rematerialized ops (constant,
     // zero, null, undef, addressof) in rm or spill, so check those dense maps
     // before MLIR_GetValueDefiningOp.
@@ -1018,6 +1034,7 @@ static inline uint8_t val_reg_or_load(FnCtx *F, MLIR_ValueHandle v, uint8_t scra
     return scratch;
 }
 static inline bool alloca_slot(FnCtx *F, MLIR_ValueHandle v, int32_t *out_off) {
+    v = x64_unwrap_noop_cast(F, v);
     MLIR_OpHandle def = MLIR_GetValueDefiningOp(F->ctx, v);
     if (def == MLIR_INVALID_HANDLE || MLIR_GetOpType(F->ctx, def) != OP_TYPE_LLVM_ALLOCA)
         return false;

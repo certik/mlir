@@ -690,6 +690,7 @@ static void x64_val_home(FnCtx *F, MLIR_ValueHandle v, bool is_src,
                          int *out_reg, int32_t *out_slot) {
     *out_reg = -1;
     *out_slot = 0;
+    if (is_src) v = x64_unwrap_noop_cast(F, v);
     if (is_src && !F->fast_ra) {
         MLIR_OpHandle def = MLIR_GetValueDefiningOp(F->ctx, v);
         int64_t dummy;
@@ -1470,6 +1471,10 @@ static void lower_op(FnCtx *F, MLIR_OpHandle op, SymSet *refs) {
     }
     case OP_TYPE_LLVM_INTTOPTR: case OP_TYPE_LLVM_PTRTOINT: case OP_TYPE_LLVM_BITCAST: {
         MLIR_ValueHandle r = MLIR_GetOpResult(ctx, op, 0);
+        if (F->has_gep_skip) {
+            int32_t dmy = 0;
+            if (sm_get_fast(&F->gep_skip, r, &dmy)) return;
+        }
         load_val(F, MLIR_GetOpOperand(ctx, op, 0), RAX);
         store_val(F, r, RAX);
         return;
@@ -7741,6 +7746,12 @@ static void x64_build_remat_skip(MLIR_Context *ctx, MLIR_RegionHandle reg, size_
             } else if (MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_GEP) {
                 int64_t off = 0;
                 if (x64_gep_const_offset(ctx, op, &off)) k = 1;
+            } else if (MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_PTRTOINT) {
+                MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
+                if (int_bits(ctx, res) == 64) k = 3;
+            } else if (MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_INTTOPTR) {
+                MLIR_ValueHandle src = MLIR_GetOpOperand(ctx, op, 0);
+                if (int_bits(ctx, src) == 64) k = 3;
             }
             if (k != 0) {
                 if (n_cand == 0) {
@@ -7798,7 +7809,7 @@ static void x64_build_remat_skip(MLIR_Context *ctx, MLIR_RegionHandle reg, size_
                                       (ot == OP_TYPE_LLVM_STORE && k == 1) ||
                                       (ot == OP_TYPE_LLVM_GEP && k == 0 && x64_gep_const_offset(ctx, op, &child_off));
                             if (!ok) bad[ci] = 1;
-                        } else {
+                        } else if (kind[ci] == 2) {
                             // ICMP: allowed ONLY once, as COND_BR op0!
                             if (ot == OP_TYPE_LLVM_COND_BR && k == 0) {
                                 ic_uses[ci]++;
@@ -7807,6 +7818,7 @@ static void x64_build_remat_skip(MLIR_Context *ctx, MLIR_RegionHandle reg, size_
                                 bad[ci] = 1;
                             }
                         }
+                        // kind[ci] == 3 (64-bit PTRTOINT/INTTOPTR): valid everywhere!
                         break;
                     }
                     s = (s + 1) & hmask;
@@ -7820,7 +7832,7 @@ static void x64_build_remat_skip(MLIR_Context *ctx, MLIR_RegionHandle reg, size_
                         uintptr_t uv = (uintptr_t)MLIR_GetOpSuccessorOperand(ctx, op, si, k);
                         size_t s = (uv * 1099511628211ull) & hmask;
                         while (hk[s]) {
-                            if (hk[s] == uv) { bad[hv[s]] = 1; break; }
+                            if (hk[s] == uv) { if (kind[hv[s]] != 3) bad[hv[s]] = 1; break; }
                             s = (s + 1) & hmask;
                         }
                     }
@@ -7831,7 +7843,7 @@ static void x64_build_remat_skip(MLIR_Context *ctx, MLIR_RegionHandle reg, size_
     // Reject chains > 3 hops FIRST, then propagate `bad` from child GEPs to parent GEPs
     // (matching the 4-hop limit in LOAD/STORE and mlir_regalloc remat_skip).
     for (size_t i = 0; i < n_cand; i++) {
-        if (kind[i] != 1 || bad[i]) continue;
+        if ((kind[i] != 1 && kind[i] != 3) || bad[i]) continue;
         MLIR_ValueHandle cur = cand[i];
         int hops = 0;
         while (hops < 5) {
@@ -7841,7 +7853,7 @@ static void x64_build_remat_skip(MLIR_Context *ctx, MLIR_RegionHandle reg, size_
             size_t s = (pv * 1099511628211ull) & hmask;
             bool found = false;
             while (hk[s]) {
-                if (hk[s] == pv && kind[hv[s]] == 1 && !bad[hv[s]]) { found = true; cur = cand[hv[s]]; break; }
+                if (hk[s] == pv && (kind[hv[s]] == 1 || kind[hv[s]] == 3) && !bad[hv[s]]) { found = true; cur = cand[hv[s]]; break; }
                 s = (s + 1) & hmask;
             }
             if (!found) break;
