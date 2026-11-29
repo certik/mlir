@@ -271,6 +271,20 @@ typedef struct {
 } BrFix;
 
 typedef struct {
+    uint32_t lea_disp_off; // offset of rel32 in `lea rcx, [rip + disp32]`
+    uint32_t span;         // number of table entries
+    int     *targets;      // target block index for each entry [0..span-1]
+} X64JTab;
+
+typedef struct {
+    int              pad_lbl;
+    MLIR_OpHandle    term_op;
+    size_t           succ_idx;
+    MLIR_BlockHandle tgt_blk;
+    int              tgt_lbl;
+} X64ColdPad;
+
+typedef struct {
     MLIR_Context *ctx;
     ObjFunc      *f;
     VMap          slots;     // value -> rbp-relative byte offset (positive = below rbp)
@@ -290,37 +304,111 @@ typedef struct {
     // register allocation (shared mlir_regalloc): value -> physical register.
     // Values absent from `rm` live in `spill` (shared global-alloc slots) or `slots`.
     SlotMap       rm;
+    SlotMap       xrm;       // FP value -> XMM register (2..15, caller-saved)
+    bool          has_xrm;
+    SlotMap       gep_skip;  // folded const-offset GEPs & fused ICMPs (no reg/slot)
+    bool          has_gep_skip;
     SlotMap       spill;
     bool          has_spill;
+    SlotMap       call_save_mask; // (ValueHandle)call_op -> live caller-saved pool bitmask
+    bool          has_call_save;
+    int           call_save_ncaller;
+    uint8_t       call_save_reg[8];
+    int32_t       call_save_off[8];
     bool          fast_ra;   // true when mlir_regalloc_fast ran (never maps remat ops)
     uint32_t      used_mask; // callee-saved pool regs the allocator used
     int32_t       cs_base;   // rbp offset base of the callee-saved spill area
     int           n_cs;      // # of callee-saved regs to save/restore
     uint8_t       cs_reg[8]; // those registers, in save order
-    // block layout
-    uint32_t     *block_off; // code offset of each block (filled as emitted)
-    size_t        n_blocks;
+    bool          omit_fp;       // true when frame pointer (rbp) is omitted (0-slot frame)
+    bool          fp_pad;        // true when omit_fp needs 8-byte rsp alignment pad for calls
+    bool          use_rsp_frame; // true when frame slots use [rsp + (frame - off)], freeing RBP as 6th callee-saved reg
+    int32_t       rsp_delta;     // temporary rsp decrease during nargs>6 call-arg pushes (when use_rsp_frame)
+    bool          has_alloca;    // true when function has any llvm.alloca (disables sibling tail calls)
+    bool          has_vastart;   // true when function has llvm.intr.vastart (disables sibling tail calls)
+    // intra-function branch fixups (used by x64_encode_block)
     BrFix        *fix; size_t n_fix, c_fix;
+    X64JTab      *jtabs; size_t n_jtabs, c_jtabs;
+    X64ColdPad   *cold_pads; size_t n_cold_pads, c_cold_pads;
     uint32_t      n_fixed;   // # of fixed (named) params, for llvm.intr.vastart
     bool          ok;
+    // x64.* MLIR dialect lowering state: non-NULL during llvm.* -> x64.* isel,
+    // MLIR_INVALID_HANDLE during x64_encode_block (and synth_start/synth_thunk).
+    MLIR_BlockHandle x64_blk;
+    MLIR_Builder     x64_bd;
+    MLIR_TypeHandle  x64_i64;
+    int              x64_next_label;
+    // Per-value use counts (clamped at 2) when !fast_ra and def-use tracking is off,
+    // so icmp -> cond_br fusion works at -O1/-O2.
+    uint8_t         *use_cnt;
+    uintptr_t        use_base;
+    size_t           use_len;
+    // Per-block state for fusing adjacent div+rem on identical operands into one x86 div/idiv.
+    MLIR_BlockHandle cur_blk;
+    size_t           cur_blk_end;
+    size_t           cur_op_idx;
+    MLIR_OpHandle    fused_div_skip;
 } FnCtx;
 
-// Register pool for the x86_64 backend. Arg registers (rcx/rdx/rsi/rdi/r8/r9)
-// and the implicit-clobber registers (rdx by mul/div, rcx by shifts) are kept
-// OUT of the pool, along with the rax/r11 scratch pair, so that param homing and
-// call-argument setup never alias a live home and need no parallel move. That
-// leaves r10 (caller-saved) + rbx/r12..r15 (callee-saved) allocatable.
+static inline void x64_emit0(FnCtx *F, MLIR_OpType t) {
+    MLIR_BuildVoid(&F->x64_bd, t);
+}
+static inline void x64_emit1(FnCtx *F, MLIR_OpType t, int64_t v) {
+    MLIR_BuildVoidInlineI64(&F->x64_bd, t, v);
+}
+static inline void x64_emit2i(FnCtx *F, MLIR_OpType t, int64_t v, int64_t imm) {
+    MLIR_BuildVoid2Attr(&F->x64_bd, t,
+                        MLIR_KEY_VALUE, MLIR_CreateAttributeInteger(F->ctx, v, F->x64_i64),
+                        MLIR_KEY_IMM,   MLIR_CreateAttributeInteger(F->ctx, imm, F->x64_i64));
+}
+static inline void x64_emit1s(FnCtx *F, MLIR_OpType t, string sym) {
+    MLIR_BuildVoidAttr(&F->x64_bd, t, MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(F->ctx, sym));
+}
+static inline void x64_emit2s(FnCtx *F, MLIR_OpType t, int64_t v, string sym) {
+    MLIR_BuildVoid2Attr(&F->x64_bd, t,
+                        MLIR_KEY_VALUE,    MLIR_CreateAttributeInteger(F->ctx, v, F->x64_i64),
+                        MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(F->ctx, sym));
+}
+
+// Register pool for the x86_64 backend.
+// Caller-saved: r10, r8, r9, rsi, rdi (entry param homing and call arg setup
+// use parallel-move resolution so arg regs can live in the pool).
+// Callee-saved: rbx, r12..r15.
+// Kept outside pool as scratch/implicit-clobber regs: rax, rcx, rdx, r11.
 static RegTarget x64_regtarget(void) {
     RegTarget T; memset(&T, 0, sizeof(T));
-    T.npool = 6; T.ncaller = 1; T.nhome = 3;
-    T.pool[0] = R10;
-    T.pool[1] = RBX; T.pool[2] = R12; T.pool[3] = R13; T.pool[4] = R14; T.pool[5] = R15;
+    T.npool = 10; T.ncaller = 5; T.nhome = 3;
+    T.pool[0] = R10; T.pool[1] = R8; T.pool[2] = R9; T.pool[3] = RSI; T.pool[4] = RDI;
+    T.pool[5] = RBX; T.pool[6] = R12; T.pool[7] = R13; T.pool[8] = R14; T.pool[9] = R15;
+    T.remat_alloca = true;
     return T;
+}
+// Unwrap zero-cost 64-bit ptrtoint/inttoptr casts tracked in `F->gep_skip`.
+static inline MLIR_ValueHandle x64_unwrap_noop_cast(FnCtx *F, MLIR_ValueHandle v) {
+    if (!F->has_gep_skip) return v;
+    int32_t dmy = 0;
+    for (int hop = 0; hop < 4 && sm_get_fast(&F->gep_skip, v, &dmy); hop++) {
+        MLIR_OpHandle d = MLIR_GetValueDefiningOp(F->ctx, v);
+        if (d == MLIR_INVALID_HANDLE) break;
+        MLIR_OpType dt = MLIR_GetOpType(F->ctx, d);
+        if (dt == OP_TYPE_LLVM_PTRTOINT || dt == OP_TYPE_LLVM_INTTOPTR)
+            v = MLIR_GetOpOperand(F->ctx, d, 0);
+        else break;
+    }
+    return v;
 }
 // True (with *reg set) if value `v` has a physical-register home.
 static inline bool val_in_reg(FnCtx *F, MLIR_ValueHandle v, uint8_t *reg) {
+    v = x64_unwrap_noop_cast(F, v);
     int32_t r;
     if (sm_get_fast(&F->rm, v, &r)) { *reg = (uint8_t)r; return true; }
+    return false;
+}
+// True (with *xreg set) if FP value `v` has a physical XMM register home (xmm2..xmm15).
+static inline bool val_in_xmm(FnCtx *F, MLIR_ValueHandle v, uint8_t *xreg) {
+    if (!F->has_xrm) return false;
+    int32_t r;
+    if (sm_get_fast(&F->xrm, v, &r)) { *xreg = (uint8_t)r; return true; }
     return false;
 }
 
@@ -347,6 +435,15 @@ static inline void modrm(FnCtx *F, int mod, int reg, int rm) {
 
 // mov reg, imm  (w=1 -> full 64-bit immediate via movabs)
 static void mov_ri(FnCtx *F, uint8_t reg, int64_t imm, int w) {
+    if (F->x64_blk) {
+        if (!w || (imm >= INT32_MIN && imm <= INT32_MAX)) {
+            x64_emit1(F, OP_TYPE_X64_MOV_RI32,
+                      (int64_t)reg | ((int64_t)w << 8) | ((int64_t)(uint32_t)(int32_t)imm << 32));
+        } else {
+            x64_emit2i(F, OP_TYPE_X64_MOV_RI, (int64_t)reg | ((int64_t)w << 8), imm);
+        }
+        return;
+    }
     if (imm == 0) {
         // xor reg32, reg32 (2-3 bytes, zero-extends to 64 bits)
         uint8_t rv = (uint8_t)(0x40 | ((reg >= 8) << 2) | (reg >= 8));
@@ -373,6 +470,11 @@ static void mov_ri(FnCtx *F, uint8_t reg, int64_t imm, int w) {
 }
 // generic ALU r/m64-or-32, r : opcode form (dst = dst OP src)
 static inline void alu_rr(FnCtx *F, uint8_t op, uint8_t dst, uint8_t src, int w) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_ALU_RR,
+                  (int64_t)dst | ((int64_t)src << 4) | ((int64_t)w << 8) | ((int64_t)op << 12));
+        return;
+    }
     Buf *b = &F->f->code;
     if (b->len + 3 > b->cap) buf_grow(b, 3);
     uint8_t *p = b->data + b->len;
@@ -384,6 +486,11 @@ static inline void alu_rr(FnCtx *F, uint8_t op, uint8_t dst, uint8_t src, int w)
 }
 // ALU r/m64-or-32, imm8/imm32 (ext: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp)
 static inline void alu_ri(FnCtx *F, uint8_t ext, uint8_t dst, int32_t imm, int w) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_ALU_RI,
+                  (int64_t)dst | ((int64_t)ext << 4) | ((int64_t)w << 8) | ((int64_t)(uint32_t)imm << 32));
+        return;
+    }
     Buf *b = &F->f->code;
     if (b->len + 7 > b->cap) buf_grow(b, 7);
     uint8_t *p = b->data + b->len;
@@ -404,95 +511,97 @@ static inline void alu_ri(FnCtx *F, uint8_t ext, uint8_t dst, int32_t imm, int w
     b->len = (size_t)(p - b->data);
 }
 static inline void mov_rr(FnCtx *F, uint8_t dst, uint8_t src, int w) {
-    if (dst == src) return;
+    if (dst == src && w) return;
+    if (dst == src && !w) return;
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_MOV_RR,
+                  (int64_t)dst | ((int64_t)src << 4) | ((int64_t)w << 8));
+        return;
+    }
     alu_rr(F, 0x89, dst, src, w);
 }
 static void imul_rr(FnCtx *F, uint8_t dst, uint8_t src, int w) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_IMUL_RR,
+                  (int64_t)dst | ((int64_t)src << 4) | ((int64_t)w << 8));
+        return;
+    }
     rex(F, w, dst, 0, src);
     eb(F, 0x0F); eb(F, 0xAF);
     modrm(F, 3, dst, src);
 }
-// load reg, [rbp - off]
-static inline void load_rbp(FnCtx *F, uint8_t reg, int32_t off, int w) {
-    Buf *b = &F->f->code;
-    if (b->len + 7 > b->cap) buf_grow(b, 7);
-    uint8_t *p = b->data + b->len;
-    uint8_t rv = (uint8_t)(0x40 | (w << 3) | ((reg >= 8) << 2));
-    if (rv != 0x40 || w) *p++ = rv;
-    *p++ = 0x8B;
-    int32_t d = -off;
-    if (d >= -128 && d <= 127) {
-        *p++ = (uint8_t)(0x40 | ((reg & 7) << 3) | RBP);
-        *p++ = (uint8_t)(int8_t)d;
+// Emit ModRM (+ SIB/disp) for a frame slot: [rsp + frame - off] if use_rsp_frame, else [rbp - off].
+static inline void emit_frame_modrm(FnCtx *F, uint8_t reg, int32_t off) {
+    if (F->use_rsp_frame) {
+        int32_t d = (int32_t)F->frame - off;
+        if (d == 0)                     { modrm(F, 0, reg, RSP); eb(F, 0x24); }
+        else if (d >= -128 && d <= 127) { modrm(F, 1, reg, RSP); eb(F, 0x24); eb(F, (uint8_t)(int8_t)d); }
+        else                            { modrm(F, 2, reg, RSP); eb(F, 0x24); e32(F, (uint32_t)d); }
     } else {
-        *p++ = (uint8_t)(0x80 | ((reg & 7) << 3) | RBP);
-        uint32_t u = (uint32_t)d;
-        p[0] = (uint8_t)(u & 0xff); p[1] = (uint8_t)((u >> 8) & 0xff);
-        p[2] = (uint8_t)((u >> 16) & 0xff); p[3] = (uint8_t)((u >> 24) & 0xff);
-        p += 4;
+        int32_t d = -off;
+        if (d >= -128 && d <= 127) { modrm(F, 1, reg, RBP); eb(F, (uint8_t)(int8_t)d); }
+        else                       { modrm(F, 2, reg, RBP); e32(F, (uint32_t)d); }
     }
-    b->len = (size_t)(p - b->data);
 }
-// store [rbp - off], reg
-static inline void store_rbp(FnCtx *F, int32_t off, uint8_t reg, int w) {
-    Buf *b = &F->f->code;
-    if (b->len + 7 > b->cap) buf_grow(b, 7);
-    uint8_t *p = b->data + b->len;
-    uint8_t rv = (uint8_t)(0x40 | (w << 3) | ((reg >= 8) << 2));
-    if (rv != 0x40 || w) *p++ = rv;
-    *p++ = 0x89;
-    int32_t d = -off;
-    if (d >= -128 && d <= 127) {
-        *p++ = (uint8_t)(0x40 | ((reg & 7) << 3) | RBP);
-        *p++ = (uint8_t)(int8_t)d;
-    } else {
-        *p++ = (uint8_t)(0x80 | ((reg & 7) << 3) | RBP);
-        uint32_t u = (uint32_t)d;
-        p[0] = (uint8_t)(u & 0xff); p[1] = (uint8_t)((u >> 8) & 0xff);
-        p[2] = (uint8_t)((u >> 16) & 0xff); p[3] = (uint8_t)((u >> 24) & 0xff);
-        p += 4;
+// load reg, [rbp - off] (or [rsp + frame - off])
+static inline void load_rbp(FnCtx *F, uint8_t reg, int32_t off, int w) {
+    if (F->use_rsp_frame) off -= F->rsp_delta;
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_LOAD_RBP,
+                  (int64_t)reg | ((int64_t)w << 8) | ((int64_t)(uint32_t)off << 32));
+        return;
     }
-    b->len = (size_t)(p - b->data);
+    rex(F, w, reg, 0, 0); eb(F, 0x8B); emit_frame_modrm(F, reg, off);
+}
+// store [rbp - off], reg (or [rsp + frame - off])
+static inline void store_rbp(FnCtx *F, int32_t off, uint8_t reg, int w) {
+    if (F->use_rsp_frame) off -= F->rsp_delta;
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_STORE_RBP,
+                  (int64_t)reg | ((int64_t)w << 8) | ((int64_t)(uint32_t)off << 32));
+        return;
+    }
+    rex(F, w, reg, 0, 0); eb(F, 0x89); emit_frame_modrm(F, reg, off);
 }
 static inline void lea_rbp(FnCtx *F, uint8_t reg, int32_t off) {
-    Buf *b = &F->f->code;
-    if (b->len + 7 > b->cap) buf_grow(b, 7);
-    uint8_t *p = b->data + b->len;
-    *p++ = (uint8_t)(0x48 | ((reg >= 8) << 2));
-    *p++ = 0x8D;
-    int32_t d = -off;
-    if (d >= -128 && d <= 127) {
-        *p++ = (uint8_t)(0x40 | ((reg & 7) << 3) | RBP);
-        *p++ = (uint8_t)(int8_t)d;
-    } else {
-        *p++ = (uint8_t)(0x80 | ((reg & 7) << 3) | RBP);
-        uint32_t u = (uint32_t)d;
-        p[0] = (uint8_t)(u & 0xff); p[1] = (uint8_t)((u >> 8) & 0xff);
-        p[2] = (uint8_t)((u >> 16) & 0xff); p[3] = (uint8_t)((u >> 24) & 0xff);
-        p += 4;
+    if (F->use_rsp_frame) off -= F->rsp_delta;
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_LEA_RBP,
+                  (int64_t)reg | ((int64_t)(uint32_t)off << 32));
+        return;
     }
-    b->len = (size_t)(p - b->data);
+    rex(F, 1, reg, 0, 0); eb(F, 0x8D); emit_frame_modrm(F, reg, off);
 }
 static void load_rbp_sized(FnCtx *F, uint8_t dst, int32_t off, int bytes) {
+    if (F->x64_blk) {
+        if (F->use_rsp_frame) off -= F->rsp_delta;
+        x64_emit1(F, OP_TYPE_X64_LOAD_RBP_SIZED,
+                  (int64_t)dst | ((int64_t)bytes << 4) | ((int64_t)(uint32_t)off << 32));
+        return;
+    }
     if (bytes == 8) { load_rbp(F, dst, off, 1); return; }
     if (bytes == 4) { load_rbp(F, dst, off, 0); return; }
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     rex(F, 1, dst, 0, 0);
     eb(F, 0x0F); eb(F, bytes == 2 ? 0xB7 : 0xB6);
-    int32_t d = -off;
-    if (d >= -128 && d <= 127) { modrm(F, 1, dst, RBP); eb(F, (uint8_t)(int8_t)d); }
-    else                       { modrm(F, 2, dst, RBP); e32(F, (uint32_t)d); }
+    emit_frame_modrm(F, dst, off);
 }
 static void store_rbp_sized(FnCtx *F, int32_t off, uint8_t src, int bytes) {
+    if (F->x64_blk) {
+        if (F->use_rsp_frame) off -= F->rsp_delta;
+        x64_emit1(F, OP_TYPE_X64_STORE_RBP_SIZED,
+                  (int64_t)src | ((int64_t)bytes << 4) | ((int64_t)(uint32_t)off << 32));
+        return;
+    }
     if (bytes == 8) { store_rbp(F, off, src, 1); return; }
     if (bytes == 4) { store_rbp(F, off, src, 0); return; }
+    if (F->use_rsp_frame) off -= F->rsp_delta;
     if (bytes == 2) { eb(F, 0x66); rex(F, 0, src, 0, 0); eb(F, 0x89); }
     else {
         if (src >= 4) eb(F, (uint8_t)(0x40 | ((src >= 8) << 2)));
         eb(F, 0x88);
     }
-    int32_t d = -off;
-    if (d >= -128 && d <= 127) { modrm(F, 1, src, RBP); eb(F, (uint8_t)(int8_t)d); }
-    else                       { modrm(F, 2, src, RBP); e32(F, (uint32_t)d); }
+    emit_frame_modrm(F, src, off);
 }
 // Emit `lea reg, [rip+disp32]` with disp32 left at 0; return offset of disp32 field.
 static uint32_t lea_rip_emit(FnCtx *F, uint8_t reg) {
@@ -515,6 +624,9 @@ static char *heapdup_cstr(const char *s) {
 // When true (mlir_llvm_to_x64_code), reloc symbol pointers are borrowed directly
 // from MLIR_Context attribute storage (zero malloc/free per call site).
 static bool g_x64_borrow_reloc_syms = false;
+// When true (mlir_llvm_to_elf ET_EXEC), jump tables store 8-byte absolute target
+// VAs so indirect switch dispatch lowers to a single `jmp *(%jr, %rax, 8)`.
+static bool g_x64_abs64_jtabs = false;
 
 // Record a PC-relative text-section reloc at `field` (shared by lea/call sites).
 static void add_text_reloc(FnCtx *F, uint32_t field, string sym) {
@@ -531,11 +643,20 @@ static void add_text_reloc(FnCtx *F, uint32_t field, string sym) {
 
 // lea reg, [rip + disp32]  (records a data reloc onto the global at `data_off`)
 static void lea_rip_data(FnCtx *F, uint8_t reg, int64_t data_off) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_LEA_RIP_DATA,
+                  (int64_t)reg | ((int64_t)(uint32_t)data_off << 32));
+        return;
+    }
     uint32_t field = lea_rip_emit(F, reg);
     obj_add_reloc(F->f, field, field + 4, true, NULL, data_off);
 }
 // lea reg, [rip + disp32]  (PC-relative to a function symbol in the text section)
 static void lea_rip_func(FnCtx *F, uint8_t reg, string sym) {
+    if (F->x64_blk) {
+        x64_emit2s(F, OP_TYPE_X64_LEA_RIP_FUNC, (int64_t)reg, sym);
+        return;
+    }
     uint32_t field = lea_rip_emit(F, reg);
     add_text_reloc(F, field, sym);
 }
@@ -547,6 +668,11 @@ static inline void modrm_mem0(FnCtx *F, uint8_t reg, uint8_t addr) {
 }
 // width-aware memory load/store through an address already in `addr`
 static void load_mem(FnCtx *F, uint8_t dst, uint8_t addr, int bytes, bool sgn) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_LOAD_MEM,
+                  (int64_t)dst | ((int64_t)addr << 4) | ((int64_t)bytes << 8) | ((int64_t)(sgn ? 1 : 0) << 12));
+        return;
+    }
     if (bytes == 8) { rex(F,1,dst,0,addr); eb(F,0x8B); modrm_mem0(F,dst,addr); }
     else if (bytes == 4) { rex(F,0,dst,0,addr); eb(F,0x8B); modrm_mem0(F,dst,addr);
                            if (sgn) { /* movsxd done by caller width */ } }
@@ -554,6 +680,11 @@ static void load_mem(FnCtx *F, uint8_t dst, uint8_t addr, int bytes, bool sgn) {
     else { rex(F,1,dst,0,addr); eb(F,0x0F); eb(F, sgn?0xBE:0xB6); modrm_mem0(F,dst,addr); }
 }
 static void store_mem(FnCtx *F, uint8_t addr, uint8_t src, int bytes) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_STORE_MEM,
+                  (int64_t)addr | ((int64_t)src << 4) | ((int64_t)bytes << 8));
+        return;
+    }
     if (bytes == 1) {
         if (src >= 4 && src < 8 && addr < 8) eb(F, 0x40);
         else rex(F,0,src,0,addr);
@@ -562,6 +693,98 @@ static void store_mem(FnCtx *F, uint8_t addr, uint8_t src, int bytes) {
     else if (bytes == 2) { eb(F,0x66); rex(F,0,src,0,addr); eb(F,0x89); modrm_mem0(F,src,addr); }
     else if (bytes == 4) { rex(F,0,src,0,addr); eb(F,0x89); modrm_mem0(F,src,addr); }
     else { rex(F,1,src,0,addr); eb(F,0x89); modrm_mem0(F,src,addr); }
+}
+
+// Emit ModRM (+ SIB/disp8/disp32) for [base + disp32] addressing.
+static inline void modrm_mem_disp(FnCtx *F, uint8_t reg, uint8_t base, int32_t disp) {
+    if (disp == 0 && (base & 7) != 5) {
+        modrm(F, 0, reg, base);
+        if ((base & 7) == 4) eb(F, 0x24);
+    } else if (disp >= -128 && disp <= 127) {
+        modrm(F, 1, reg, base);
+        if ((base & 7) == 4) eb(F, 0x24);
+        eb(F, (uint8_t)(int8_t)disp);
+    } else {
+        modrm(F, 2, reg, base);
+        if ((base & 7) == 4) eb(F, 0x24);
+        e32(F, (uint32_t)disp);
+    }
+}
+// Emit ModRM + SIB (+ disp8=0 for rbp/r13) for [base + idx * (1<<scale)].
+// Caller must guarantee idx != RSP (4).
+static inline void modrm_mem_sib_disp(FnCtx *F, uint8_t reg, uint8_t base, uint8_t idx, int scale, int32_t disp) {
+    uint8_t sib = (uint8_t)(((scale & 3) << 6) | ((idx & 7) << 3) | (base & 7));
+    if (disp == 0 && (base & 7) != 5) {
+        modrm(F, 0, reg, 4);
+        eb(F, sib);
+    } else if (disp >= -128 && disp <= 127) {
+        modrm(F, 1, reg, 4);
+        eb(F, sib);
+        eb(F, (uint8_t)(int8_t)disp);
+    } else {
+        modrm(F, 2, reg, 4);
+        eb(F, sib);
+        e32(F, (uint32_t)disp);
+    }
+}
+static inline void modrm_mem_sib(FnCtx *F, uint8_t reg, uint8_t base, uint8_t idx, int scale) {
+    modrm_mem_sib_disp(F, reg, base, idx, scale, 0);
+}
+static void load_mem_disp(FnCtx *F, uint8_t dst, uint8_t base, int bytes, bool sgn, int32_t disp) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_LOAD_MEM_DISP,
+                  (int64_t)dst | ((int64_t)base << 4) | ((int64_t)bytes << 8) |
+                  ((int64_t)(sgn ? 1 : 0) << 12) | ((int64_t)(uint32_t)disp << 32));
+        return;
+    }
+    if (bytes == 8)      { rex(F,1,dst,0,base); eb(F,0x8B); modrm_mem_disp(F,dst,base,disp); }
+    else if (bytes == 4) { rex(F,0,dst,0,base); eb(F,0x8B); modrm_mem_disp(F,dst,base,disp); }
+    else if (bytes == 2) { rex(F,1,dst,0,base); eb(F,0x0F); eb(F, sgn?0xBF:0xB7); modrm_mem_disp(F,dst,base,disp); }
+    else                 { rex(F,1,dst,0,base); eb(F,0x0F); eb(F, sgn?0xBE:0xB6); modrm_mem_disp(F,dst,base,disp); }
+}
+static void store_mem_disp(FnCtx *F, uint8_t base, uint8_t src, int bytes, int32_t disp) {
+    if (F->x64_blk) {
+        x64_emit1(F, OP_TYPE_X64_STORE_MEM_DISP,
+                  (int64_t)base | ((int64_t)src << 4) | ((int64_t)bytes << 8) |
+                  ((int64_t)(uint32_t)disp << 32));
+        return;
+    }
+    if (bytes == 1) {
+        if (src >= 4 && src < 8 && base < 8) eb(F, 0x40);
+        else rex(F,0,src,0,base);
+        eb(F,0x88); modrm_mem_disp(F,src,base,disp);
+    }
+    else if (bytes == 2) { eb(F,0x66); rex(F,0,src,0,base); eb(F,0x89); modrm_mem_disp(F,src,base,disp); }
+    else if (bytes == 4) { rex(F,0,src,0,base); eb(F,0x89); modrm_mem_disp(F,src,base,disp); }
+    else                 { rex(F,1,src,0,base); eb(F,0x89); modrm_mem_disp(F,src,base,disp); }
+}
+static void load_mem_sib(FnCtx *F, uint8_t dst, uint8_t base, uint8_t idx, int scale, int bytes, bool sgn, int32_t disp) {
+    if (bytes == 8)      { rex(F,1,dst,idx,base); eb(F,0x8B); modrm_mem_sib_disp(F,dst,base,idx,scale,disp); }
+    else if (bytes == 4) { rex(F,0,dst,idx,base); eb(F,0x8B); modrm_mem_sib_disp(F,dst,base,idx,scale,disp); }
+    else if (bytes == 2) { rex(F,1,dst,idx,base); eb(F,0x0F); eb(F, sgn?0xBF:0xB7); modrm_mem_sib_disp(F,dst,base,idx,scale,disp); }
+    else                 { rex(F,1,dst,idx,base); eb(F,0x0F); eb(F, sgn?0xBE:0xB6); modrm_mem_sib_disp(F,dst,base,idx,scale,disp); }
+}
+static void store_mem_sib(FnCtx *F, uint8_t base, uint8_t idx, uint8_t src, int scale, int bytes, int32_t disp) {
+    if (bytes == 1) {
+        if (src >= 4 && src < 8 && idx < 8 && base < 8) eb(F, 0x40);
+        else rex(F,0,src,idx,base);
+        eb(F,0x88); modrm_mem_sib_disp(F,src,base,idx,scale,disp);
+    }
+    else if (bytes == 2) { eb(F,0x66); rex(F,0,src,idx,base); eb(F,0x89); modrm_mem_sib_disp(F,src,base,idx,scale,disp); }
+    else if (bytes == 4) { rex(F,0,src,idx,base); eb(F,0x89); modrm_mem_sib_disp(F,src,base,idx,scale,disp); }
+    else                 { rex(F,1,src,idx,base); eb(F,0x89); modrm_mem_sib_disp(F,src,base,idx,scale,disp); }
+}
+// mov BYTE PTR [base + idx*(1<<scale) + disp], imm8   ([REX] C6 /0 SIB [disp] ib)
+static void store_mem_sib_imm8(FnCtx *F, uint8_t base, uint8_t idx, int scale, uint8_t imm8, int32_t disp) {
+    rex(F, 0, 0, idx, base);
+    eb(F, 0xC6);
+    modrm_mem_sib_disp(F, 0, base, idx, scale, disp);
+    eb(F, imm8);
+}
+static void lea_mem_disp(FnCtx *F, uint8_t dst, uint8_t base, int32_t disp) {
+    rex(F, 1, dst, 0, base);
+    eb(F, 0x8D);
+    modrm_mem_disp(F, dst, base, disp);
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +811,34 @@ static bool is_const(MLIR_Context *ctx, MLIR_OpHandle def, int64_t *val) {
     case OP_TYPE_LLVM_MLIR_ZERO:
     case OP_TYPE_LLVM_MLIR_NULL:
         *val = 0; return true;
+    case OP_TYPE_LLVM_SEXT: {
+        MLIR_ValueHandle a0 = MLIR_GetOpOperand(ctx, def, 0);
+        int64_t c = 0;
+        if (!is_const(ctx, MLIR_GetValueDefiningOp(ctx, a0), &c)) return false;
+        int sb = int_bits(ctx, a0);
+        if (sb > 0 && sb < 64) {
+            uint64_t mask = (1ull << sb) - 1ull;
+            uint64_t sign = 1ull << (sb - 1);
+            c = (int64_t)(((uint64_t)c & mask) ^ sign) - (int64_t)sign;
+        }
+        *val = c; return true;
+    }
+    case OP_TYPE_LLVM_ZEXT: {
+        MLIR_ValueHandle a0 = MLIR_GetOpOperand(ctx, def, 0);
+        int64_t c = 0;
+        if (!is_const(ctx, MLIR_GetValueDefiningOp(ctx, a0), &c)) return false;
+        int sb = int_bits(ctx, a0);
+        if (sb > 0 && sb < 64) c = (int64_t)((uint64_t)c & ((1ull << sb) - 1ull));
+        *val = c; return true;
+    }
+    case OP_TYPE_LLVM_TRUNC: {
+        MLIR_ValueHandle a0 = MLIR_GetOpOperand(ctx, def, 0);
+        int64_t c = 0;
+        if (!is_const(ctx, MLIR_GetValueDefiningOp(ctx, a0), &c)) return false;
+        int rb = int_bits(ctx, MLIR_GetOpResult(ctx, def, 0));
+        if (rb > 0 && rb < 64) c = (int64_t)((uint64_t)c & ((1ull << rb) - 1ull));
+        *val = c; return true;
+    }
     default:
         return false;
     }
@@ -625,8 +876,10 @@ static string strip_at(string s) {
     return s;
 }
 
-// Forward decl: defined in mlir_llvm_to_x64_emit.inc.
+// Forward decls: defined in mlir_llvm_to_x64_emit.inc.
 static bool x64_ensure_global_in_gmap(FnCtx *F, string gn, uint32_t *out_off);
+static void movq_xmm_gpr(FnCtx *F, uint8_t xmm, uint8_t gpr);
+static void movq_gpr_xmm(FnCtx *F, uint8_t gpr, uint8_t xmm);
 
 static bool x64_is_wasm_data_sym(string gn) {
     return gn.size >= 8 && memcmp(gn.str, "__wasm_", 7) == 0;
@@ -639,6 +892,7 @@ static bool op_is_addressof(MLIR_Context *ctx, MLIR_OpHandle op) {
 
 // Load an operand value into `reg`, using caller-supplied width `w` (0=32b, 1=64b).
 static void load_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
+    v = x64_unwrap_noop_cast(F, v);
     // Fast path: mlir_regalloc_fast never puts rematerialized ops (constant,
     // zero, null, undef, addressof) in rm or spill, so check those dense maps
     // before MLIR_GetValueDefiningOp.
@@ -674,7 +928,15 @@ static void load_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
                    dt == OP_TYPE_LLVM_MLIR_UNDEF) {
             mov_ri(F, reg, 0, w);
             return;
+        } else if (dt == OP_TYPE_LLVM_SEXT || dt == OP_TYPE_LLVM_ZEXT || dt == OP_TYPE_LLVM_TRUNC) {
+            int64_t cv = 0;
+            if (is_const(ctx, def, &cv)) {
+                mov_ri(F, reg, cv, w);
+                return;
+            }
         } else if (dt == OP_TYPE_LLVM_MLIR_ADDRESSOF) {
+            uint8_t rH;
+            if (!F->fast_ra && val_in_reg(F, v, &rH)) { mov_rr(F, reg, rH, 1); return; }
             MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, def, MLIR_KEY_GLOBAL_NAME);
             if (a == MLIR_INVALID_HANDLE) a = MLIR_GetOpAttr(ctx, def, MLIR_KEY_VALUE);
             string gn = strip_at(a ? MLIR_GetAttributeString(ctx, a) : (string){0});
@@ -687,9 +949,17 @@ static void load_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
             else
                 lea_rip_func(F, reg, gn);   // function / external symbol
             return;
+        } else if (dt == OP_TYPE_LLVM_ALLOCA) {
+            int32_t region;
+            if (vmap_get(&F->slots, x64_region_key(def), &region)) {
+                lea_rbp(F, reg, region);
+                return;
+            }
         }
     }
     if (!F->fast_ra) {
+        uint8_t xH;
+        if (val_in_xmm(F, v, &xH)) { movq_gpr_xmm(F, reg, xH); return; }
         uint8_t rH;
         if (val_in_reg(F, v, &rH)) { mov_rr(F, reg, rH, w); return; }
         int32_t slot;
@@ -706,14 +976,32 @@ static inline void load_val(FnCtx *F, MLIR_ValueHandle v, uint8_t reg) {
     load_val_w(F, v, reg, val_w(F->ctx, v));
 }
 static void store_val_w(FnCtx *F, MLIR_ValueHandle v, uint8_t reg, int w) {
+    uint8_t xH;
+    if (val_in_xmm(F, v, &xH)) { movq_xmm_gpr(F, xH, reg); return; }
     uint8_t rH;
     if (val_in_reg(F, v, &rH)) { mov_rr(F, rH, reg, w); return; }
     int32_t slot;
     if (F->has_spill && sm_get_fast(&F->spill, v, &slot)) {
-        store_rbp(F, (slot + 1) * 8, reg, w);
+        int su = 0;
+        if (F->use_cnt && MLIR_GetValueKind(F->ctx, v) == MLIR_VALUE_OP_RESULT) {
+            uintptr_t idx = (uintptr_t)v - F->use_base;
+            if (idx < F->use_len && F->use_cnt[idx] == 1) su = 1;
+        }
+        x64_emit1(F, OP_TYPE_X64_STORE_RBP,
+                  (int64_t)reg | ((int64_t)w << 8) | ((int64_t)su << 9) |
+                  ((int64_t)(uint32_t)((slot + 1) * 8) << 32));
         return;
     }
-    if (!vmap_get(&F->slots, v, &slot)) { fail(F, "result with no slot", (string){0}); return; }
+    if (!vmap_get(&F->slots, v, &slot)) {
+        if (!F->fast_ra) {
+            MLIR_OpHandle dop = MLIR_GetValueDefiningOp(F->ctx, v);
+            if (dop != MLIR_INVALID_HANDLE &&
+                (MLIR_GetOpType(F->ctx, dop) == OP_TYPE_LLVM_CALL ||
+                 MLIR_GetOpType(F->ctx, dop) == OP_TYPE_FUNC_CALL))
+                return;
+        }
+        fail(F, "result with no slot", (string){0}); return;
+    }
     store_rbp(F, slot, reg, w);
 }
 static inline void store_val(FnCtx *F, MLIR_ValueHandle v, uint8_t reg) {
@@ -730,15 +1018,23 @@ static inline uint8_t val_reg_or_load(FnCtx *F, MLIR_ValueHandle v, uint8_t scra
     if (F->fast_ra) {
         if (val_in_reg(F, v, &rH)) return rH;
     } else {
-        MLIR_OpHandle def = MLIR_GetValueDefiningOp(F->ctx, v);
-        if ((def == MLIR_INVALID_HANDLE || !x64_is_remat_type(MLIR_GetOpType(F->ctx, def))) &&
-            val_in_reg(F, v, &rH))
-            return rH;
+        uint8_t xH;
+        if (!val_in_xmm(F, v, &xH)) {
+            MLIR_OpHandle def = MLIR_GetValueDefiningOp(F->ctx, v);
+            int64_t dummy;
+            bool is_remat = (def != MLIR_INVALID_HANDLE &&
+                             ((x64_is_remat_type(MLIR_GetOpType(F->ctx, def)) &&
+                               MLIR_GetOpType(F->ctx, def) != OP_TYPE_LLVM_MLIR_ADDRESSOF) ||
+                              is_const(F->ctx, def, &dummy)));
+            if (!is_remat && val_in_reg(F, v, &rH))
+                return rH;
+        }
     }
     load_val_w(F, v, scratch, w);
     return scratch;
 }
 static inline bool alloca_slot(FnCtx *F, MLIR_ValueHandle v, int32_t *out_off) {
+    v = x64_unwrap_noop_cast(F, v);
     MLIR_OpHandle def = MLIR_GetValueDefiningOp(F->ctx, v);
     if (def == MLIR_INVALID_HANDLE || MLIR_GetOpType(F->ctx, def) != OP_TYPE_LLVM_ALLOCA)
         return false;

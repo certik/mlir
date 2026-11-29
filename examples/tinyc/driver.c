@@ -732,6 +732,15 @@ static int driver_emit_native_x64(MLIR_Context *ctx, MLIR_OpHandle module,
     out->size = code_size;
     return 0;
 }
+
+static int driver_emit_native_x64_mlir(MLIR_Context *ctx, MLIR_OpHandle module,
+                                       string *out) {
+    MLIR_OpHandle x64_mod = mlir_llvm_to_x64_mlir(ctx, module);
+    if (x64_mod == MLIR_INVALID_HANDLE)
+        return 1;
+    *out = MLIR_PrintOperationGeneric(ctx, x64_mod);
+    return 0;
+}
 #else
 static void driver_run_llvm_opt_passes(MLIR_Context *ctx, MLIR_OpHandle llvm_mod) {
     MLIR_Pass p;
@@ -804,6 +813,17 @@ static int driver_emit_native_x64(MLIR_Context *ctx, MLIR_OpHandle module,
     (void)out;
     fprintf(stderr,
             "tinyc: --emit=x64 is not supported in this build "
+            "(rebuild with TINYC_ENABLE_ELF=1 or on Linux/x86_64)\n");
+    return 1;
+}
+
+static int driver_emit_native_x64_mlir(MLIR_Context *ctx, MLIR_OpHandle module,
+                                       string *out) {
+    (void)ctx;
+    (void)module;
+    (void)out;
+    fprintf(stderr,
+            "tinyc: --emit=x64-mlir is not supported in this build "
             "(rebuild with TINYC_ENABLE_ELF=1 or on Linux/x86_64)\n");
     return 1;
 }
@@ -1063,6 +1083,9 @@ typedef enum {
     // writes the raw concatenated machine code: a per-translation-unit
     // compile for benchmarking until the backend can write object files.
     EMIT_X64,
+    // `--emit=x64-mlir` stops the unified llvm -> x64.* -> ELF backend at the
+    // `x64.*` target dialect and prints it in generic MLIR syntax.
+    EMIT_X64_MLIR,
     EMIT_N_MODES
 } EmitMode;
 
@@ -1082,6 +1105,7 @@ static const char *emit_mode_name(EmitMode m) {
         case EMIT_MACHO:     return "macho";
         case EMIT_ELF:       return "elf";
         case EMIT_X64:       return "x64";
+        case EMIT_X64_MLIR:  return "x64-mlir";
         default:             return "";
     }
 }
@@ -1122,7 +1146,6 @@ static int tinyc_main(void) {
     // wasm->macho path. "llvm" routes the `llvm` dialect directly through
     // the unified llvm -> aarch64 -> macho backend.
     bool macho_backend_llvm = false;
-    int opt_level = 0;
     bool host_varargs = false;
     // `--lowering=upstream` switches the four lowering / translation calls
     // below to the *Upstream variants (which run upstream MLIR's pass
@@ -1142,6 +1165,7 @@ static int tinyc_main(void) {
     // --target TRIPLE (see Target above); only `--emit=llvm` consults it.
     Target target;
     target_set_default(&target);
+    int opt_level = 0;
 
     // Multiple positional input files (multi-file compilation merges them
     // into a single Program / single MLIR module).
@@ -1306,10 +1330,6 @@ static int tinyc_main(void) {
         }
         else if (strcmp(argv[i], "--macho-backend=wasm") == 0) { macho_backend_llvm = false; }
         else if (strcmp(argv[i], "--macho-backend=llvm") == 0) { macho_backend_llvm = true; }
-        else if (strcmp(argv[i], "-O0") == 0) { opt_level = 0; }
-        else if (strcmp(argv[i], "-O1") == 0 || strcmp(argv[i], "-O") == 0) { opt_level = 1; }
-        else if (strcmp(argv[i], "-O2") == 0) { opt_level = 2; }
-        else if (strcmp(argv[i], "-O3") == 0) { opt_level = 3; }
         else if (strncmp(argv[i], "--wasm-runtime-obj=", 19) == 0) {
             wasm_runtime_objs[n_wasm_runtime_objs++] = argv[i] + 19;
         }
@@ -1375,6 +1395,10 @@ static int tinyc_main(void) {
         else if (strcmp(argv[i], "--time-stages") == 0) {
             // Handled by the pre-scan above.
         }
+        else if (strcmp(argv[i], "-O0") == 0) { opt_level = 0; }
+        else if (strcmp(argv[i], "-O1") == 0 || strcmp(argv[i], "-O") == 0) { opt_level = 1; }
+        else if (strcmp(argv[i], "-O2") == 0) { opt_level = 2; }
+        else if (strcmp(argv[i], "-O3") == 0) { opt_level = 3; }
         else if (strncmp(argv[i], "-I", 2) == 0 && argv[i][2] != '\0') {
             include_dirs[n_include_dirs++] = str_from_cstr_view(argv[i] + 2);
         } else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) {
@@ -1408,6 +1432,7 @@ static int tinyc_main(void) {
     bool emit_macho     = emit_mode == EMIT_MACHO;
     bool emit_elf       = emit_mode == EMIT_ELF;
     bool emit_x64       = emit_mode == EMIT_X64;
+    bool emit_x64_mlir  = emit_mode == EMIT_X64_MLIR;
 
     if ((emit_wasmssa || emit_wasmstack) &&
 #ifdef TINYC_HAS_UPSTREAM
@@ -1716,7 +1741,7 @@ static int tinyc_main(void) {
     Arena *fe_arena = arena_create(4 * 1024 * 1024 - 4096);
     string *all_defines = arena_new_array(fe_arena, string, n_defines + 16);
     size_t n_all_defines = driver_append_target_defines(
-        all_defines, target_wasm32, emit_elf, emit_x64,
+        all_defines, target_wasm32, emit_elf, emit_x64 || emit_x64_mlir,
         emit_aarch64, emit_macho, macho_backend_llvm, target);
     for (size_t k = 0; k < n_defines; k++) all_defines[n_all_defines++] = defines[k];
     Program *prog = arena_new(fe_arena, Program);
@@ -1819,7 +1844,7 @@ static int tinyc_main(void) {
     // to SSA in emit.c, so skipping mem2reg matches clang -O0 and avoids
     // redundant SSA construction + edge-copy overhead.
     uint64_t t_m2r = ts_now();
-    bool skip_m2r_x64 = (emit_x64 || emit_elf) &&
+    bool skip_m2r_x64 = (emit_x64 || emit_x64_mlir || emit_elf) &&
                         opt_level == 0 &&
                         !getenv("TINYC_X64_GLOBAL_RA") &&
                         !getenv("TINYC_FORCE_MEM2REG");
@@ -1827,7 +1852,7 @@ static int tinyc_main(void) {
         mlir_llvm_mem2reg_ex(ctx, module, true);
     ts_add(TS_MEM2REG, t_m2r);
 
-    if (emit_lowered || emit_llvm || emit_wasm || emit_wasmssa || emit_wasmstack || emit_wat || emit_macho || emit_aarch64 || emit_elf || emit_x64) {
+    if (emit_lowered || emit_llvm || emit_wasm || emit_wasmssa || emit_wasmstack || emit_wat || emit_macho || emit_aarch64 || emit_elf || emit_x64 || emit_x64_mlir) {
         // One lowering for every backend: the result is LLVM dialect only,
         // with control flow as a flat llvm.br / llvm.cond_br CFG. The wasm
         // backend rebuilds structured control flow from it internally.
@@ -1875,6 +1900,9 @@ static int tinyc_main(void) {
             mlir_llvm_licm(ctx, module);
             ts_add(TS_DCE, t_dce);
         }
+#ifdef TINYC_HAS_ELF
+        mlir_llvm_to_x64_set_opt_level(opt_level);
+#endif
         if (getenv("TINYC_DUMP_LOWERED")) {
             string s = MLIR_PrintOperationGeneric(ctx, module);
             println(str_lit("{}"), s);
@@ -2028,6 +2056,14 @@ static int tinyc_main(void) {
         t_cg = 0;
     } else if (emit_x64) {
         if (driver_emit_native_x64(ctx, module, &out) != 0) {
+            arena_destroy(arena);
+            MLIR_DestroyContext(ctx);
+            arena_destroy(boot_arena);
+            return 1;
+        }
+        t_cg = 0;
+    } else if (emit_x64_mlir) {
+        if (driver_emit_native_x64_mlir(ctx, module, &out) != 0) {
             arena_destroy(arena);
             MLIR_DestroyContext(ctx);
             arena_destroy(boot_arena);
