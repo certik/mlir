@@ -5079,10 +5079,46 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         if (MLIR_GetBlockArg(ctx, hblk, a) == lim_v) { lim_ok = false; break; }
                 }
                 if (lim_ok) {
-                    if (pred == 3 && n_body <= 6 && hna == 1) runtime_uf = 4;
-                    else if ((pred == 2 || pred == 6) && iv_w == 64 && has_const_step && step_c == 1 &&
-                             n_body <= 12 && hna <= 2) runtime_uf = 4;
-                    else runtime_uf = 2;
+                    bool is_sse2_i16 = false;
+                    if (lblk == MLIR_INVALID_HANDLE && n_body >= 6 && n_body <= 14 &&
+                        has_const_step && step_c == 1 && (pred == 2 || pred == 6)) {
+                        int n_ld16 = 0, n_sx16 = 0, n_st16 = 0, n_st32 = 0;
+                        int n_mul32 = 0, n_add32 = 0, n_tr16 = 0, n_gep = 0, n_iv_add = 0, n_other = 0;
+                        for (size_t j = 0; j < n_body; j++) {
+                            MLIR_OpHandle bo = body_ops[j];
+                            MLIR_OpType bt = MLIR_GetOpType(ctx, bo);
+                            if (bt == OP_TYPE_LLVM_MLIR_CONSTANT) continue;
+                            if (bt == OP_TYPE_LLVM_LOAD &&
+                                MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, bo, 0))) == 16) n_ld16++;
+                            else if (bt == OP_TYPE_LLVM_SEXT &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, bo, 0))) == 16 &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, bo, 0))) == 32) n_sx16++;
+                            else if (bt == OP_TYPE_LLVM_STORE &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, bo, 0))) == 16) n_st16++;
+                            else if (bt == OP_TYPE_LLVM_STORE &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, bo, 0))) == 32) n_st32++;
+                            else if (bt == OP_TYPE_LLVM_MUL &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, bo, 0))) == 32) n_mul32++;
+                            else if (bt == OP_TYPE_LLVM_TRUNC &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, bo, 0))) == 16) n_tr16++;
+                            else if (bt == OP_TYPE_LLVM_GEP) n_gep++;
+                            else if (bo == iv_add) n_iv_add++;
+                            else if (bt == OP_TYPE_LLVM_ADD &&
+                                     MLIR_GetTypeWidth(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, bo, 0))) == 32) n_add32++;
+                            else n_other++;
+                        }
+                        if (n_other == 0 && n_iv_add == 1 &&
+                            ((n_ld16 == 1 && n_sx16 == 1 && n_add32 == 1 && n_tr16 == 1 && n_st16 == 1 && n_gep == 1) ||
+                             (n_ld16 == 1 && n_sx16 == 1 && n_mul32 == 1 && n_st32 == 1 && n_gep == 2) ||
+                             (n_ld16 == 2 && n_sx16 == 2 && n_mul32 == 1 && n_add32 == 1 && n_gep == 2 && n_st16 == 0 && n_st32 == 0)))
+                            is_sse2_i16 = true;
+                    }
+                    if (!is_sse2_i16) {
+                        if (pred == 3 && n_body <= 6 && hna == 1) runtime_uf = 4;
+                        else if ((pred == 2 || pred == 6) && iv_w == 64 && has_const_step && step_c == 1 &&
+                                 n_body <= 12 && hna <= 2) runtime_uf = 4;
+                        else runtime_uf = 2;
+                    }
                 }
             }
         }

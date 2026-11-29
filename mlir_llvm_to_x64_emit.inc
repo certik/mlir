@@ -2842,6 +2842,15 @@ static bool x64_op_regs(MLIR_Context *ctx, MLIR_OpHandle op,
         *reads = (uint16_t)((1u << RCX) | (1u << RSI) | (1u << RDI));
         *writes = (uint16_t)((1u << RCX) | (1u << RSI) | (1u << RDI));
         return true;
+    case OP_TYPE_X64_SSE2_I16_ADD:
+        *reads = (uint16_t)((1u << RAX) | (1u << RCX) | (1u << R11));
+        *writes = (uint16_t)((1u << RCX) | (1u << R11));
+        return true;
+    case OP_TYPE_X64_SSE2_I16_MUL:
+    case OP_TYPE_X64_SSE2_I16_DOT:
+        *reads = (uint16_t)((1u << RAX) | (1u << RCX) | (1u << R11));
+        *writes = (uint16_t)((1u << RAX) | (1u << RCX) | (1u << R11));
+        return true;
     default:
         return false;
     }
@@ -3290,7 +3299,9 @@ static void x64_optimize_block(MLIR_Context *ctx, const FnCtx *F, MLIR_BlockHand
                         tk == OP_TYPE_X64_JTAB_DISPATCH || tk == OP_TYPE_X64_LEA_RBP ||
                         tk == OP_TYPE_X64_PUSH_R || tk == OP_TYPE_X64_POP_R ||
                         tk == OP_TYPE_X64_SUB_RSP || tk == OP_TYPE_X64_ADD_RSP ||
-                        tk == OP_TYPE_X64_REP_MOVSB || tk == OP_TYPE_X64_REP_STOSB)
+                        tk == OP_TYPE_X64_REP_MOVSB || tk == OP_TYPE_X64_REP_STOSB ||
+                        tk == OP_TYPE_X64_SSE2_I16_ADD || tk == OP_TYPE_X64_SSE2_I16_MUL ||
+                        tk == OP_TYPE_X64_SSE2_I16_DOT)
                         break;
                     if (!is_spill &&
                         (tk == OP_TYPE_X64_STORE_MEM || tk == OP_TYPE_X64_STORE_MEM_DISP ||
@@ -5638,6 +5649,8 @@ static void x64_shrink_wrap(MLIR_Context *ctx, FnCtx *F, MLIR_BlockHandle blk) {
             if (ty == OP_TYPE_X64_CALL_SYM || ty == OP_TYPE_X64_CALL_REG ||
                 ty == OP_TYPE_X64_REP_MOVSB || ty == OP_TYPE_X64_REP_STOSB ||
                 ty == OP_TYPE_X64_REPE_CMPSB || ty == OP_TYPE_X64_REPNE_SCASB ||
+                ty == OP_TYPE_X64_SSE2_I16_ADD || ty == OP_TYPE_X64_SSE2_I16_MUL ||
+                ty == OP_TYPE_X64_SSE2_I16_DOT ||
                 ty == OP_TYPE_X64_PUSH_R || ty == OP_TYPE_X64_POP_R ||
                 ty == OP_TYPE_X64_SUB_RSP || ty == OP_TYPE_X64_ADD_RSP ||
                 ty == OP_TYPE_X64_LEAVE || ty == OP_TYPE_X64_UD2 ||
@@ -6168,7 +6181,9 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
             MLIR_OpType ty = MLIR_GetOpType(ctx, op);
             if (ty == OP_TYPE_X64_CALL_SYM || ty == OP_TYPE_X64_CALL_REG ||
                 ty == OP_TYPE_X64_REP_MOVSB || ty == OP_TYPE_X64_REP_STOSB ||
-                ty == OP_TYPE_X64_REPE_CMPSB || ty == OP_TYPE_X64_REPNE_SCASB) {
+                ty == OP_TYPE_X64_REPE_CMPSB || ty == OP_TYPE_X64_REPNE_SCASB ||
+                ty == OP_TYPE_X64_SSE2_I16_ADD || ty == OP_TYPE_X64_SSE2_I16_MUL ||
+                ty == OP_TYPE_X64_SSE2_I16_DOT) {
                 has_call = true; break;
             }
             if (ty == OP_TYPE_X64_SUB_RSP || ty == OP_TYPE_X64_ADD_RSP ||
@@ -6260,7 +6275,9 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
                         bty == OP_TYPE_X64_SUB_RSP || bty == OP_TYPE_X64_ADD_RSP ||
                         bty == OP_TYPE_X64_LEAVE ||
                         bty == OP_TYPE_X64_REP_MOVSB || bty == OP_TYPE_X64_REP_STOSB ||
-                        bty == OP_TYPE_X64_REPE_CMPSB || bty == OP_TYPE_X64_REPNE_SCASB) {
+                        bty == OP_TYPE_X64_REPE_CMPSB || bty == OP_TYPE_X64_REPNE_SCASB ||
+                        bty == OP_TYPE_X64_SSE2_I16_ADD || bty == OP_TYPE_X64_SSE2_I16_MUL ||
+                        bty == OP_TYPE_X64_SSE2_I16_DOT) {
                         ok = false; break;
                     }
                     if (bty == OP_TYPE_X64_JCC) {
@@ -6379,6 +6396,50 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
         }
         case OP_TYPE_X64_REPE_CMPSB: {
             eb(F, 0xF3); eb(F, 0xA6);
+            break;
+        }
+        case OP_TYPE_X64_SSE2_I16_ADD: {
+            static const uint8_t v_add_bytes[67] = {
+                0x66, 0x0F, 0x6E, 0xC8, 0xF2, 0x0F, 0x70, 0xC9, 0x00, 0x66, 0x0F, 0x70,
+                0xC9, 0x00, 0x48, 0x83, 0xF9, 0x08, 0x72, 0x1C, 0xF3, 0x41, 0x0F, 0x6F,
+                0x03, 0x66, 0x0F, 0xFD, 0xC1, 0xF3, 0x41, 0x0F, 0x7F, 0x03, 0x49, 0x83,
+                0xC3, 0x10, 0x48, 0x83, 0xE9, 0x08, 0x48, 0x83, 0xF9, 0x08, 0x73, 0xE4,
+                0x48, 0x85, 0xC9, 0x74, 0x0E, 0x66, 0x41, 0x01, 0x03, 0x49, 0x83, 0xC3,
+                0x02, 0x48, 0x83, 0xE9, 0x01, 0x75, 0xF2,
+            };
+            for (size_t bi = 0; bi < sizeof(v_add_bytes); bi++) eb(F, v_add_bytes[bi]);
+            break;
+        }
+        case OP_TYPE_X64_SSE2_I16_MUL: {
+            static const uint8_t v_mul_bytes[118] = {
+                0xF2, 0x0F, 0x70, 0xC9, 0x00, 0x66, 0x0F, 0x70, 0xC9, 0x00, 0x48, 0x83,
+                0xF9, 0x08, 0x72, 0x39, 0xF3, 0x0F, 0x6F, 0x00, 0x66, 0x0F, 0x6F, 0xD0,
+                0x66, 0x0F, 0xD5, 0xC1, 0x66, 0x0F, 0xE5, 0xD1, 0x66, 0x0F, 0x6F, 0xD8,
+                0x66, 0x0F, 0x61, 0xC2, 0x66, 0x0F, 0x69, 0xDA, 0xF3, 0x41, 0x0F, 0x7F,
+                0x03, 0xF3, 0x41, 0x0F, 0x7F, 0x5B, 0x10, 0x48, 0x83, 0xC0, 0x10, 0x49,
+                0x83, 0xC3, 0x20, 0x48, 0x83, 0xE9, 0x08, 0x48, 0x83, 0xF9, 0x08, 0x73,
+                0xC7, 0x48, 0x85, 0xC9, 0x74, 0x28, 0x66, 0x0F, 0xC4, 0x00, 0x00, 0x66,
+                0x0F, 0x6F, 0xD0, 0x66, 0x0F, 0xD5, 0xC1, 0x66, 0x0F, 0xE5, 0xD1, 0x66,
+                0x0F, 0x61, 0xC2, 0x66, 0x41, 0x0F, 0x7E, 0x03, 0x48, 0x83, 0xC0, 0x02,
+                0x49, 0x83, 0xC3, 0x04, 0x48, 0x83, 0xE9, 0x01, 0x75, 0xD8,
+            };
+            for (size_t bi = 0; bi < sizeof(v_mul_bytes); bi++) eb(F, v_mul_bytes[bi]);
+            break;
+        }
+        case OP_TYPE_X64_SSE2_I16_DOT: {
+            static const uint8_t v_dot_bytes[113] = {
+                0x66, 0x0F, 0xEF, 0xD2, 0x48, 0x83, 0xF9, 0x08, 0x72, 0x23, 0xF3, 0x41,
+                0x0F, 0x6F, 0x03, 0xF3, 0x0F, 0x6F, 0x08, 0x66, 0x0F, 0xF5, 0xC1, 0x66,
+                0x0F, 0xFE, 0xD0, 0x49, 0x83, 0xC3, 0x10, 0x48, 0x83, 0xC0, 0x10, 0x48,
+                0x83, 0xE9, 0x08, 0x48, 0x83, 0xF9, 0x08, 0x73, 0xDD, 0x66, 0x0F, 0x70,
+                0xC2, 0x4E, 0x66, 0x0F, 0xFE, 0xD0, 0x66, 0x0F, 0x70, 0xC2, 0xE5, 0x66,
+                0x0F, 0xFE, 0xD0, 0x48, 0x85, 0xC9, 0x74, 0x29, 0x66, 0x0F, 0xEF, 0xC0,
+                0x66, 0x0F, 0xEF, 0xC9, 0x66, 0x41, 0x0F, 0xC4, 0x03, 0x00, 0x66, 0x0F,
+                0xC4, 0x08, 0x00, 0x66, 0x0F, 0xF5, 0xC1, 0x66, 0x0F, 0xFE, 0xD0, 0x49,
+                0x83, 0xC3, 0x02, 0x48, 0x83, 0xC0, 0x02, 0x48, 0x83, 0xE9, 0x01, 0x75,
+                0xDF, 0x66, 0x0F, 0x7E, 0xD0,
+            };
+            for (size_t bi = 0; bi < sizeof(v_dot_bytes); bi++) eb(F, v_dot_bytes[bi]);
             break;
         }
         case OP_TYPE_X64_SUB_RSP: {
@@ -8906,6 +8967,370 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
                                                 x64_emit0(&F, OP_TYPE_X64_REP_STOSB);
                                                 x64_emit1(&F, OP_TYPE_X64_POP_R, RDI);
                                                 x64_emit1(&F, OP_TYPE_X64_JMP, (int64_t)exit_bi);
+                                                emitted_jtab = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // SSE2 8x i16 loop-idiom vectorization (add_const, mul_const, dot_product):
+            // Recognizes simple 1-block contiguous i16 loops at -O2 in non-FP functions.
+            if (!emitted_jtab && jbh_k && g_x64_opt_level >= 2 && !F.has_xrm && header_pure_remat &&
+                fused_icmp != MLIR_INVALID_HANDLE && !fused_invert &&
+                MLIR_GetOpType(ctx, term) == OP_TYPE_LLVM_COND_BR &&
+                MLIR_GetOpNumSuccessorOperands(ctx, term, 0) == 0 &&
+                MLIR_GetOpNumSuccessorOperands(ctx, term, 1) == 0) {
+                MLIR_AttributeHandle pa0 = MLIR_GetOpAttr(ctx, fused_icmp, MLIR_KEY_PREDICATE);
+                int64_t pred0 = pa0 ? MLIR_GetAttributeInteger(ctx, pa0) : -1;
+                size_t hna = MLIR_GetBlockNumArgs(ctx, bk);
+                if ((pred0 == 2 /*slt*/ || pred0 == 6 /*ult*/) && hna >= 1 && hna <= 4) {
+                    MLIR_ValueHandle iv = MLIR_GetOpOperand(ctx, fused_icmp, 0);
+                    MLIR_ValueHandle limit = MLIR_GetOpOperand(ctx, fused_icmp, 1);
+                    int iv_ai = -1;
+                    for (size_t ai = 0; ai < hna; ai++)
+                        if (MLIR_GetBlockArg(ctx, bk, ai) == iv) { iv_ai = (int)ai; break; }
+                    int iv_ib = (iv_ai >= 0) ? int_bits(ctx, iv) : 0;
+                    int body_bi = -1, exit_bi = -1;
+                    uintptr_t tk = (uintptr_t)MLIR_GetOpSuccessor(ctx, term, 0);
+                    size_t s = (tk * 1099511628211ull) & jbh_mask;
+                    while (jbh_k[s]) { if (jbh_k[s] == tk) { body_bi = jbh_v[s]; break; } s = (s + 1) & jbh_mask; }
+                    uintptr_t fk = (uintptr_t)MLIR_GetOpSuccessor(ctx, term, 1);
+                    s = (fk * 1099511628211ull) & jbh_mask;
+                    while (jbh_k[s]) { if (jbh_k[s] == fk) { exit_bi = jbh_v[s]; break; } s = (s + 1) & jbh_mask; }
+                    if ((iv_ib == 32 || iv_ib == 64) && body_bi >= 0 && exit_bi >= 0 &&
+                        (size_t)body_bi != b && (size_t)exit_bi != b && body_bi != exit_bi &&
+                        pred_cnt[body_bi] == 1 && !skip_blk[body_bi]) {
+                        MLIR_BlockHandle body_blk = MLIR_GetRegionBlock(ctx, reg, (size_t)body_bi);
+                        size_t bno = MLIR_GetBlockNumOps(ctx, body_blk);
+                        MLIR_OpHandle bterm = (bno >= 2) ? MLIR_GetBlockOp(ctx, body_blk, bno - 1) : MLIR_INVALID_HANDLE;
+                        if (MLIR_GetBlockNumArgs(ctx, body_blk) == 0 &&
+                            bno >= 7 && bno <= 16 &&
+                            bterm != MLIR_INVALID_HANDLE &&
+                            MLIR_GetOpType(ctx, bterm) == OP_TYPE_LLVM_BR &&
+                            MLIR_GetOpSuccessor(ctx, bterm, 0) == bk &&
+                            MLIR_GetOpNumSuccessorOperands(ctx, bterm, 0) == hna) {
+                            MLIR_ValueHandle next_iv = MLIR_GetOpSuccessorOperand(ctx, bterm, 0, (size_t)iv_ai);
+                            MLIR_OpHandle inc_op = MLIR_GetValueDefiningOp(ctx, next_iv);
+                            int64_t step_c = 0;
+                            bool ok_step = (inc_op != MLIR_INVALID_HANDLE &&
+                                            MLIR_GetOpParentBlock(ctx, inc_op) == body_blk &&
+                                            MLIR_GetOpType(ctx, inc_op) == OP_TYPE_LLVM_ADD &&
+                                            MLIR_GetOpOperand(ctx, inc_op, 0) == iv &&
+                                            is_const(ctx, MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, inc_op, 1)), &step_c) &&
+                                            step_c == 1);
+                            // Check limit is loop-invariant.
+                            bool ok_lim = ok_step;
+                            if (ok_lim) {
+                                MLIR_OpHandle ld = MLIR_GetValueDefiningOp(ctx, limit);
+                                if (ld != MLIR_INVALID_HANDLE) {
+                                    MLIR_BlockHandle lpb = MLIR_GetOpParentBlock(ctx, ld);
+                                    if (lpb == bk || lpb == body_blk) ok_lim = false;
+                                } else {
+                                    for (size_t ai = 0; ai < hna; ai++)
+                                        if (MLIR_GetBlockArg(ctx, bk, ai) == limit) { ok_lim = false; break; }
+                                }
+                            }
+                            if (ok_lim) {
+                                {
+                                    // Classify body ops.
+                                    MLIR_OpHandle geps[2] = {MLIR_INVALID_HANDLE, MLIR_INVALID_HANDLE};
+                                    MLIR_OpHandle lds[2]  = {MLIR_INVALID_HANDLE, MLIR_INVALID_HANDLE};
+                                    MLIR_OpHandle sxs[2]  = {MLIR_INVALID_HANDLE, MLIR_INVALID_HANDLE};
+                                    MLIR_OpHandle op_add = MLIR_INVALID_HANDLE, op_mul = MLIR_INVALID_HANDLE;
+                                    MLIR_OpHandle op_tr = MLIR_INVALID_HANDLE, op_st = MLIR_INVALID_HANDLE;
+                                    int n_gep = 0, n_ld = 0, n_sx = 0, n_add = 0, n_mul = 0, n_tr = 0, n_st = 0, n_unk = 0;
+                                    for (size_t bi = 0; bi + 1 < bno; bi++) {
+                                        MLIR_OpHandle bo = MLIR_GetBlockOp(ctx, body_blk, bi);
+                                        if (bo == inc_op || x64_op_rematerialized(ctx, bo)) continue;
+                                        MLIR_OpType bt = MLIR_GetOpType(ctx, bo);
+                                        if (bt == OP_TYPE_LLVM_GEP && n_gep < 2) geps[n_gep++] = bo;
+                                        else if (bt == OP_TYPE_LLVM_LOAD && n_ld < 2) lds[n_ld++] = bo;
+                                        else if (bt == OP_TYPE_LLVM_SEXT && n_sx < 2) sxs[n_sx++] = bo;
+                                        else if (bt == OP_TYPE_LLVM_ADD && n_add == 0) { op_add = bo; n_add++; }
+                                        else if (bt == OP_TYPE_LLVM_MUL && n_mul == 0) { op_mul = bo; n_mul++; }
+                                        else if (bt == OP_TYPE_LLVM_TRUNC && n_tr == 0) { op_tr = bo; n_tr++; }
+                                        else if (bt == OP_TYPE_LLVM_STORE && n_st == 0) { op_st = bo; n_st++; }
+                                        else n_unk++;
+                                    }
+                                    // Pattern 1: SSE2_I16_ADD, Pattern 2: SSE2_I16_MUL, Pattern 3: SSE2_I16_DOT
+                                    int pat = 0;
+                                    MLIR_ValueHandle baseA = MLIR_INVALID_HANDLE, baseB = MLIR_INVALID_HANDLE;
+                                    MLIR_ValueHandle baseC = MLIR_INVALID_HANDLE, valV = MLIR_INVALID_HANDLE;
+                                    MLIR_ValueHandle accV = MLIR_INVALID_HANDLE;
+                                    int acc_ai = -1;
+                                    // Verify a GEP has contiguous element size `esz` indexed by `iv` with invariant base.
+                                    #define CHECK_SSE2_GEP(gop, esz, out_base) do { \
+                                        (out_base) = MLIR_INVALID_HANDLE; \
+                                        if (MLIR_GetOpNumOperands(ctx, (gop)) == 2 && \
+                                            MLIR_GetOpOperand(ctx, (gop), 1) == iv) { \
+                                            MLIR_AttributeHandle _eta = MLIR_GetOpAttr(ctx, (gop), MLIR_KEY_ELEM_TYPE); \
+                                            MLIR_AttributeHandle _ria = MLIR_GetOpAttr(ctx, (gop), MLIR_KEY_RAW_CONSTANT_INDICES); \
+                                            if (_eta && _ria) { \
+                                                MLIR_TypeHandle _ety = MLIR_GetAttributeTypeValue(ctx, _eta); \
+                                                int32_t _cidx[8]; \
+                                                size_t _ni = MLIR_GetAttributeDenseI32(ctx, _ria, _cidx, 8); \
+                                                bool _ok_sz = false; \
+                                                if (_ni == 1 && _cidx[0] == (int32_t)0x80000000 && x64_type_size(ctx, _ety) == (esz)) _ok_sz = true; \
+                                                else if (_ni == 2 && _cidx[0] == 0 && _cidx[1] == (int32_t)0x80000000 && \
+                                                         MLIR_GetTypeKind(ctx, _ety) == MLIR_TYPE_KIND_LLVM_ARRAY && \
+                                                         x64_type_size(ctx, MLIR_GetTypeElement(ctx, _ety)) == (esz)) _ok_sz = true; \
+                                                if (_ok_sz) { \
+                                                    MLIR_ValueHandle _bv = MLIR_GetOpOperand(ctx, (gop), 0); \
+                                                    MLIR_OpHandle _bd = MLIR_GetValueDefiningOp(ctx, _bv); \
+                                                    bool _inv = true; \
+                                                    if (_bd != MLIR_INVALID_HANDLE) { \
+                                                        MLIR_BlockHandle _bpb = MLIR_GetOpParentBlock(ctx, _bd); \
+                                                        if (_bpb == bk || _bpb == body_blk) _inv = false; \
+                                                    } else { \
+                                                        for (size_t _ai = 0; _ai < hna; _ai++) \
+                                                            if (MLIR_GetBlockArg(ctx, bk, _ai) == _bv) { _inv = false; break; } \
+                                                    } \
+                                                    if (_inv) (out_base) = _bv; \
+                                                } \
+                                            } \
+                                        } \
+                                    } while (0)
+                                    #define CHECK_SSE2_INV(v, ok_flag) do { \
+                                        (ok_flag) = true; \
+                                        MLIR_OpHandle _vd = MLIR_GetValueDefiningOp(ctx, (v)); \
+                                        if (_vd != MLIR_INVALID_HANDLE) { \
+                                            MLIR_BlockHandle _vpb = MLIR_GetOpParentBlock(ctx, _vd); \
+                                            if (_vpb == bk || _vpb == body_blk) (ok_flag) = false; \
+                                        } else { \
+                                            for (size_t _ai = 0; _ai < hna; _ai++) \
+                                                if (MLIR_GetBlockArg(ctx, bk, _ai) == (v)) { (ok_flag) = false; break; } \
+                                        } \
+                                    } while (0)
+
+                                    if (n_unk == 0 && n_gep == 1 && n_ld == 1 && n_sx == 1 &&
+                                        n_add == 1 && n_tr == 1 && n_st == 1 && n_mul == 0) {
+                                        // Pattern 1: A[iv] = (i16)((i32)A[iv] + val)
+                                        CHECK_SSE2_GEP(geps[0], 2, baseA);
+                                        MLIR_ValueHandle gp = MLIR_GetOpResult(ctx, geps[0], 0);
+                                        MLIR_ValueHandle lv = MLIR_GetOpResult(ctx, lds[0], 0);
+                                        MLIR_ValueHandle sv = MLIR_GetOpResult(ctx, sxs[0], 0);
+                                        MLIR_ValueHandle av = MLIR_GetOpResult(ctx, op_add, 0);
+                                        MLIR_ValueHandle tv = MLIR_GetOpResult(ctx, op_tr, 0);
+                                        if (baseA != MLIR_INVALID_HANDLE &&
+                                            MLIR_GetOpOperand(ctx, lds[0], 0) == gp && int_bits(ctx, lv) == 16 &&
+                                            MLIR_GetOpOperand(ctx, sxs[0], 0) == lv && int_bits(ctx, sv) == 32 &&
+                                            MLIR_GetOpOperand(ctx, op_tr, 0) == av && int_bits(ctx, tv) == 16 &&
+                                            MLIR_GetOpOperand(ctx, op_st, 0) == tv && MLIR_GetOpOperand(ctx, op_st, 1) == gp) {
+                                            MLIR_ValueHandle a0 = MLIR_GetOpOperand(ctx, op_add, 0);
+                                            MLIR_ValueHandle a1 = MLIR_GetOpOperand(ctx, op_add, 1);
+                                            MLIR_ValueHandle cand = (a0 == sv) ? a1 : (a1 == sv ? a0 : MLIR_INVALID_HANDLE);
+                                            if (cand != MLIR_INVALID_HANDLE) {
+                                                bool vinv = false;
+                                                CHECK_SSE2_INV(cand, vinv);
+                                                if (vinv) { valV = cand; pat = 1; }
+                                            }
+                                        }
+                                    } else if (n_unk == 0 && n_gep == 2 && n_ld == 1 && n_sx == 1 &&
+                                               n_mul == 1 && n_st == 1 && n_add == 0 && n_tr == 0) {
+                                        // Pattern 2: C[iv] = (i32)A[iv] * val
+                                        MLIR_ValueHandle gp0 = MLIR_GetOpResult(ctx, geps[0], 0);
+                                        MLIR_ValueHandle gp1 = MLIR_GetOpResult(ctx, geps[1], 0);
+                                        MLIR_OpHandle gepA = MLIR_INVALID_HANDLE, gepC = MLIR_INVALID_HANDLE;
+                                        if (MLIR_GetOpOperand(ctx, lds[0], 0) == gp0 && MLIR_GetOpOperand(ctx, op_st, 1) == gp1) {
+                                            gepA = geps[0]; gepC = geps[1];
+                                        } else if (MLIR_GetOpOperand(ctx, lds[0], 0) == gp1 && MLIR_GetOpOperand(ctx, op_st, 1) == gp0) {
+                                            gepA = geps[1]; gepC = geps[0];
+                                        }
+                                        if (gepA != MLIR_INVALID_HANDLE) {
+                                            CHECK_SSE2_GEP(gepA, 2, baseA);
+                                            CHECK_SSE2_GEP(gepC, 4, baseC);
+                                            MLIR_ValueHandle lv = MLIR_GetOpResult(ctx, lds[0], 0);
+                                            MLIR_ValueHandle sv = MLIR_GetOpResult(ctx, sxs[0], 0);
+                                            MLIR_ValueHandle mv = MLIR_GetOpResult(ctx, op_mul, 0);
+                                            if (baseA != MLIR_INVALID_HANDLE && baseC != MLIR_INVALID_HANDLE &&
+                                                int_bits(ctx, lv) == 16 &&
+                                                MLIR_GetOpOperand(ctx, sxs[0], 0) == lv && int_bits(ctx, sv) == 32 &&
+                                                MLIR_GetOpOperand(ctx, op_st, 0) == mv && int_bits(ctx, mv) == 32) {
+                                                MLIR_ValueHandle m0 = MLIR_GetOpOperand(ctx, op_mul, 0);
+                                                MLIR_ValueHandle m1 = MLIR_GetOpOperand(ctx, op_mul, 1);
+                                                MLIR_ValueHandle cand = (m0 == sv) ? m1 : (m1 == sv ? m0 : MLIR_INVALID_HANDLE);
+                                                if (cand != MLIR_INVALID_HANDLE) {
+                                                    bool vinv = false;
+                                                    CHECK_SSE2_INV(cand, vinv);
+                                                    if (vinv) { valV = cand; pat = 2; }
+                                                }
+                                            }
+                                        }
+                                    } else if (n_unk == 0 && n_gep == 2 && n_ld == 2 && n_sx == 2 &&
+                                               n_mul == 1 && n_add == 1 && n_st == 0 && n_tr == 0) {
+                                        // Pattern 3: acc += (i32)A[iv] * (i32)B[iv]
+                                        CHECK_SSE2_GEP(geps[0], 2, baseA);
+                                        CHECK_SSE2_GEP(geps[1], 2, baseB);
+                                        MLIR_ValueHandle gp0 = MLIR_GetOpResult(ctx, geps[0], 0);
+                                        MLIR_ValueHandle gp1 = MLIR_GetOpResult(ctx, geps[1], 0);
+                                        MLIR_ValueHandle lv0 = MLIR_GetOpResult(ctx, lds[0], 0);
+                                        MLIR_ValueHandle lv1 = MLIR_GetOpResult(ctx, lds[1], 0);
+                                        MLIR_ValueHandle sv0 = MLIR_GetOpResult(ctx, sxs[0], 0);
+                                        MLIR_ValueHandle sv1 = MLIR_GetOpResult(ctx, sxs[1], 0);
+                                        MLIR_ValueHandle mv  = MLIR_GetOpResult(ctx, op_mul, 0);
+                                        MLIR_ValueHandle av  = MLIR_GetOpResult(ctx, op_add, 0);
+                                        bool ld_match = ((MLIR_GetOpOperand(ctx, lds[0], 0) == gp0 && MLIR_GetOpOperand(ctx, lds[1], 0) == gp1) ||
+                                                         (MLIR_GetOpOperand(ctx, lds[0], 0) == gp1 && MLIR_GetOpOperand(ctx, lds[1], 0) == gp0));
+                                        bool sx_match = ((MLIR_GetOpOperand(ctx, sxs[0], 0) == lv0 && MLIR_GetOpOperand(ctx, sxs[1], 0) == lv1) ||
+                                                         (MLIR_GetOpOperand(ctx, sxs[0], 0) == lv1 && MLIR_GetOpOperand(ctx, sxs[1], 0) == lv0));
+                                        bool mul_match = ((MLIR_GetOpOperand(ctx, op_mul, 0) == sv0 && MLIR_GetOpOperand(ctx, op_mul, 1) == sv1) ||
+                                                          (MLIR_GetOpOperand(ctx, op_mul, 0) == sv1 && MLIR_GetOpOperand(ctx, op_mul, 1) == sv0));
+                                        if (baseA != MLIR_INVALID_HANDLE && baseB != MLIR_INVALID_HANDLE &&
+                                            ld_match && sx_match && mul_match &&
+                                            int_bits(ctx, lv0) == 16 && int_bits(ctx, lv1) == 16 &&
+                                            int_bits(ctx, sv0) == 32 && int_bits(ctx, sv1) == 32 &&
+                                            int_bits(ctx, mv) == 32 && int_bits(ctx, av) == 32) {
+                                            MLIR_ValueHandle a0 = MLIR_GetOpOperand(ctx, op_add, 0);
+                                            MLIR_ValueHandle a1 = MLIR_GetOpOperand(ctx, op_add, 1);
+                                            MLIR_ValueHandle cand = (a0 == mv) ? a1 : (a1 == mv ? a0 : MLIR_INVALID_HANDLE);
+                                            if (cand != MLIR_INVALID_HANDLE) {
+                                                for (size_t ai = 0; ai < hna; ai++) {
+                                                    if ((int)ai != iv_ai &&
+                                                        MLIR_GetBlockArg(ctx, bk, ai) == cand &&
+                                                        MLIR_GetOpSuccessorOperand(ctx, bterm, 0, ai) == av) {
+                                                        accV = cand; acc_ai = (int)ai; pat = 3; break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    #undef CHECK_SSE2_GEP
+                                    #undef CHECK_SSE2_INV
+
+                                    if (pat > 0) {
+                                        // Verify no header block arg (other than accV for pat==3) or body-defined value
+                                        // escapes outside {b, body_bi}.
+                                        bool escapes = false;
+                                        for (size_t ob = 0; ob < nb && !escapes; ob++) {
+                                            if (ob == b || (int)ob == body_bi) continue;
+                                            MLIR_BlockHandle obk = MLIR_GetRegionBlock(ctx, reg, ob);
+                                            size_t ono = MLIR_GetBlockNumOps(ctx, obk);
+                                            for (size_t oi = 0; oi < ono && !escapes; oi++) {
+                                                MLIR_OpHandle oop = MLIR_GetBlockOp(ctx, obk, oi);
+                                                size_t onop = MLIR_GetOpNumOperands(ctx, oop);
+                                                for (size_t k = 0; k < onop && !escapes; k++) {
+                                                    MLIR_ValueHandle ov = MLIR_GetOpOperand(ctx, oop, k);
+                                                    for (size_t ai = 0; ai < hna; ai++) {
+                                                        if ((int)ai == acc_ai) continue;
+                                                        if (MLIR_GetBlockArg(ctx, bk, ai) == ov) { escapes = true; break; }
+                                                    }
+                                                    if (!escapes) {
+                                                        MLIR_OpHandle od = MLIR_GetValueDefiningOp(ctx, ov);
+                                                        if (od != MLIR_INVALID_HANDLE && MLIR_GetOpParentBlock(ctx, od) == body_blk)
+                                                            escapes = true;
+                                                    }
+                                                }
+                                                if (oi + 1 == ono && !escapes) {
+                                                    size_t ons = MLIR_GetOpNumSuccessors(ctx, oop);
+                                                    for (size_t si = 0; si < ons && !escapes; si++) {
+                                                        size_t onso = MLIR_GetOpNumSuccessorOperands(ctx, oop, si);
+                                                        for (size_t k = 0; k < onso && !escapes; k++) {
+                                                            MLIR_ValueHandle ov = MLIR_GetOpSuccessorOperand(ctx, oop, si, k);
+                                                            for (size_t ai = 0; ai < hna; ai++) {
+                                                                if ((int)ai == acc_ai) continue;
+                                                                if (MLIR_GetBlockArg(ctx, bk, ai) == ov) { escapes = true; break; }
+                                                            }
+                                                            if (!escapes) {
+                                                                MLIR_OpHandle od = MLIR_GetValueDefiningOp(ctx, ov);
+                                                                if (od != MLIR_INVALID_HANDLE && MLIR_GetOpParentBlock(ctx, od) == body_blk)
+                                                                    escapes = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!escapes) {
+                                            // Compute RCX = N_rem (64-bit), RAX = iv (64-bit); if empty -> exit_bi.
+                                            int w = (iv_ib > 32) ? 1 : 0;
+                                            load_val_w(&F, limit, RCX, w);
+                                            load_val_w(&F, iv, RAX, w);
+                                            if (w == 0 && pred0 == 2 /*slt*/) {
+                                                x64_emit1(&F, OP_TYPE_X64_MOVSX, (int64_t)RCX | ((int64_t)RCX << 4) | (32ll << 8));
+                                                x64_emit1(&F, OP_TYPE_X64_MOVSX, (int64_t)RAX | ((int64_t)RAX << 4) | (32ll << 8));
+                                            }
+                                            alu_rr(&F, 0x39 /*cmp*/, RCX, RAX, 1);
+                                            x64_emit1(&F, OP_TYPE_X64_JCC,
+                                                      (int64_t)((pred0 == 6) ? CC_BE : CC_LE) | ((int64_t)exit_bi << 32));
+                                            alu_rr(&F, 0x29 /*sub*/, RCX, RAX, 1);
+                                            if (pat == 1) {
+                                                // SSE2_I16_ADD: R11 = baseA + 2*iv, RCX = N_rem, EAX = valV
+                                                int32_t baoff;
+                                                if (alloca_slot(&F, baseA, &baoff)) lea_rbp(&F, R11, baoff);
+                                                else                                load_val_w(&F, baseA, R11, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)R11 | ((int64_t)R11 << 4) | ((int64_t)RAX << 8) | (1ll << 12));
+                                                load_val_w(&F, valV, RAX, 0);
+                                                x64_emit0(&F, OP_TYPE_X64_SSE2_I16_ADD);
+                                                x64_emit1(&F, OP_TYPE_X64_JMP, (int64_t)exit_bi);
+                                                skip_blk[body_bi] = 1;
+                                                emitted_jtab = true;
+                                            } else if (pat == 2) {
+                                                // SSE2_I16_MUL: guard val == (int16_t)val and non-overlap of [C, C+4N) & [A, A+2N).
+                                                // If guard fails, fall back to original scalar body_bi (not skipped!).
+                                                load_val_w(&F, valV, R11, 0);
+                                                if (int_bits(ctx, valV) > 16) {
+                                                    x64_emit1(&F, OP_TYPE_X64_MOVSX, (int64_t)RAX | ((int64_t)R11 << 4) | (16ll << 8));
+                                                    alu_rr(&F, 0x39 /*cmp*/, RAX, R11, 0);
+                                                    x64_emit1(&F, OP_TYPE_X64_JCC, (int64_t)CC_NE | ((int64_t)body_bi << 32));
+                                                }
+                                                movq_xmm_gpr(&F, 1, R11);
+                                                // Reload iv into RAX (64-bit) to compute ptrs.
+                                                load_val_w(&F, iv, RAX, w);
+                                                if (w == 0 && pred0 == 2)
+                                                    x64_emit1(&F, OP_TYPE_X64_MOVSX, (int64_t)RAX | ((int64_t)RAX << 4) | (32ll << 8));
+                                                int32_t bcoff, baoff;
+                                                if (alloca_slot(&F, baseC, &bcoff)) lea_rbp(&F, R11, bcoff);
+                                                else                                load_val_w(&F, baseC, R11, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)R11 | ((int64_t)R11 << 4) | ((int64_t)RAX << 8) | (2ll << 12));
+                                                // Save C ptr in XMM0, compute A ptr in RAX.
+                                                movq_xmm_gpr(&F, 0, R11);
+                                                if (alloca_slot(&F, baseA, &baoff)) lea_rbp(&F, R11, baoff);
+                                                else                                load_val_w(&F, baseA, R11, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)RAX | ((int64_t)R11 << 4) | ((int64_t)RAX << 8) | (1ll << 12));
+                                                movq_gpr_xmm(&F, R11, 0);
+                                                // Overlap check: (uint64_t)(C - A + 4*N - 1) < 6*N - 1 => body_bi.
+                                                // Save A in XMM2 before clobbering RAX.
+                                                movq_xmm_gpr(&F, 2, RAX);
+                                                alu_rr(&F, 0x29 /*sub*/, R11, RAX, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)((uint64_t)R11 | ((uint64_t)R11 << 4) | ((uint64_t)RCX << 8) | (2ull << 12) | ((uint64_t)(uint32_t)(-1) << 32)));
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)RAX | ((int64_t)RCX << 4) | ((int64_t)RCX << 8) | (1ll << 12));
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)((uint64_t)RAX | ((uint64_t)RAX << 4) | ((uint64_t)RAX << 8) | ((uint64_t)(uint32_t)(-1) << 32)));
+                                                alu_rr(&F, 0x39 /*cmp*/, R11, RAX, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_JCC, (int64_t)CC_B | ((int64_t)body_bi << 32));
+                                                movq_gpr_xmm(&F, R11, 0);
+                                                movq_gpr_xmm(&F, RAX, 2);
+                                                x64_emit0(&F, OP_TYPE_X64_SSE2_I16_MUL);
+                                                x64_emit1(&F, OP_TYPE_X64_JMP, (int64_t)exit_bi);
+                                                emitted_jtab = true;
+                                            } else if (pat == 3) {
+                                                // SSE2_I16_DOT: R11 = baseA + 2*iv, RAX = baseB + 2*iv, RCX = N_rem
+                                                int32_t baoff, bboff;
+                                                if (alloca_slot(&F, baseA, &baoff)) lea_rbp(&F, R11, baoff);
+                                                else                                load_val_w(&F, baseA, R11, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)R11 | ((int64_t)R11 << 4) | ((int64_t)RAX << 8) | (1ll << 12));
+                                                movq_xmm_gpr(&F, 0, R11);
+                                                if (alloca_slot(&F, baseB, &bboff)) lea_rbp(&F, R11, bboff);
+                                                else                                load_val_w(&F, baseB, R11, 1);
+                                                x64_emit1(&F, OP_TYPE_X64_LEA_SIB,
+                                                          (int64_t)RAX | ((int64_t)R11 << 4) | ((int64_t)RAX << 8) | (1ll << 12));
+                                                movq_gpr_xmm(&F, R11, 0);
+                                                x64_emit0(&F, OP_TYPE_X64_SSE2_I16_DOT);
+                                                load_val_w(&F, accV, R11, 0);
+                                                alu_rr(&F, 0x01 /*add*/, RAX, R11, 0);
+                                                store_val_w(&F, accV, RAX, 0);
+                                                x64_emit1(&F, OP_TYPE_X64_JMP, (int64_t)exit_bi);
+                                                skip_blk[body_bi] = 1;
                                                 emitted_jtab = true;
                                             }
                                         }
