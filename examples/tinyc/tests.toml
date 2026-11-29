@@ -1900,3 +1900,14 @@ expected_stdout = "e 42\n8\n1 7 12\n7 15\n30 20 -1 8\n99\n4 7 5 Z 99 77 2\n"
 name = "elf_global_fnptr_and_gep_init"
 targets = ["elf"]
 expected_stdout = "30 50\na 6 7\nb 15 11\n"
+
+[[test]]
+name = "macho_global_fnptr_and_gep_init"
+# Same program as elf_global_fnptr_and_gep_init. The llvm Mach-O backend
+# used to reject a global table of function pointers (addressof of a
+# function is not a data global) and a getelementptr addend on a pointer
+# initializer (#529).
+sources = ["elf_global_fnptr_and_gep_init.tc"]
+targets = ["macho"]
+macho_backends = ["llvm"]
+expected_stdout = "30 50\na 6 7\nb 15 11\n"
