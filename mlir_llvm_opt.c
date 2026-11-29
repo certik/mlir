@@ -535,7 +535,7 @@ static void licm_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                                 if (MLIR_GetOpOperand(ctx, bop, k) == lv)
                                                     MLIR_SetOpOperand(ctx, bop, k, acc_phi);
                                         }
-                                        MLIR_DetachOp(ctx, acc_loads[li]);
+                                        MLIR_EraseOp(ctx, acc_loads[li]);
                                     }
                                     // Insert final `store acc_phi, acc_ptr` at entry of `exit_bh`.
                                     MLIR_ValueHandle st_ops[2] = { acc_phi, acc_ptr };
@@ -547,8 +547,8 @@ static void licm_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                     MLIR_OpHandle ex_st = MLIR_CreateOpFromSpec(ctx, &sp);
                                     MLIR_InsertBlockOpAtIndex(ctx, exit_bh, ex_st, 0);
                                     // Detach body store and preheader store.
-                                    MLIR_DetachOp(ctx, st_op);
-                                    MLIR_DetachOp(ctx, pre_st);
+                                    MLIR_EraseOp(ctx, st_op);
+                                    MLIR_EraseOp(ctx, pre_st);
                                 }
                             }
                         }
@@ -620,7 +620,7 @@ static void licm_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     }
                     if (hit != MLIR_INVALID_HANDLE) {
                         MLIR_ReplaceAllUsesOfValue(ctx, r, hit);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         continue;
                     }
                     if (cnt < 2048) {
@@ -1348,6 +1348,31 @@ static bool inl_inline_call(MLIR_Context *ctx, MLIR_RegionHandle caller_reg,
                 attrs[k].value = MLIR_GetOpAttribute(ctx, orig, k);
             }
 
+            bool hoist_alloca = false;
+            if (ty == OP_TYPE_LLVM_ALLOCA && nop == 1) {
+                MLIR_ValueHandle orig_cnt = MLIR_GetOpOperand(ctx, orig, 0);
+                MLIR_OpHandle cdef = MLIR_GetValueDefiningOp(ctx, orig_cnt);
+                if (cdef != MLIR_INVALID_HANDLE &&
+                    MLIR_GetOpType(ctx, cdef) == OP_TYPE_LLVM_MLIR_CONSTANT) {
+                    MLIR_AttributeHandle ca = MLIR_GetOpAttr(ctx, cdef, MLIR_KEY_VALUE);
+                    if (ca != MLIR_INVALID_HANDLE) {
+                        MLIR_TypeHandle cty = MLIR_GetValueType(ctx, orig_cnt);
+                        MLIR_NamedAttr cattr = MLIR_Named(MLIR_KEY_VALUE, ca);
+                        MLIR_OpSpec csp;
+                        memset(&csp, 0, sizeof(csp));
+                        csp.type = OP_TYPE_LLVM_MLIR_CONSTANT;
+                        csp.result_types = &cty;
+                        csp.n_results = 1;
+                        csp.attrs = &cattr;
+                        csp.n_attrs = 1;
+                        MLIR_OpHandle cop = MLIR_CreateOpFromSpec(ctx, &csp);
+                        MLIR_InsertBlockOpAtIndex(ctx, caller_entry, cop, 0);
+                        ops[0] = MLIR_GetOpResult(ctx, cop, 0);
+                        hoist_alloca = true;
+                    }
+                }
+            }
+
             MLIR_OpSpec sp;
             memset(&sp, 0, sizeof(sp));
             sp.type = ty;
@@ -1365,9 +1390,10 @@ static bool inl_inline_call(MLIR_Context *ctx, MLIR_RegionHandle caller_reg,
             for (size_t k = 0; k < nres; k++)
                 opt_vmap_put(&vmap, MLIR_GetOpResult(ctx, orig, k), MLIR_GetOpResult(ctx, cloned, k));
 
-            if (ty == OP_TYPE_LLVM_ALLOCA) {
-                // Hoist cloned alloca to caller's entry block so stack doesn't grow in loops.
-                MLIR_InsertBlockOpAtIndex(ctx, caller_entry, cloned, 0);
+            if (hoist_alloca) {
+                // Hoist cloned constant-size alloca to caller's entry block (right after its count const)
+                // so stack doesn't grow in loops and SSA dominance is preserved.
+                MLIR_InsertBlockOpAtIndex(ctx, caller_entry, cloned, 1);
             } else {
                 MLIR_AppendBlockOp(ctx, cblks[b], cloned);
             }
@@ -1966,8 +1992,25 @@ static bool outline_cold_func(MLIR_Context *ctx, MLIR_BlockHandle mb,
         MLIR_AppendBlockOp(ctx, mb, MLIR_CreateOpFromSpec(ctx, &fsp));
 
         // Rewrite `blks[hdr]` in original `fn` to: `call @__cold_outline_<id>(live_in...) ; br ^exit_blk(exit_args...)`.
-        while (MLIR_GetBlockNumOps(ctx, blks[hdr]) > 0)
-            MLIR_DetachOp(ctx, MLIR_GetBlockOp(ctx, blks[hdr], 0));
+        // First erase terminators of `blks[hdr]` and all dead blocks in `in_s` so
+        // no block targets another dead block, then erase dead blocks (dropping their
+        // op uses), then erase the remaining ops in `blks[hdr]` in reverse order.
+        {
+            size_t hno = MLIR_GetBlockNumOps(ctx, blks[hdr]);
+            if (hno > 0) MLIR_EraseOp(ctx, MLIR_GetBlockOp(ctx, blks[hdr], hno - 1));
+        }
+        for (size_t b = 1; b < nb; b++) {
+            if (in_s[b] && b != hdr) {
+                size_t no = MLIR_GetBlockNumOps(ctx, blks[b]);
+                if (no > 0) MLIR_EraseOp(ctx, MLIR_GetBlockOp(ctx, blks[b], no - 1));
+            }
+        }
+        for (size_t b = nb; b-- > 1; ) {
+            if (in_s[b] && b != hdr) MLIR_EraseBlock(ctx, blks[b]);
+        }
+        for (size_t k = MLIR_GetBlockNumOps(ctx, blks[hdr]); k-- > 0; )
+            MLIR_EraseOp(ctx, MLIR_GetBlockOp(ctx, blks[hdr], k));
+
         char callee_buf[50];
         callee_buf[0] = '@';
         memcpy(callee_buf + 1, name_buf, (size_t)nlen);
@@ -1979,10 +2022,6 @@ static bool outline_cold_func(MLIR_Context *ctx, MLIR_BlockHandle mb,
         csp.attrs = &cattr; csp.n_attrs = 1;
         MLIR_AppendBlockOp(ctx, blks[hdr], MLIR_CreateOpFromSpec(ctx, &csp));
         MLIR_AppendBlockOp(ctx, blks[hdr], opt_create_br(ctx, exit_blk, n_exit_args ? exit_args : NULL, n_exit_args));
-
-        for (size_t b = nb; b-- > 1; ) {
-            if (in_s[b] && b != hdr) MLIR_EraseBlock(ctx, blks[b]);
-        }
         return true;
     }
     return false;
@@ -2610,7 +2649,7 @@ static void simplify_cfg_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             sp.successor_operand_counts = new_nso;
             MLIR_OpHandle nt = MLIR_CreateOpFromSpec(ctx, &sp);
             MLIR_InsertBlockOpAtIndex(ctx, bk, nt, no - 1);
-            MLIR_DetachOp(ctx, term);
+            MLIR_EraseOp(ctx, term);
             changed = true;
         }
         if (!changed) break;
@@ -2653,6 +2692,15 @@ static void simplify_cfg_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     }
                     s = (s + 1) & hmask;
                 }
+            }
+        }
+        // Erase terminators in all unreachable blocks first so no unreachable
+        // block still targets another when MLIR_EraseBlock runs.
+        for (size_t b = 1; b < nb; b++) {
+            if (!vis[b]) {
+                MLIR_BlockHandle ub = MLIR_GetRegionBlock(ctx, reg, b);
+                size_t no = MLIR_GetBlockNumOps(ctx, ub);
+                if (no > 0) MLIR_EraseOp(ctx, MLIR_GetBlockOp(ctx, ub, no - 1));
             }
         }
         for (size_t b = nb; b-- > 1; ) {
@@ -2714,7 +2762,7 @@ static void simplify_cfg_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 MLIR_ReplaceAllUsesOfValue(ctx, MLIR_GetBlockArg(ctx, dst, a),
                                            MLIR_GetOpSuccessorOperand(ctx, term, 0, a));
             }
-            MLIR_DetachOp(ctx, term);
+            MLIR_EraseOp(ctx, term);
             while (MLIR_GetBlockNumOps(ctx, dst) > 0) {
                 MLIR_OpHandle mop = MLIR_GetBlockOp(ctx, dst, 0);
                 MLIR_MoveOpToBlockEnd(ctx, mop, bk);
@@ -3095,7 +3143,7 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 bsp.successors = &alt_blk; bsp.n_successors = 1;
                 bsp.successor_operand_counts = &one;
                 MLIR_InsertBlockOpAtIndex(ctx, bk, MLIR_CreateOpFromSpec(ctx, &bsp), ins);
-                MLIR_DetachOp(ctx, term);
+                MLIR_EraseOp(ctx, term);
                 pc[abi] = 0;
                 break;
             }
@@ -3130,7 +3178,7 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 csp.successors = succs; csp.n_successors = 2;
                 csp.successor_operand_counts = cnts;
                 MLIR_InsertBlockOpAtIndex(ctx, bk, MLIR_CreateOpFromSpec(ctx, &csp), ins);
-                MLIR_DetachOp(ctx, term);
+                MLIR_EraseOp(ctx, term);
                 pc[abi] = 0;
                 break;
             }
@@ -3268,7 +3316,7 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             bsp.successors = &alt_blk; bsp.n_successors = 1;
             bsp.successor_operand_counts = &one;
             MLIR_InsertBlockOpAtIndex(ctx, bk, MLIR_CreateOpFromSpec(ctx, &bsp), ins);
-            MLIR_DetachOp(ctx, term);
+            MLIR_EraseOp(ctx, term);
             pc[abi] = 0;
             continue;
         }
@@ -3311,7 +3359,7 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             csp.successors = succs; csp.n_successors = 2;
             csp.successor_operand_counts = cnts;
             MLIR_InsertBlockOpAtIndex(ctx, bk, MLIR_CreateOpFromSpec(ctx, &csp), ins);
-            MLIR_DetachOp(ctx, term);
+            MLIR_EraseOp(ctx, term);
             pc[abi] = 0;
         }
     }
@@ -3404,7 +3452,7 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             bsp.successor_operand_counts = &one;
             MLIR_OpHandle new_br = MLIR_CreateOpFromSpec(ctx, &bsp);
             MLIR_InsertBlockOpAtIndex(ctx, bk, new_br, insert_pos);
-            MLIR_DetachOp(ctx, term);
+            MLIR_EraseOp(ctx, term);
             break;
         }
 
@@ -3496,7 +3544,7 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                 bsp.successor_operand_counts = &mn32;
                                 MLIR_OpHandle new_br = MLIR_CreateOpFromSpec(ctx, &bsp);
                                 MLIR_InsertBlockOpAtIndex(ctx, bk, new_br, insert_pos);
-                                MLIR_DetachOp(ctx, term);
+                                MLIR_EraseOp(ctx, term);
                             }
                         }
                     }
@@ -3759,7 +3807,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                             bsp.successor_operand_counts = &nso32;
                             MLIR_OpHandle nbr = MLIR_CreateOpFromSpec(ctx, &bsp);
                             MLIR_InsertBlockOpAtIndex(ctx, bk, nbr, i);
-                            MLIR_DetachOp(ctx, op);
+                            MLIR_EraseOp(ctx, op);
                             changed = true;
                             continue;
                         }
@@ -3784,7 +3832,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                                                : cf_mask(c0, rw);
                         MLIR_ValueHandle nv = cf_make_int_const(ctx, bk, i, rty, rv);
                         MLIR_ReplaceAllUsesOfValue(ctx, res, nv);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true;
                         continue;
                     }
@@ -3803,7 +3851,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                             MLIR_OpHandle nz = MLIR_CreateOpFromSpec(ctx, &sp);
                             MLIR_InsertBlockOpAtIndex(ctx, bk, nz, i);
                             MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, nz, 0));
-                            MLIR_DetachOp(ctx, op);
+                            MLIR_EraseOp(ctx, op);
                             changed = true;
                             continue;
                         }
@@ -3828,7 +3876,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         MLIR_OpHandle c = MLIR_CreateOpFromSpec(ctx, &sp);
                         MLIR_InsertBlockOpAtIndex(ctx, bk, c, i);
                         MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, c, 0));
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true;
                         continue;
                     }
@@ -3852,7 +3900,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                             MLIR_OpHandle c = MLIR_CreateOpFromSpec(ctx, &sp);
                             MLIR_InsertBlockOpAtIndex(ctx, bk, c, i);
                             MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, c, 0));
-                            MLIR_DetachOp(ctx, op);
+                            MLIR_EraseOp(ctx, op);
                             changed = true;
                             continue;
                         }
@@ -3974,12 +4022,12 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     int64_t cc = 0;
                     if (vt == vf) {
                         MLIR_ReplaceAllUsesOfValue(ctx, res, vt);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true; continue;
                     }
                     if (cf_get_int_const(ctx, vc, &cc, NULL)) {
                         MLIR_ReplaceAllUsesOfValue(ctx, res, cc != 0 ? vt : vf);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true; continue;
                     }
                     // Fold `select(c, add(x, 1), x)` -> `add(x, zext(c))` and
@@ -4051,7 +4099,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                 MLIR_OpHandle aop = MLIR_CreateOpFromSpec(ctx, &asp);
                                 MLIR_InsertBlockOpAtIndex(ctx, bk, aop, ins++);
                                 MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, aop, 0));
-                                MLIR_DetachOp(ctx, op);
+                                MLIR_EraseOp(ctx, op);
                                 changed = true;
                                 i = ins;
                                 sel_folded = true;
@@ -4190,7 +4238,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         }
                         MLIR_ValueHandle nv = cf_make_int_const(ctx, bk, i, rty, rv);
                         MLIR_ReplaceAllUsesOfValue(ctx, res, nv);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true; continue;
                     }
 
@@ -4227,7 +4275,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         if (folded) {
                             MLIR_ValueHandle nv = cf_make_int_const(ctx, bk, i, rty, cf_mask((int64_t)ur, rw));
                             MLIR_ReplaceAllUsesOfValue(ctx, res, nv);
-                            MLIR_DetachOp(ctx, op);
+                            MLIR_EraseOp(ctx, op);
                             changed = true; continue;
                         }
                     }
@@ -4325,7 +4373,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                     i++;
                                     MLIR_ValueHandle new_q = MLIR_GetOpResult(ctx, new_div, 0);
                                     MLIR_ReplaceAllUsesOfValue(ctx, qv, new_q);
-                                    MLIR_DetachOp(ctx, found_div);
+                                    MLIR_EraseOp(ctx, found_div);
                                     qv = new_q;
                                 }
                                 MLIR_ValueHandle mops[2] = { qv, a1 };
@@ -4346,7 +4394,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                 MLIR_InsertBlockOpAtIndex(ctx, bk, sop, i);
                                 i++;
                                 MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, sop, 0));
-                                MLIR_DetachOp(ctx, op);
+                                MLIR_EraseOp(ctx, op);
                                 changed = true;
                                 continue;
                             }
@@ -4378,7 +4426,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                 MLIR_OpHandle aop = MLIR_CreateOpFromSpec(ctx, &asp);
                                 MLIR_InsertBlockOpAtIndex(ctx, bk, aop, i + 1);
                                 MLIR_ReplaceAllUsesOfValue(ctx, res, MLIR_GetOpResult(ctx, aop, 0));
-                                MLIR_DetachOp(ctx, op);
+                                MLIR_EraseOp(ctx, op);
                                 changed = true;
                                 i += 2;
                                 continue;
@@ -4491,7 +4539,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                     int64_t rv = (pred == 1) ? 1 : 0;
                                     MLIR_ValueHandle cv = cf_make_int_const(ctx, bk, i, rty, rv);
                                     MLIR_ReplaceAllUsesOfValue(ctx, res, cv);
-                                    MLIR_DetachOp(ctx, op);
+                                    MLIR_EraseOp(ctx, op);
                                     changed = true;
                                     continue;
                                 }
@@ -4633,7 +4681,7 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                         out_v = MLIR_GetOpResult(ctx, zop, 0);
                                     }
                                     MLIR_ReplaceAllUsesOfValue(ctx, res, out_v);
-                                    MLIR_DetachOp(ctx, op);
+                                    MLIR_EraseOp(ctx, op);
                                     changed = true;
                                     continue;
                                 }
@@ -4644,12 +4692,12 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     if (repl_zero) {
                         MLIR_ValueHandle nv = cf_make_int_const(ctx, bk, i, rty, 0);
                         MLIR_ReplaceAllUsesOfValue(ctx, res, nv);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true; continue;
                     }
                     if (repl != MLIR_INVALID_HANDLE) {
                         MLIR_ReplaceAllUsesOfValue(ctx, res, repl);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         changed = true; continue;
                     }
                 }
@@ -4900,7 +4948,7 @@ static void const_blockarg_thread_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     bsp.successor_operand_counts = &zero_cnt;
                     MLIR_OpHandle nbr = MLIR_CreateOpFromSpec(ctx, &bsp);
                     MLIR_InsertBlockOpAtIndex(ctx, pblk, nbr, MLIR_GetBlockNumOps(ctx, pblk) - 1);
-                    MLIR_DetachOp(ctx, pterm);
+                    MLIR_EraseOp(ctx, pterm);
                 }
                 // Also thread 2-hop pass-throughs: `P -> M(K)` where `M(%m)` has <= 8
                 // clonable ops and ends in `br ^L(%m)` (e.g. CoreMark bb37 -> bb41 -> bb42(1)).
@@ -4962,7 +5010,7 @@ static void const_blockarg_thread_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                             bsp.successor_operand_counts = &zero_cnt;
                             MLIR_OpHandle nbr = MLIR_CreateOpFromSpec(ctx, &bsp);
                             MLIR_InsertBlockOpAtIndex(ctx, pblk, nbr, pins);
-                            MLIR_DetachOp(ctx, pterm);
+                            MLIR_EraseOp(ctx, pterm);
                         }
                     }
                 }
@@ -5542,7 +5590,7 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 gcb.successors = g_succs; gcb.n_successors = 2;
                 gcb.successor_operand_counts = g_cnts;
                 MLIR_InsertBlockOpAtIndex(ctx, pre_blk, MLIR_CreateOpFromSpec(ctx, &gcb), pins);
-                MLIR_DetachOp(ctx, pterm);
+                MLIR_EraseOp(ctx, pterm);
             } else {
                 MLIR_OpSpec psp; memset(&psp, 0, sizeof(psp));
                 psp.type = OP_TYPE_LLVM_BR;
@@ -5551,7 +5599,7 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 psp.successor_operand_counts = &hna32;
                 MLIR_OpHandle new_pt = MLIR_CreateOpFromSpec(ctx, &psp);
                 MLIR_InsertBlockOpAtIndex(ctx, pre_blk, new_pt, MLIR_GetBlockNumOps(ctx, pre_blk) - 1);
-                MLIR_DetachOp(ctx, pterm);
+                MLIR_EraseOp(ctx, pterm);
             }
             continue;
         }
@@ -5597,7 +5645,7 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             nbsp.successor_operand_counts = &zero;
             MLIR_OpHandle new_pt = MLIR_CreateOpFromSpec(ctx, &nbsp);
             MLIR_InsertBlockOpAtIndex(ctx, pre_blk, new_pt, ins_pos);
-            MLIR_DetachOp(ctx, pterm);
+            MLIR_EraseOp(ctx, pterm);
             continue;
         }
 
@@ -5643,7 +5691,7 @@ static void unroll_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
         nbsp.successor_operand_counts = &hna32;
         MLIR_OpHandle new_lt = MLIR_CreateOpFromSpec(ctx, &nbsp);
         MLIR_InsertBlockOpAtIndex(ctx, ins_blk, new_lt, ins_pos);
-        MLIR_DetachOp(ctx, lterm);
+        MLIR_EraseOp(ctx, lterm);
     }
 
     free(bhk); free(bhv);
@@ -5812,7 +5860,7 @@ static void iv_sr_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 MLIR_SetOpSuccessorOperands(ctx, bterm, 0, new_bargs, hna + 1);
 
                 MLIR_ReplaceAllUsesOfValue(ctx, MLIR_GetOpResult(ctx, mop, 0), sr_arg);
-                MLIR_DetachOp(ctx, mop);
+                MLIR_EraseOp(ctx, mop);
                 hna++;
                 bno = MLIR_GetBlockNumOps(ctx, bblk);
                 break; // one SR per loop to keep register pressure clean
@@ -6271,7 +6319,7 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 new_bargs[hna] = MLIR_GetOpResult(ctx, add64, 0);
                 MLIR_SetOpSuccessorOperands(ctx, bterm, 0, new_bargs, hna + 1);
             }
-            MLIR_DetachOp(ctx, iv_step_op);
+            MLIR_EraseOp(ctx, iv_step_op);
 
             // If there are outside uses (2-block loop), emit `trunc i64 iv64 -> i32` in exit_blk
             // (or in exit_blk's single-pred exit if exit_blk is itself a loop header that doesn't use iv!).
@@ -6358,7 +6406,7 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     if ((ot == OP_TYPE_LLVM_SEXT || ot == OP_TYPE_LLVM_ZEXT) &&
                         MLIR_GetOpOperand(ctx, op, 0) == iv) {
                         MLIR_ReplaceAllUsesOfValue(ctx, MLIR_GetOpResult(ctx, op, 0), iv64);
-                        MLIR_DetachOp(ctx, op);
+                        MLIR_EraseOp(ctx, op);
                         continue;
                     }
                     if (ot == OP_TYPE_LLVM_ICMP &&
@@ -6477,7 +6525,7 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                         nb_args[ha] = (ha == sa) ? dz : MLIR_GetOpSuccessorOperand(ctx, bterm, 0, ha);
                     nb_args[hna] = MLIR_GetOpResult(ctx, sadd64, 0);
                     MLIR_SetOpSuccessorOperands(ctx, bterm, 0, nb_args, hna + 1);
-                    MLIR_DetachOp(ctx, s_op);
+                    MLIR_EraseOp(ctx, s_op);
 
                     for (size_t bi = 0; bi < 2; bi++) {
                         MLIR_BlockHandle tb = (bi == 0) ? hblk : latch_blk;
@@ -6491,7 +6539,7 @@ static void iv_widen_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                                 oi++;
                             } else if (ot == OP_TYPE_LLVM_SEXT && MLIR_GetOpOperand(ctx, op, 0) == sv) {
                                 MLIR_ReplaceAllUsesOfValue(ctx, MLIR_GetOpResult(ctx, op, 0), sv64);
-                                MLIR_DetachOp(ctx, op);
+                                MLIR_EraseOp(ctx, op);
                             } else {
                                 oi++;
                             }
@@ -6760,7 +6808,7 @@ static bool split_monotone_loop_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
             hsp.successor_operand_counts = h_scnts;
             MLIR_OpHandle nht = MLIR_CreateOpFromSpec(ctx, &hsp);
             MLIR_AppendBlockOp(ctx, hblk, nht);
-            MLIR_DetachOp(ctx, hterm);
+            MLIR_EraseOp(ctx, hterm);
         }
         {
             MLIR_ValueHandle tail_init_iv = cf_make_int_const(ctx, tpre, 0, iv_ty, s_val + 1);
@@ -7134,7 +7182,7 @@ void mlir_llvm_ipcp(MLIR_Context *ctx, MLIR_OpHandle module) {
                 if (res_bit >= 0) {
                     MLIR_ValueHandle cv = cf_make_int_const(ctx, blk, oi, i1_ty, res_bit);
                     MLIR_ReplaceAllUsesOfValue(ctx, MLIR_GetOpResult(ctx, op, 0), cv);
-                    MLIR_DetachOp(ctx, op);
+                    MLIR_EraseOp(ctx, op);
                     oi++; // skip newly inserted constant
                     continue;
                 }
