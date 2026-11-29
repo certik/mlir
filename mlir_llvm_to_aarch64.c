@@ -2609,6 +2609,7 @@ bool a64_shiftfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op,
 // NULL maps to disable a class of fusion).
 static RegTarget a64_regtarget(SlotMap *memfuse, SlotMap *memspine, SlotMap *shiftfuse) {
     RegTarget T;
+    memset(&T, 0, sizeof(T));
     T.npool = A64_NPOOL; T.ncaller = A64_NCALLER; T.nhome = A64_NHOME;
     for (int pk = 0; pk < A64_NPOOL; pk++) T.pool[pk] = a64_pool_reg(pk);
     T.memfuse = memfuse; T.memspine = memspine; T.shiftfuse = shiftfuse;
