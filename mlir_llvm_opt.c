@@ -2003,6 +2003,55 @@ static void outline_cold_module(MLIR_Context *ctx, MLIR_OpHandle module) {
     }
 }
 
+static bool inl_is_tail_call(MLIR_Context *ctx, MLIR_BlockHandle bk, size_t i, size_t cno, MLIR_OpHandle op) {
+    size_t cn_r = MLIR_GetOpNumResults(ctx, op);
+    if (i + 2 == cno) {
+        MLIR_OpHandle nx = MLIR_GetBlockOp(ctx, bk, i + 1);
+        MLIR_OpType nt = MLIR_GetOpType(ctx, nx);
+        if (nt == OP_TYPE_LLVM_RETURN) {
+            size_t rn = MLIR_GetOpNumOperands(ctx, nx);
+            return (rn == 0 && cn_r == 0) ||
+                   (rn == 1 && cn_r == 1 && MLIR_GetOpOperand(ctx, nx, 0) == MLIR_GetOpResult(ctx, op, 0));
+        }
+        if (nt == OP_TYPE_LLVM_BR && MLIR_GetOpNumSuccessors(ctx, nx) == 1) {
+            MLIR_BlockHandle rb = MLIR_GetOpSuccessor(ctx, nx, 0);
+            size_t rno = MLIR_GetBlockNumOps(ctx, rb);
+            if (rno == 1 && MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, rb, 0)) == OP_TYPE_LLVM_RETURN) {
+                MLIR_OpHandle ret = MLIR_GetBlockOp(ctx, rb, 0);
+                size_t rn = MLIR_GetOpNumOperands(ctx, ret);
+                if (rn == 0 && cn_r == 0) return true;
+                if (rn == 1 && cn_r == 1 && MLIR_GetBlockNumArgs(ctx, rb) == 1 &&
+                    MLIR_GetOpNumSuccessorOperands(ctx, nx, 0) == 1 &&
+                    MLIR_GetOpSuccessorOperand(ctx, nx, 0, 0) == MLIR_GetOpResult(ctx, op, 0) &&
+                    MLIR_GetOpOperand(ctx, ret, 0) == MLIR_GetBlockArg(ctx, rb, 0))
+                    return true;
+            }
+        }
+    } else if (i + 3 == cno && cn_r == 1) {
+        MLIR_OpHandle st = MLIR_GetBlockOp(ctx, bk, i + 1);
+        MLIR_OpHandle br = MLIR_GetBlockOp(ctx, bk, i + 2);
+        if (MLIR_GetOpType(ctx, st) == OP_TYPE_LLVM_STORE &&
+            MLIR_GetOpOperand(ctx, st, 0) == MLIR_GetOpResult(ctx, op, 0) &&
+            MLIR_GetOpType(ctx, br) == OP_TYPE_LLVM_BR &&
+            MLIR_GetOpNumSuccessors(ctx, br) == 1 &&
+            MLIR_GetOpNumSuccessorOperands(ctx, br, 0) == 0) {
+            MLIR_ValueHandle slot = MLIR_GetOpOperand(ctx, st, 1);
+            MLIR_BlockHandle rb = MLIR_GetOpSuccessor(ctx, br, 0);
+            if (MLIR_GetBlockNumOps(ctx, rb) == 2) {
+                MLIR_OpHandle ld = MLIR_GetBlockOp(ctx, rb, 0);
+                MLIR_OpHandle ret = MLIR_GetBlockOp(ctx, rb, 1);
+                if (MLIR_GetOpType(ctx, ld) == OP_TYPE_LLVM_LOAD &&
+                    MLIR_GetOpOperand(ctx, ld, 0) == slot &&
+                    MLIR_GetOpType(ctx, ret) == OP_TYPE_LLVM_RETURN &&
+                    MLIR_GetOpNumOperands(ctx, ret) == 1 &&
+                    MLIR_GetOpOperand(ctx, ret, 0) == MLIR_GetOpResult(ctx, ld, 0))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
     if (getenv("TINYC_NO_INLINE")) return;
     if (MLIR_GetOpNumRegions(ctx, module) == 0) return;
@@ -2114,18 +2163,8 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                         MLIR_OpType cot = MLIR_GetOpType(ctx, cop);
                         if (cot != OP_TYPE_LLVM_CALL && cot != OP_TYPE_FUNC_CALL) continue;
                         if (!caller_has_nontail_call) {
-                            bool tc = false;
-                            if (oi + 2 == cno) {
-                                MLIR_OpHandle nx = MLIR_GetBlockOp(ctx, cbk, oi + 1);
-                                if (MLIR_GetOpType(ctx, nx) == OP_TYPE_LLVM_RETURN) {
-                                    size_t rn = MLIR_GetOpNumOperands(ctx, nx);
-                                    size_t cn_r = MLIR_GetOpNumResults(ctx, cop);
-                                    if ((rn == 0 && cn_r == 0) ||
-                                        (rn == 1 && cn_r == 1 && MLIR_GetOpOperand(ctx, nx, 0) == MLIR_GetOpResult(ctx, cop, 0)))
-                                        tc = true;
-                                }
-                            }
-                            if (!tc) caller_has_nontail_call = true;
+                            if (!inl_is_tail_call(ctx, cbk, oi, cno, cop))
+                                caller_has_nontail_call = true;
                         }
                         string cn = opt_strip_at(opt_attr_str(ctx, cop, MLIR_KEY_CALLEE));
                         if (!cn.size) cn = opt_strip_at(opt_attr_str(ctx, cop, MLIR_KEY_CALLEE_NAME));
@@ -2174,16 +2213,8 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                     bool leaf_tail_poison = false;
                     if (!caller_has_nontail_call && caller_ops > 40 && found->has_call && !found->only_devirt) {
                         size_t bk_no = MLIR_GetBlockNumOps(ctx, bk);
-                        if (i + 2 == bk_no) {
-                            MLIR_OpHandle nx = MLIR_GetBlockOp(ctx, bk, i + 1);
-                            if (MLIR_GetOpType(ctx, nx) == OP_TYPE_LLVM_RETURN) {
-                                size_t rn = MLIR_GetOpNumOperands(ctx, nx);
-                                size_t cn_r = MLIR_GetOpNumResults(ctx, op);
-                                if ((rn == 0 && cn_r == 0) ||
-                                    (rn == 1 && cn_r == 1 && MLIR_GetOpOperand(ctx, nx, 0) == MLIR_GetOpResult(ctx, op, 0)))
-                                    leaf_tail_poison = true;
-                            }
-                        }
+                        if (inl_is_tail_call(ctx, bk, i, bk_no, op))
+                            leaf_tail_poison = true;
                     }
                     bool reject_full = found->only_partial || many_in_caller || leaf_tail_poison ||
                         (found->has_loop && found->has_alloca && !caller_has_loop && caller_ops <= 40) ||
@@ -3103,6 +3134,185 @@ static void if_convert_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                 pc[abi] = 0;
                 break;
             }
+        }
+    }
+
+    // Dual-range power-of-2 bit-fold:
+    //   ((uint)(x - A) <= span) || ((uint)(x - B) <= span)  (or `> span && > span`)
+    // when A ^ B = bit (single power of 2), (A & bit) == 0, (B & bit) == bit,
+    // and ((A + span) & bit) == 0  (e.g. isalpha: 'A'..'Z' || 'a'..'z', isxdigit: 'A'..'F' || 'a'..'f')
+    // => ((uint)((x | bit) - B) <= span)  (or `> span`).
+    for (size_t b = 0; b < nb; b++) {
+        MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, reg, b);
+        size_t no = MLIR_GetBlockNumOps(ctx, bk);
+        if (no == 0) continue;
+        MLIR_OpHandle term = MLIR_GetBlockOp(ctx, bk, no - 1);
+        if (MLIR_GetOpType(ctx, term) != OP_TYPE_LLVM_COND_BR) continue;
+        MLIR_OpHandle c1_op = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, term, 0));
+        if (c1_op == MLIR_INVALID_HANDLE || MLIR_GetOpType(ctx, c1_op) != OP_TYPE_LLVM_ICMP) continue;
+        MLIR_AttributeHandle pa1 = MLIR_GetOpAttr(ctx, c1_op, MLIR_KEY_PREDICATE);
+        int64_t p1 = pa1 ? MLIR_GetAttributeInteger(ctx, pa1) : -1;
+        if (p1 != 7 /*ule*/ && p1 != 8 /*ugt*/) continue;
+        bool is_or = (p1 == 7);
+        int64_t sp1 = 0; uint32_t w1 = 0;
+        if (!cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, c1_op, 1), &sp1, &w1)) continue;
+        if (w1 != 32 && w1 != 64) continue;
+        uint64_t span1 = (uint64_t)cf_mask(sp1, w1);
+        if (span1 == 0 || span1 >= (1ull << (w1 - 1))) continue;
+        MLIR_OpHandle s1_op = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, c1_op, 0));
+        if (s1_op == MLIR_INVALID_HANDLE) continue;
+        MLIR_OpType s1t = MLIR_GetOpType(ctx, s1_op);
+        if (s1t != OP_TYPE_LLVM_SUB && s1t != OP_TYPE_LLVM_ADD) continue;
+        int64_t b1c = 0;
+        if (!cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, s1_op, 1), &b1c, NULL)) continue;
+        MLIR_ValueHandle x1 = MLIR_GetOpOperand(ctx, s1_op, 0);
+        uint64_t base1 = (uint64_t)cf_mask((s1t == OP_TYPE_LLVM_SUB) ? b1c : -b1c, w1);
+
+        MLIR_BlockHandle arm_blk = MLIR_GetOpSuccessor(ctx, term, is_or ? 1 : 0);
+        MLIR_BlockHandle alt_blk = MLIR_GetOpSuccessor(ctx, term, is_or ? 0 : 1);
+        size_t arm_nso = MLIR_GetOpNumSuccessorOperands(ctx, term, is_or ? 1 : 0);
+        size_t alt_nso = MLIR_GetOpNumSuccessorOperands(ctx, term, is_or ? 0 : 1);
+        if (arm_nso != 0 || arm_blk == bk || arm_blk == alt_blk) continue;
+        if (MLIR_GetBlockNumArgs(ctx, arm_blk) != 0) continue;
+        uintptr_t ak = (uintptr_t)arm_blk;
+        size_t s = (ak * 1099511628211ull) & hmask;
+        int32_t abi = -1;
+        while (hk[s]) { if (hk[s] == ak) { abi = hv[s]; break; } s = (s + 1) & hmask; }
+        if (abi <= 0 || pc[abi] != 1) continue;
+
+        size_t ano = MLIR_GetBlockNumOps(ctx, arm_blk);
+        if (ano < 3 || ano > 8) continue;
+        MLIR_OpHandle aterm = MLIR_GetBlockOp(ctx, arm_blk, ano - 1);
+        MLIR_OpType att = MLIR_GetOpType(ctx, aterm);
+
+        MLIR_OpHandle s2_op = MLIR_INVALID_HANDLE, c2_op = MLIR_INVALID_HANDLE, zext_op = MLIR_INVALID_HANDLE;
+        bool arm_ok = true;
+        for (size_t i = 0; i + 1 < ano; i++) {
+            MLIR_OpHandle aop = MLIR_GetBlockOp(ctx, arm_blk, i);
+            MLIR_OpType at = MLIR_GetOpType(ctx, aop);
+            if (at == OP_TYPE_LLVM_MLIR_CONSTANT || at == OP_TYPE_LLVM_MLIR_ZERO) continue;
+            if ((at == OP_TYPE_LLVM_SUB || at == OP_TYPE_LLVM_ADD) && s2_op == MLIR_INVALID_HANDLE) { s2_op = aop; continue; }
+            if (at == OP_TYPE_LLVM_ICMP && c2_op == MLIR_INVALID_HANDLE) { c2_op = aop; continue; }
+            if ((at == OP_TYPE_LLVM_ZEXT || at == OP_TYPE_LLVM_SELECT) && zext_op == MLIR_INVALID_HANDLE) { zext_op = aop; continue; }
+            arm_ok = false; break;
+        }
+        if (!arm_ok || s2_op == MLIR_INVALID_HANDLE || c2_op == MLIR_INVALID_HANDLE) continue;
+        MLIR_AttributeHandle pa2 = MLIR_GetOpAttr(ctx, c2_op, MLIR_KEY_PREDICATE);
+        int64_t p2 = pa2 ? MLIR_GetAttributeInteger(ctx, pa2) : -1;
+        if (p2 != p1) continue;
+        int64_t sp2 = 0; uint32_t w2 = 0;
+        if (!cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, c2_op, 1), &sp2, &w2)) continue;
+        if (w2 != w1 || (uint64_t)cf_mask(sp2, w2) != span1) continue;
+        if (MLIR_GetOpOperand(ctx, c2_op, 0) != MLIR_GetOpResult(ctx, s2_op, 0)) continue;
+        if (MLIR_GetOpOperand(ctx, s2_op, 0) != x1) continue;
+        int64_t b2c = 0;
+        if (!cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, s2_op, 1), &b2c, NULL)) continue;
+        uint64_t base2 = (uint64_t)cf_mask((MLIR_GetOpType(ctx, s2_op) == OP_TYPE_LLVM_SUB) ? b2c : -b2c, w1);
+
+        uint64_t lo = (base1 < base2) ? base1 : base2;
+        uint64_t hi = (base1 < base2) ? base2 : base1;
+        uint64_t bit = lo ^ hi;
+        if (bit == 0 || (bit & (bit - 1)) != 0) continue;
+        if ((lo & bit) != 0 || (hi & bit) != bit) continue;
+        if (lo + span1 < lo || ((lo + span1) & bit) != 0) continue;
+
+        // Form A: short-circuit value diamond -> `br ^alt_blk(zext/select(c2))`
+        if (att == OP_TYPE_LLVM_BR && alt_nso == 1 &&
+            MLIR_GetOpSuccessor(ctx, aterm, 0) == alt_blk &&
+            MLIR_GetOpNumSuccessorOperands(ctx, aterm, 0) == 1 &&
+            MLIR_GetBlockNumArgs(ctx, alt_blk) == 1) {
+            int64_t sc = 0;
+            if (!cf_get_int_const(ctx, MLIR_GetOpSuccessorOperand(ctx, term, is_or ? 0 : 1, 0), &sc, NULL))
+                continue;
+            if ((!is_or && sc != 0) || (is_or && sc != 1)) continue;
+            MLIR_ValueHandle av = MLIR_GetOpSuccessorOperand(ctx, aterm, 0, 0);
+            MLIR_ValueHandle c2_res = MLIR_GetOpResult(ctx, c2_op, 0);
+            bool match_v = (av == c2_res && zext_op == MLIR_INVALID_HANDLE);
+            if (!match_v && zext_op != MLIR_INVALID_HANDLE &&
+                MLIR_GetOpResult(ctx, zext_op, 0) == av &&
+                MLIR_GetOpOperand(ctx, zext_op, 0) == c2_res) {
+                if (MLIR_GetOpType(ctx, zext_op) == OP_TYPE_LLVM_ZEXT) match_v = true;
+                else if (MLIR_GetOpType(ctx, zext_op) == OP_TYPE_LLVM_SELECT) {
+                    int64_t vt = 0, vf = 0;
+                    if (cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, zext_op, 1), &vt, NULL) && vt == 1 &&
+                        cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, zext_op, 2), &vf, NULL) && vf == 0)
+                        match_v = true;
+                }
+            }
+            if (!match_v) continue;
+
+            size_t ins = no - 1;
+            MLIR_TypeHandle xty = MLIR_GetValueType(ctx, x1);
+            MLIR_ValueHandle bv = cf_make_int_const(ctx, bk, ins++, xty, (int64_t)bit);
+            MLIR_ValueHandle or_ops[2] = { x1, bv };
+            MLIR_OpSpec osp; memset(&osp, 0, sizeof(osp));
+            osp.type = OP_TYPE_LLVM_OR; osp.operands = or_ops; osp.n_operands = 2;
+            osp.result_types = &xty; osp.n_results = 1;
+            MLIR_OpHandle oop = MLIR_CreateOpFromSpec(ctx, &osp);
+            MLIR_InsertBlockOpAtIndex(ctx, bk, oop, ins++);
+            MLIR_ValueHandle rcond = range_emit_check(ctx, bk, &ins, MLIR_GetOpResult(ctx, oop, 0), (int64_t)hi, span1, !is_or);
+            MLIR_ValueHandle out_v = rcond;
+            MLIR_TypeHandle mty = MLIR_GetValueType(ctx, MLIR_GetBlockArg(ctx, alt_blk, 0));
+            if (MLIR_GetTypeKind(ctx, mty) == MLIR_TYPE_KIND_INTEGER &&
+                MLIR_GetTypeWidth(ctx, mty) > 1) {
+                MLIR_OpSpec zsp; memset(&zsp, 0, sizeof(zsp));
+                zsp.type = OP_TYPE_LLVM_ZEXT; zsp.operands = &rcond; zsp.n_operands = 1;
+                zsp.result_types = &mty; zsp.n_results = 1;
+                MLIR_OpHandle zop = MLIR_CreateOpFromSpec(ctx, &zsp);
+                MLIR_InsertBlockOpAtIndex(ctx, bk, zop, ins++);
+                out_v = MLIR_GetOpResult(ctx, zop, 0);
+            }
+            uint32_t one = 1;
+            MLIR_OpSpec bsp; memset(&bsp, 0, sizeof(bsp));
+            bsp.type = OP_TYPE_LLVM_BR; bsp.operands = &out_v; bsp.n_operands = 1;
+            bsp.successors = &alt_blk; bsp.n_successors = 1;
+            bsp.successor_operand_counts = &one;
+            MLIR_InsertBlockOpAtIndex(ctx, bk, MLIR_CreateOpFromSpec(ctx, &bsp), ins);
+            MLIR_DetachOp(ctx, term);
+            pc[abi] = 0;
+            continue;
+        }
+
+        // Form B: short-circuit branch-to-T/F
+        if (att == OP_TYPE_LLVM_COND_BR && zext_op == MLIR_INVALID_HANDLE &&
+            MLIR_GetOpOperand(ctx, aterm, 0) == MLIR_GetOpResult(ctx, c2_op, 0)) {
+            size_t shared_arm = is_or ? 0 : 1;
+            if (MLIR_GetOpSuccessor(ctx, aterm, shared_arm) != alt_blk) continue;
+            if (MLIR_GetOpNumSuccessorOperands(ctx, aterm, shared_arm) != alt_nso) continue;
+            bool ops_eq = true;
+            for (size_t k = 0; k < alt_nso; k++) {
+                if (MLIR_GetOpSuccessorOperand(ctx, aterm, shared_arm, k) !=
+                    MLIR_GetOpSuccessorOperand(ctx, term, is_or ? 0 : 1, k)) {
+                    ops_eq = false; break;
+                }
+            }
+            if (!ops_eq) continue;
+            size_t an0 = MLIR_GetOpNumSuccessorOperands(ctx, aterm, 0);
+            size_t an1 = MLIR_GetOpNumSuccessorOperands(ctx, aterm, 1);
+            if (an0 + an1 > 64) continue;
+            MLIR_ValueHandle cb_ops[65];
+            size_t ins = no - 1;
+            MLIR_TypeHandle xty = MLIR_GetValueType(ctx, x1);
+            MLIR_ValueHandle bv = cf_make_int_const(ctx, bk, ins++, xty, (int64_t)bit);
+            MLIR_ValueHandle or_ops[2] = { x1, bv };
+            MLIR_OpSpec osp; memset(&osp, 0, sizeof(osp));
+            osp.type = OP_TYPE_LLVM_OR; osp.operands = or_ops; osp.n_operands = 2;
+            osp.result_types = &xty; osp.n_results = 1;
+            MLIR_OpHandle oop = MLIR_CreateOpFromSpec(ctx, &osp);
+            MLIR_InsertBlockOpAtIndex(ctx, bk, oop, ins++);
+            cb_ops[0] = range_emit_check(ctx, bk, &ins, MLIR_GetOpResult(ctx, oop, 0), (int64_t)hi, span1, !is_or);
+            size_t nf = 1;
+            for (size_t k = 0; k < an0; k++) cb_ops[nf++] = MLIR_GetOpSuccessorOperand(ctx, aterm, 0, k);
+            for (size_t k = 0; k < an1; k++) cb_ops[nf++] = MLIR_GetOpSuccessorOperand(ctx, aterm, 1, k);
+            MLIR_BlockHandle succs[2] = { MLIR_GetOpSuccessor(ctx, aterm, 0), MLIR_GetOpSuccessor(ctx, aterm, 1) };
+            uint32_t cnts[2] = { (uint32_t)an0, (uint32_t)an1 };
+            MLIR_OpSpec csp; memset(&csp, 0, sizeof(csp));
+            csp.type = OP_TYPE_LLVM_COND_BR; csp.operands = cb_ops; csp.n_operands = nf;
+            csp.successors = succs; csp.n_successors = 2;
+            csp.successor_operand_counts = cnts;
+            MLIR_InsertBlockOpAtIndex(ctx, bk, MLIR_CreateOpFromSpec(ctx, &csp), ins);
+            MLIR_DetachOp(ctx, term);
+            pc[abi] = 0;
         }
     }
 

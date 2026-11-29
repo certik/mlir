@@ -9438,7 +9438,9 @@ static void emit_func_to_x64(MLIR_Context *ctx, MLIR_OpHandle fn, ObjFunc *f,
                                     if (case_vals[ci] > max_c) max_c = case_vals[ci];
                                 }
                                 uint64_t span64 = (uint64_t)max_c - (uint64_t)min_c + 1u;
-                                if (span64 >= 5 && span64 <= 512 && (uint64_t)n_cases * 2u >= span64) {
+                                if (span64 >= 5 && span64 <= 512 &&
+                                    ((uint64_t)n_cases * 2u >= span64 ||
+                                     (span64 <= 32 && n_cases >= 8 && (uint64_t)n_cases * 3u >= span64))) {
                                     // Ensure all chain blocks are > b (not already emitted!).
                                     bool all_after = true;
                                     for (size_t q = 0; q < n_chain; q++)
