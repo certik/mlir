@@ -4325,6 +4325,19 @@ void MLIR_EraseBlock(MLIR_Context *ctx, MLIR_BlockHandle bh) {
     }
 #endif
     detach_from_region(ctx, b);
+    {
+        IR_Block *blk = &BLOCKS(ctx)[b];
+        for (uint32_t k = 0; k < blk->n_ops; k++) {
+            uint32_t o = blk->ops[k];
+#ifdef MLIR_API_CHECKS
+            drop_op_uses_inline(ctx, o);
+#else
+            if (OPS(ctx)[o].flags & (OPF_TRACKED | OPF_HAS_EXTRA))
+                drop_op_uses_inline(ctx, o);
+#endif
+        }
+        blk->n_ops = 0;
+    }
 }
 
 // Inserts block `b` into region `r` at position `at` (clamped).

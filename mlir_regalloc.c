@@ -1677,11 +1677,12 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             home_pk[act_vi[evict_a]] = -1;          // evicted -> slot
             act_vi[evict_a] = vi; act_end[evict_a] = lu; // reuse its register
             home_pk[vi] = (int8_t)act_pk[evict_a];
-        } else if (bw_g) {
-            // Live-range hole-filling (after eviction fails): if `vi` lives strictly
-            // inside a small contiguous block span [b0..b1] (block-local or <= 12-block
-            // opcode-local global) and an active global `gv` in `act_vi[a]` is provably
-            // dead in EVERY block b in [b0..b1], borrow `gv`'s register without evicting `gv`!
+        } else if (bw_g && MLIR_GetValueKind(ctx, handle[vi]) != MLIR_VALUE_BLOCK_ARG) {
+            // Live-range hole-filling (after eviction fails): if `vi` (not a block
+            // arg, whose edge copies execute in predecessor blocks outside [b0..b1])
+            // lives strictly inside a small contiguous block span [b0..b1] (block-local
+            // or <= 12-block opcode-local global) and an active global `gv` in `act_vi[a]`
+            // is provably dead in EVERY block b in [b0..b1], borrow `gv`'s register without evicting `gv`!
             uint32_t b0 = def_blk[vi], b1 = b0;
             bool span_ok = (glob_id[vi] == UINT32_MAX);
             if (!span_ok) {

@@ -805,6 +805,8 @@ static bool is_const(MLIR_Context *ctx, MLIR_OpHandle def, int64_t *val) {
     case OP_TYPE_LLVM_MLIR_CONSTANT: {
         MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, def, MLIR_KEY_VALUE);
         if (a == MLIR_INVALID_HANDLE) return false;
+        MLIR_AttrKind ak = MLIR_GetAttributeKind(ctx, a);
+        if (ak != MLIR_ATTR_KIND_INTEGER && ak != MLIR_ATTR_KIND_BOOL) return false;
         *val = MLIR_GetAttributeInteger(ctx, a);
         return true;
     }
