@@ -138,3 +138,5 @@ bool llvm_global_init_bytes_relocs(MLIR_Context *ctx, MLIR_OpHandle gop,
                                    MLIR_TypeHandle gty, unsigned ptr_bytes,
                                    uint8_t *buf, unsigned size,
                                    LlvmGlobalRelocFn on_reloc, void *ud);
+// Why llvm_global_init_bytes_relocs last returned false, or NULL.
+const char *llvm_global_init_fail_reason(void);

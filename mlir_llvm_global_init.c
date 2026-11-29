@@ -8,10 +8,45 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "mlir_api.h"
 #include "mlir_llvm_type_layout.h"
+
+// Reason for the last false return from llvm_global_init_bytes_relocs.
+static char g_init_fail_buf[192];
+static const char *g_init_fail_why;
+
+const char *llvm_global_init_fail_reason(void) {
+    return g_init_fail_why;
+}
+
+static bool init_fail(const char *why) {
+    g_init_fail_why = why;
+    return false;
+}
+
+static bool init_fail_op(MLIR_Context *ctx, MLIR_OpHandle op, const char *prefix) {
+    string n = MLIR_GetOpTypeName(ctx, MLIR_GetOpType(ctx, op));
+    snprintf(g_init_fail_buf, sizeof g_init_fail_buf, "%s '%.*s'",
+             prefix, (int)n.size, n.str ? n.str : "");
+    g_init_fail_why = g_init_fail_buf;
+    return false;
+}
+
+static const char *init_attr_kind_name(MLIR_AttrKind k) {
+    switch (k) {
+    case MLIR_ATTR_KIND_INTEGER: return "integer";
+    case MLIR_ATTR_KIND_FLOAT:   return "float";
+    case MLIR_ATTR_KIND_STRING:  return "string";
+    case MLIR_ATTR_KIND_BOOL:    return "bool";
+    case MLIR_ATTR_KIND_ARRAY:   return "array";
+    case MLIR_ATTR_KIND_DICT:    return "dictionary";
+    case MLIR_ATTR_KIND_TYPE:    return "type";
+    default:                     return "other";
+    }
+}
 
 // The indices of an `llvm.insertvalue` `position` attribute (a dense i64
 // array, or an array of integers). Returns how many there are, or 0 when
@@ -118,9 +153,12 @@ bool llvm_global_init_bytes_relocs(MLIR_Context *ctx, MLIR_OpHandle gop,
                                    MLIR_TypeHandle gty, unsigned ptr_bytes,
                                    uint8_t *buf, unsigned size,
                                    LlvmGlobalRelocFn on_reloc, void *ud) {
-    if (MLIR_GetOpNumRegions(ctx, gop) == 0) return false;
+    g_init_fail_why = NULL;
+    if (MLIR_GetOpNumRegions(ctx, gop) == 0)
+        return init_fail("no initializer region");
     MLIR_RegionHandle rgn = MLIR_GetOpRegion(ctx, gop, 0);
-    if (MLIR_GetRegionNumBlocks(ctx, rgn) == 0) return false;
+    if (MLIR_GetRegionNumBlocks(ctx, rgn) == 0)
+        return init_fail("initializer region has no blocks");
     MLIR_BlockHandle blk = MLIR_GetRegionBlock(ctx, rgn, 0);
     size_t nb = MLIR_GetBlockNumOps(ctx, blk);
     MLIR_ValueHandle cur = MLIR_INVALID_HANDLE;  // the aggregate built so far
@@ -131,7 +169,8 @@ bool llvm_global_init_bytes_relocs(MLIR_Context *ctx, MLIR_OpHandle gop,
         MLIR_OpType t = MLIR_GetOpType(ctx, op);
         if (t == OP_TYPE_LLVM_MLIR_ZERO || t == OP_TYPE_LLVM_MLIR_UNDEF ||
             t == OP_TYPE_LLVM_MLIR_POISON) {
-            if (cur != MLIR_INVALID_HANDLE || MLIR_GetOpNumResults(ctx, op) != 1) return false;
+            if (cur != MLIR_INVALID_HANDLE || MLIR_GetOpNumResults(ctx, op) != 1)
+                return init_fail("zero/undef/poison is not the first initializer op");
             cur = MLIR_GetOpResult(ctx, op, 0);
         } else if (t == OP_TYPE_LLVM_MLIR_CONSTANT ||
                    t == OP_TYPE_LLVM_MLIR_ADDRESSOF ||
@@ -140,26 +179,29 @@ bool llvm_global_init_bytes_relocs(MLIR_Context *ctx, MLIR_OpHandle gop,
         } else if (t == OP_TYPE_LLVM_INSERTVALUE) {
             if (cur == MLIR_INVALID_HANDLE || MLIR_GetOpNumOperands(ctx, op) != 2 ||
                 MLIR_GetOpOperand(ctx, op, 0) != cur || MLIR_GetOpNumResults(ctx, op) != 1)
-                return false;
+                return init_fail("insertvalue does not continue the aggregate");
             MLIR_AttributeHandle pa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_POSITION);
-            if (pa == MLIR_INVALID_HANDLE) return false;
+            if (pa == MLIR_INVALID_HANDLE) return init_fail("insertvalue missing position");
             int64_t idx[16];
             size_t n = llvm_position_indices(ctx, pa, idx, 16);
             unsigned off = 0;
             MLIR_TypeHandle et = MLIR_INVALID_HANDLE;
             if (n == 0 || !elem_from_cursor(ctx, gty, idx, n, ptr_bytes, &fc, &off, &et))
-                return false;
+                return init_fail("insertvalue position is not an element of the aggregate");
             unsigned esz = llvm_type_size(ctx, et, ptr_bytes);
-            if (esz == 0 || esz > 8 || off + esz > size) return false;
+            if (esz == 0) return init_fail("inserted element has no size");
+            if (esz > 8) return init_fail("inserted element is wider than 8 bytes");
+            if (off + esz > size) return init_fail("inserted element extends past the global");
             MLIR_OpHandle c = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, op, 1));
-            if (c == MLIR_INVALID_HANDLE) return false;
+            if (c == MLIR_INVALID_HANDLE) return init_fail("inserted value has no defining op");
             MLIR_OpType ct = MLIR_GetOpType(ctx, c);
             if (ct == OP_TYPE_LLVM_MLIR_ADDRESSOF) {
-                if (!on_reloc || esz != ptr_bytes) return false;
+                if (!on_reloc) return init_fail("addressof initializer needs a reloc callback");
+                if (esz != ptr_bytes) return init_fail("addressof element is not pointer-sized");
                 MLIR_AttributeHandle ga = MLIR_GetOpAttr(ctx, c, MLIR_KEY_GLOBAL_NAME);
                 if (ga == MLIR_INVALID_HANDLE)
                     ga = MLIR_GetOpAttr(ctx, c, MLIR_KEY_VALUE);
-                if (ga == MLIR_INVALID_HANDLE) return false;
+                if (ga == MLIR_INVALID_HANDLE) return init_fail("addressof missing global name");
                 string ts = (MLIR_GetAttributeKind(ctx, ga) == MLIR_ATTR_KIND_STRING)
                     ? MLIR_GetAttributeString(ctx, ga)
                     : MLIR_GetAttributeAsString(ctx, ga);
@@ -167,19 +209,20 @@ bool llvm_global_init_bytes_relocs(MLIR_Context *ctx, MLIR_OpHandle gop,
                 if (ts.size >= 2 && ts.str[0] == '"' && ts.str[ts.size - 1] == '"') {
                     ts.str++; ts.size -= 2;
                 }
-                if (ts.size == 0) return false;
+                if (ts.size == 0) return init_fail("addressof has an empty symbol");
                 on_reloc(ud, off, ts);
                 cur = MLIR_GetOpResult(ctx, op, 0);
                 continue;
             }
             if (ct == OP_TYPE_LLVM_INTTOPTR && MLIR_GetOpNumOperands(ctx, c) == 1) {
                 c = MLIR_GetValueDefiningOp(ctx, MLIR_GetOpOperand(ctx, c, 0));
-                if (c == MLIR_INVALID_HANDLE) return false;
+                if (c == MLIR_INVALID_HANDLE) return init_fail("inttoptr initializer is not a constant");
                 ct = MLIR_GetOpType(ctx, c);
             }
-            if (ct != OP_TYPE_LLVM_MLIR_CONSTANT) return false;
+            if (ct != OP_TYPE_LLVM_MLIR_CONSTANT)
+                return init_fail_op(ctx, c, "inserted value is not a constant, addressof, or inttoptr:");
             MLIR_AttributeHandle va = MLIR_GetOpAttr(ctx, c, MLIR_KEY_VALUE);
-            if (va == MLIR_INVALID_HANDLE) return false;
+            if (va == MLIR_INVALID_HANDLE) return init_fail("constant missing value attribute");
             MLIR_AttrKind k = MLIR_GetAttributeKind(ctx, va);
             uint64_t bits = 0;
             if (k == MLIR_ATTR_KIND_INTEGER || k == MLIR_ATTR_KIND_BOOL) {
@@ -192,19 +235,39 @@ bool llvm_global_init_bytes_relocs(MLIR_Context *ctx, MLIR_OpHandle gop,
             } else if (k == MLIR_ATTR_KIND_FLOAT && esz == 8) {
                 double d = MLIR_GetAttributeFloat(ctx, va);
                 memcpy(&bits, &d, 8);
+            } else if (k == MLIR_ATTR_KIND_FLOAT) {
+                snprintf(g_init_fail_buf, sizeof g_init_fail_buf,
+                         "float value for a %u-byte element", esz);
+                g_init_fail_why = g_init_fail_buf;
+                return false;
             } else {
+                string as = MLIR_GetAttributeAsString(ctx, va);
+                int an = as.size > 48 ? 48 : (int)as.size;
+                if (an > 0)
+                    snprintf(g_init_fail_buf, sizeof g_init_fail_buf,
+                             "unsupported constant attribute kind %s '%.*s'",
+                             init_attr_kind_name(k), an, as.str);
+                else
+                    snprintf(g_init_fail_buf, sizeof g_init_fail_buf,
+                             "unsupported constant attribute kind %s",
+                             init_attr_kind_name(k));
+                g_init_fail_why = g_init_fail_buf;
                 return false;
             }
             for (unsigned b = 0; b < esz; b++) buf[off + b] = (uint8_t)(bits >> (8 * b));
             cur = MLIR_GetOpResult(ctx, op, 0);
         } else if (t == OP_TYPE_LLVM_RETURN) {
-            return cur != MLIR_INVALID_HANDLE && MLIR_GetOpNumOperands(ctx, op) == 1 &&
-                   MLIR_GetOpOperand(ctx, op, 0) == cur;
+            if (cur != MLIR_INVALID_HANDLE && MLIR_GetOpNumOperands(ctx, op) == 1 &&
+                MLIR_GetOpOperand(ctx, op, 0) == cur) {
+                g_init_fail_why = NULL;
+                return true;
+            }
+            return init_fail("initializer return is not the built aggregate");
         } else {
-            return false;
+            return init_fail_op(ctx, op, "unsupported op in initializer region:");
         }
     }
-    return false;
+    return init_fail("initializer region does not return");
 }
 
 bool llvm_global_init_bytes(MLIR_Context *ctx, MLIR_OpHandle gop,
