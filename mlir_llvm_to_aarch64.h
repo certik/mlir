@@ -11,11 +11,10 @@
 //                                 operand constraints)
 //           --regalloc-> aarch64 (physical registers, spills, frame)
 //
-// The pipeline is built up op-by-op (see the session plan). Until a
-// construct is supported each stage returns MLIR_INVALID_HANDLE with a
-// clear diagnostic on stderr. It is the default Mach-O backend for the
-// from-wasm path and is also reachable via the `--macho-backend=llvm`
-// driver flag for native C input.
+// The pipeline is built up op-by-op. Until a construct is supported each
+// stage returns MLIR_INVALID_HANDLE with a clear diagnostic on stderr.
+// Reached via `--macho-backend=llvm` and `--emit=aarch64`. The default
+// `--emit=macho` path is still the wasm backend.
 
 #pragma once
 
@@ -30,6 +29,10 @@ extern "C" {
 // on an as-yet-unsupported construct (with diagnostics on stderr).
 MLIR_OpHandle mlir_llvm_to_aarch64(MLIR_Context *ctx,
                                    MLIR_OpHandle llvm_module);
+
+// Machine fusions and the peephole run when `level >= 1`. -O0 skips them.
+// The driver sets this from `-O0` / `-O1` / `-O2` before lowering.
+void mlir_llvm_to_aarch64_set_opt_level(int level);
 
 // ---------------------------------------------------------------------------
 // Streaming selection API for the low-memory per-function backend.
