@@ -628,6 +628,22 @@ uint32_t mlir_regalloc_fast(MLIR_Context *ctx, MLIR_RegionHandle reg,
 // ===========================================================================
 // Global (whole-function) linear-scan allocator + block-local fallback.
 // ===========================================================================
+static inline bool ra_is_remat_passthrough(MLIR_OpType ot) {
+    return ot == OP_TYPE_LLVM_GEP || ot == OP_TYPE_LLVM_PTRTOINT || ot == OP_TYPE_LLVM_INTTOPTR;
+}
+
+static inline MLIR_ValueHandle ra_unwrap_remat_skip(MLIR_Context *ctx, const RegTarget *T, MLIR_ValueHandle ov) {
+    if (!T->remat_skip) return ov;
+    int32_t dmy = 0;
+    for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+        MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+        if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
+            ov = MLIR_GetOpOperand(ctx, gd, 0);
+        else break;
+    }
+    return ov;
+}
+
 uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                   size_t n_blocks, SlotMap *rm,
                                   SlotMap *sm, int32_t *out_nslots,
@@ -652,7 +668,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
     if (nv_max == 0) return 0;
     {
         size_t bwg = a64_bs_words(nv_max);
-        if (nv_max > 100000u || (uint64_t)n_blocks * (uint64_t)bwg > 4000000ull) {
+        if (nv_max > 100000u || (uint64_t)n_blocks * (uint64_t)bwg > 16000000ull) {
             return RA_BAIL;
         }
     }
@@ -666,10 +682,10 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
     // --- 1. Linearise + number values + record def_blk / block_vrange / calls. ---
     size_t nv_alloc = nv_max ? nv_max : 1;
     size_t main_need =
-        n_blocks * (sizeof(uint32_t) * 4 + 8) +
+        n_blocks * (sizeof(uint32_t) * 6 + 8) +
         (n_blocks + 1) * (sizeof(uint32_t) * 3 + sizeof(int64_t) + 8) +
         nv_alloc * (sizeof(MLIR_ValueHandle) + sizeof(uint32_t) * 12 +
-                    sizeof(uint64_t) + sizeof(uint8_t) * 2 + sizeof(int32_t) + 8) +
+                    sizeof(uint64_t) * 2 + sizeof(uint8_t) * 2 + sizeof(int32_t) + 8) +
         256;
     uint8_t *mbuf = (uint8_t *)ra_pool_ensure(&g_ra_main_pool, main_need);
     size_t moff = 0;
@@ -686,6 +702,8 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
     uint32_t *first_pos = (uint32_t *)ra_bump(mbuf, &moff, nv_alloc * sizeof(uint32_t));
     uint32_t *last_use  = (uint32_t *)ra_bump(mbuf, &moff, nv_alloc * sizeof(uint32_t));
     uint64_t *weight    = (uint64_t *)ra_bump(mbuf, &moff, nv_alloc * sizeof(uint64_t));
+    uint64_t *call_cross_w = (uint64_t *)ra_bump(mbuf, &moff, nv_alloc * sizeof(uint64_t));
+    memset(call_cross_w, 0, nv_alloc * sizeof(uint64_t));
     uint8_t  *crosses   = (uint8_t  *)ra_bump(mbuf, &moff, nv_alloc * sizeof(uint8_t));
     memset(crosses, 0, nv_alloc * sizeof(uint8_t));
     int8_t   *home_pk   = (int8_t   *)ra_bump(mbuf, &moff, nv_alloc * sizeof(int8_t));
@@ -738,7 +756,19 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                          oty == OP_TYPE_LLVM_MLIR_ZERO ||
                          oty == OP_TYPE_LLVM_MLIR_NULL) &&
                         ra_is_const(T, ctx, op);
-            bool skip = is_c || ra_is_folded(T, ctx, op);
+            bool is_remat_x64 = T->remat_alloca &&
+                                (oty == OP_TYPE_LLVM_ALLOCA ||
+                                 oty == OP_TYPE_LLVM_MLIR_UNDEF ||
+                                 oty == OP_TYPE_LLVM_MLIR_ZERO ||
+                                 oty == OP_TYPE_LLVM_MLIR_NULL ||
+                                 (oty == OP_TYPE_LLVM_MLIR_ADDRESSOF && n_blocks > 64));
+            bool is_skip_res = false;
+            if (T->remat_skip && MLIR_GetOpNumResults(ctx, op) == 1) {
+                int32_t dummy = 0;
+                if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dummy))
+                    is_skip_res = true;
+            }
+            bool skip = is_c || is_remat_x64 || is_skip_res || ra_is_folded(T, ctx, op);
             if (!skip) {
                 size_t nr = MLIR_GetOpNumResults(ctx, op);
                 if (nv + nr > nv_max) return RA_BAIL;
@@ -788,6 +818,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
     uint32_t *succ_off = NULL;
     uint32_t *succ_idx = NULL;
     uint32_t *loop_depth = NULL;
+    uint32_t *hdr_in = NULL;
     bool has_backedge = false;
     if (n_blocks > 1) {
         succ_off = (uint32_t *)ra_bump(mbuf, &moff, (n_blocks + 1) * sizeof(uint32_t));
@@ -796,8 +827,15 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         succ_cap = g_ra_succ_pool.cap / sizeof(uint32_t);
         loop_depth = (uint32_t *)ra_bump(mbuf, &moff, n_blocks * sizeof(uint32_t));
         memset(loop_depth, 0, n_blocks * sizeof(uint32_t));
+        hdr_in = (uint32_t *)ra_bump(mbuf, &moff, n_blocks * sizeof(uint32_t));
+        memset(hdr_in, 0, n_blocks * sizeof(uint32_t));
         int64_t *delta = (int64_t *)ra_bump(mbuf, &moff, (n_blocks + 1) * sizeof(int64_t));
         memset(delta, 0, (n_blocks + 1) * sizeof(int64_t));
+        // Track the furthest backedge source per loop header so a switch-dispatch
+        // loop with 80+ cases jumping back to the same header counts as depth 1
+        // (not depth 80, which previously overflowed uint64_t weights!).
+        int32_t *hdr_max_b = (int32_t *)ra_bump(mbuf, &moff, n_blocks * sizeof(int32_t));
+        memset(hdr_max_b, 0xff, n_blocks * sizeof(int32_t));
         size_t sc = 0;
         for (size_t b = 0; b < n_blocks; b++) {
             succ_off[b] = (uint32_t)sc;
@@ -822,20 +860,83 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     succ_idx[sc++] = ti;
                     if (ti <= (uint32_t)b) {
                         has_backedge = true;
-                        delta[ti] += 1; delta[b + 1] -= 1;
+                        if (hdr_in[ti] < 16u) hdr_in[ti]++;
+                        if ((int32_t)b > hdr_max_b[ti]) hdr_max_b[ti] = (int32_t)b;
                     }
                 }
             }
         }
         succ_off[n_blocks] = (uint32_t)sc;
         if (has_backedge) {
-            int64_t acc = 0;
-            for (size_t b = 0; b < n_blocks; b++) {
-                acc += delta[b]; loop_depth[b] = acc < 0 ? 0 : (uint32_t)acc;
+            if (n_blocks <= 4096) {
+                // Exact natural-loop depth via backward BFS per loop header:
+                // handles rotated nested loops where an outer latch precedes an
+                // inner loop body (e.g. matrix_mul_matrix depth-3 k-loop).
+                uint32_t *p_off = (uint32_t *)calloc(n_blocks + 1u, sizeof(uint32_t));
+                for (size_t e = 0; e < sc; e++) p_off[succ_idx[e] + 1u]++;
+                for (size_t b = 0; b < n_blocks; b++) p_off[b + 1u] += p_off[b];
+                uint32_t *p_idx = (uint32_t *)malloc((sc ? sc : 1u) * sizeof(uint32_t));
+                uint32_t *p_cur = (uint32_t *)malloc(n_blocks * sizeof(uint32_t));
+                memcpy(p_cur, p_off, n_blocks * sizeof(uint32_t));
+                for (size_t b = 0; b < n_blocks; b++) {
+                    for (uint32_t e = succ_off[b]; e < succ_off[b + 1]; e++)
+                        p_idx[p_cur[succ_idx[e]]++] = (uint32_t)b;
+                }
+                free(p_cur);
+                uint32_t *stamp = (uint32_t *)calloc(n_blocks, sizeof(uint32_t));
+                uint32_t *bfs_q = (uint32_t *)malloc(n_blocks * sizeof(uint32_t));
+                for (size_t ti = 0; ti < n_blocks; ti++) {
+                    if (hdr_max_b[ti] < 0) continue;
+                    uint32_t st = (uint32_t)(ti + 1u);
+                    stamp[ti] = st;
+                    loop_depth[ti]++;
+                    size_t qh = 0, qt = 0;
+                    for (uint32_t pe = p_off[ti]; pe < p_off[ti + 1]; pe++) {
+                        uint32_t pb = p_idx[pe];
+                        if (pb >= (uint32_t)ti && stamp[pb] != st) {
+                            stamp[pb] = st;
+                            bfs_q[qt++] = pb;
+                        }
+                    }
+                    while (qh < qt) {
+                        uint32_t u = bfs_q[qh++];
+                        loop_depth[u]++;
+                        for (uint32_t pe = p_off[u]; pe < p_off[u + 1]; pe++) {
+                            uint32_t pb = p_idx[pe];
+                            if (ti > 0 && pb == 0) continue;
+                            if (stamp[pb] != st) {
+                                stamp[pb] = st;
+                                bfs_q[qt++] = pb;
+                            }
+                        }
+                    }
+                }
+                free(bfs_q); free(stamp); free(p_idx); free(p_off);
+            } else {
+                for (size_t ti = 0; ti < n_blocks; ti++) {
+                    if (hdr_max_b[ti] >= 0) {
+                        delta[ti] += 1;
+                        delta[(size_t)hdr_max_b[ti] + 1] -= 1;
+                    }
+                }
+                int64_t acc = 0;
+                for (size_t b = 0; b < n_blocks; b++) {
+                    acc += delta[b]; loop_depth[b] = acc < 0 ? 0 : (uint32_t)acc;
+                }
+            }
+            // In giant switch-dispatch VMs (e.g. luaV_execute, sqlite3VdbeExec, max_hdr_in >= 32),
+            // cap loop_depth at 1 so cold inner loops inside rare opcode cases (e.g. inlined
+            // hash-chain loops) cannot get 8x weight and evict the hot VM dispatch state.
+            {
+                uint32_t max_hi = 0;
+                for (size_t b = 0; b < n_blocks; b++) if (hdr_in[b] > max_hi) max_hi = hdr_in[b];
+                if (max_hi >= 32u) {
+                    for (size_t b = 0; b < n_blocks; b++) if (loop_depth[b] > 1u) loop_depth[b] = 1u;
+                }
             }
         }
     }
-    #define A64_USE_WEIGHT_AT(d) (1ull << (((d) * 3u) < 60u ? ((d) * 3u) : 60u))
+    #define A64_USE_WEIGHT_AT(d) (1ull << (((d) * 3u) < 30u ? ((d) * 3u) : 30u))
 
     // --- 2. Single combined operand pass: first_pos / last_use / weight / nuse
     //        AND identify cross-block ("global") values for sparse liveness. ---
@@ -853,11 +954,26 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         for (size_t i = 0; i < no; i++) {
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
             if (ra_is_folded(T, ctx, op)) { op_pos++; continue; }
+            if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
+                MLIR_GetOpNumResults(ctx, op) == 1) {
+                int32_t dmy = 0;
+                if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) { op_pos++; continue; }
+            }
             uint32_t up = A64_USEP(op_pos);
             size_t nop = MLIR_GetOpNumOperands(ctx, op);
             for (size_t k = 0; k < nop; k++) {
+                MLIR_ValueHandle ov = MLIR_GetOpOperand(ctx, op, k);
+                if (T->remat_skip) {
+                    int32_t dmy = 0;
+                    for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+                        MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+                        if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
+                            ov = MLIR_GetOpOperand(ctx, gd, 0);
+                        else break;
+                    }
+                }
                 uint32_t vi;
-                if (RA_VMAP_GET(MLIR_GetOpOperand(ctx, op, k), &vi)) {
+                if (RA_VMAP_GET(ov, &vi)) {
                     if (up > last_use[vi]) last_use[vi] = up;
                     if (up < first_pos[vi]) first_pos[vi] = up;
                     weight[vi] += 1ull;
@@ -933,15 +1049,37 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             MLIR_BlockHandle bk = blk_h[b];
             uint32_t op_pos = block_first[b];
             uint64_t w = loop_depth ? A64_USE_WEIGHT_AT(loop_depth[b]) : 1ull;
+            if (hdr_in) {
+                uint32_t hi = hdr_in[b];
+                if (hi < 8u && b > 0 && hdr_in[b - 1] >= 8u) hi = hdr_in[b - 1];
+                if (hi < 8u && b > 1 && hdr_in[b - 2] >= 8u) hi = hdr_in[b - 2];
+                if (hi >= 8u) w *= 256ull;
+                else if (hi > 1u) w *= (uint64_t)hi;
+            }
             size_t no = MLIR_GetBlockNumOps(ctx, bk);
             for (size_t i = 0; i < no; i++) {
                 MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
                 if (ra_is_folded(T, ctx, op)) { op_pos++; continue; }
+                if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
+                    MLIR_GetOpNumResults(ctx, op) == 1) {
+                    int32_t dmy = 0;
+                    if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) { op_pos++; continue; }
+                }
                 uint32_t up = A64_USEP(op_pos);
                 size_t nop = MLIR_GetOpNumOperands(ctx, op);
                 for (size_t k = 0; k < nop; k++) {
+                    MLIR_ValueHandle ov = MLIR_GetOpOperand(ctx, op, k);
+                    if (T->remat_skip) {
+                        int32_t dmy = 0;
+                        for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+                            MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+                            if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
+                                ov = MLIR_GetOpOperand(ctx, gd, 0);
+                            else break;
+                        }
+                    }
                     uint32_t vi;
-                    if (RA_VMAP_GET(MLIR_GetOpOperand(ctx, op, k), &vi))
+                    if (RA_VMAP_GET(ov, &vi))
                         RA_RECORD_USE(vi, b, up, w);
                 }
                 MLIR_ValueHandle mbase, midx;
@@ -966,7 +1104,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
                     for (size_t k = 0; k < nso; k++) {
                         uint32_t vi;
-                        if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &vi))
+                        if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi))
                             RA_RECORD_USE(vi, b, up, w);
                         uint32_t avi;
                         if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &avi) &&
@@ -1191,7 +1329,18 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     }
                 }
                 if (const_live) {
-                    for (size_t wi = 0; wi < bw_g; wi++) cross_g[wi] |= LO[wi];
+                    uint64_t cw = (loop_depth ? A64_USE_WEIGHT_AT(loop_depth[b]) : 1ull) * (uint64_t)(c1 - c0);
+                    for (size_t wi = 0; wi < bw_g; wi++) {
+                        uint64_t wlo = LO[wi];
+                        cross_g[wi] |= wlo;
+                        if (T->call_save_mask) {
+                            while (wlo) {
+                                uint32_t g = (uint32_t)(wi * 64u) + ra_ctz64(wlo);
+                                wlo &= wlo - 1;
+                                call_cross_w[glob_vi[g]] += cw;
+                            }
+                        }
+                    }
                 } else {
                     MLIR_BlockHandle bk = blk_h[b];
                     size_t no = MLIR_GetBlockNumOps(ctx, bk);
@@ -1204,7 +1353,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
                             for (size_t k = 0; k < nso; k++) {
                                 uint32_t vi;
-                                if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &vi) &&
+                                if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi) &&
                                     glob_id[vi] != UINT32_MAX) a64_bs_set(live_g, glob_id[vi]);
                             }
                         }
@@ -1214,6 +1363,11 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     for (size_t ii = no; ii-- > (size_t)fci; ) {
                         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, ii);
                         if (ra_is_folded(T, ctx, op)) continue;
+                        if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
+                            MLIR_GetOpNumResults(ctx, op) == 1) {
+                            int32_t dmy = 0;
+                            if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) continue;
+                        }
                         if (ii == (size_t)next_call_i) {
                             uint32_t rg = UINT32_MAX;
                             if (MLIR_GetOpNumResults(ctx, op)) {
@@ -1223,7 +1377,18 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             }
                             bool had_rg = (rg != UINT32_MAX && a64_bs_test(live_g, rg));
                             if (had_rg) a64_bs_clear(live_g, rg);
-                            for (size_t wi = 0; wi < bw_g; wi++) cross_g[wi] |= live_g[wi];
+                            uint64_t cw = loop_depth ? A64_USE_WEIGHT_AT(loop_depth[b]) : 1ull;
+                            for (size_t wi = 0; wi < bw_g; wi++) {
+                                uint64_t wlg = live_g[wi];
+                                cross_g[wi] |= wlg;
+                                if (T->call_save_mask) {
+                                    while (wlg) {
+                                        uint32_t g = (uint32_t)(wi * 64u) + ra_ctz64(wlg);
+                                        wlg &= wlg - 1;
+                                        call_cross_w[glob_vi[g]] += cw;
+                                    }
+                                }
+                            }
                             if (had_rg) a64_bs_set(live_g, rg);
                             c_idx--;
                             if (c_idx > c0) next_call_i = call_pos_arr[c_idx - 1] - bfirst;
@@ -1237,8 +1402,18 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         }
                         size_t nop = MLIR_GetOpNumOperands(ctx, op);
                         for (size_t k = 0; k < nop; k++) {
+                            MLIR_ValueHandle ov = MLIR_GetOpOperand(ctx, op, k);
+                            if (T->remat_skip) {
+                                int32_t dmy = 0;
+                                for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+                                    MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+                                    if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
+                                        ov = MLIR_GetOpOperand(ctx, gd, 0);
+                                    else break;
+                                }
+                            }
                             uint32_t vi;
-                            if (RA_VMAP_GET(MLIR_GetOpOperand(ctx, op, k), &vi) &&
+                            if (RA_VMAP_GET(ov, &vi) &&
                                 glob_id[vi] != UINT32_MAX) a64_bs_set(live_g, glob_id[vi]);
                         }
                         MLIR_ValueHandle mbase, midx;
@@ -1268,11 +1443,13 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                 for (uint32_t vi = v0; vi < v1; vi++) {
                     if (glob_id && glob_id[vi] != UINT32_MAX) continue;
                     if (last_use[vi] <= min_use || def_pos[vi] >= max_def) continue;
+                    uint64_t cw = loop_depth ? A64_USE_WEIGHT_AT(loop_depth[b]) : 1ull;
                     for (uint32_t c = c0; c < c1; c++) {
                         uint32_t cp = call_pos_arr[c];
                         if (def_pos[vi] < A64_DEFP(cp) && last_use[vi] > A64_USEP(cp)) {
                             crosses[vi] = 1;
-                            break;
+                            call_cross_w[vi] += cw;
+                            if (!T->call_save_mask) break;
                         }
                     }
                 }
@@ -1328,7 +1505,44 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             }
         }
     }
-    #undef RA_VMAP_GET
+    // --- 3d. Two-address ALU coalescing hints (e.g. `j1 = add(j0, i)` where `j0` dies at `j1`). ---
+    if (hint_src) {
+        uint32_t die_delta = halfopen ? 1u : 0u;
+        for (size_t b = 0; b < n_blocks; b++) {
+            MLIR_BlockHandle bk = blk_h[b];
+            size_t no = MLIR_GetBlockNumOps(ctx, bk);
+            for (size_t oi = 0; oi < no; oi++) {
+                MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, oi);
+                MLIR_OpType ot = MLIR_GetOpType(ctx, op);
+                bool is_2addr = (ot == OP_TYPE_LLVM_ADD || ot == OP_TYPE_LLVM_SUB ||
+                                 ot == OP_TYPE_LLVM_AND || ot == OP_TYPE_LLVM_OR ||
+                                 ot == OP_TYPE_LLVM_XOR || ot == OP_TYPE_LLVM_MUL ||
+                                 ot == OP_TYPE_LLVM_SHL || ot == OP_TYPE_LLVM_LSHR ||
+                                 ot == OP_TYPE_LLVM_ASHR);
+                if (!is_2addr || MLIR_GetOpNumResults(ctx, op) != 1 || MLIR_GetOpNumOperands(ctx, op) != 2)
+                    continue;
+                uint32_t vD;
+                if (!RA_VMAP_GET(MLIR_GetOpResult(ctx, op, 0), &vD)) continue;
+                if (hint_src[vD] >= 0) continue;
+                MLIR_ValueHandle oh0 = MLIR_GetOpOperand(ctx, op, 0);
+                MLIR_ValueHandle oh1 = MLIR_GetOpOperand(ctx, op, 1);
+                bool is_comm = (ot == OP_TYPE_LLVM_ADD || ot == OP_TYPE_LLVM_AND ||
+                                ot == OP_TYPE_LLVM_OR  || ot == OP_TYPE_LLVM_XOR ||
+                                ot == OP_TYPE_LLVM_MUL);
+                uint32_t v0 = 0, v1 = 0;
+                bool ok0 = RA_VMAP_GET(oh0, &v0) && last_use[v0] + die_delta == first_pos[vD];
+                bool ok1 = is_comm && RA_VMAP_GET(oh1, &v1) && last_use[v1] + die_delta == first_pos[vD];
+                bool ba0 = ok0 && (MLIR_GetValueDefiningOp(ctx, oh0) == MLIR_INVALID_HANDLE);
+                bool ba1 = ok1 && (MLIR_GetValueDefiningOp(ctx, oh1) == MLIR_INVALID_HANDLE);
+                // Prefer a dying non-block-arg operand (immune to 4.0c phi recoloring)
+                // before falling back to a dying block arg.
+                if (ok0 && !ba0) { hint_src[vD] = (int32_t)v0; has_hints = true; }
+                else if (ok1 && !ba1) { hint_src[vD] = (int32_t)v1; has_hints = true; }
+                else if (ok0) { hint_src[vD] = (int32_t)v0; has_hints = true; }
+                else if (ok1) { hint_src[vD] = (int32_t)v1; has_hints = true; }
+            }
+        }
+    }
 
     // --- 4. Linear scan over the pool, loop-weighted eviction. ---
     uint32_t *order = (uint32_t *)ra_bump(mbuf, &moff, nv_sz * sizeof(uint32_t));
@@ -1359,9 +1573,37 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
     uint8_t  act_pk[RA_MAXPOOL];
     size_t nact = 0;
     uint32_t busy_mask = 0;
+    // Block-local hole-filling state: tracks block-local values temporarily
+    // borrowing a register `pk` whose global owner `gv` is dead throughout block `vb`.
+    uint32_t hole_end[RA_MAXPOOL];
+    uint8_t  hole_pk[RA_MAXPOOL];
+    size_t   nhole = 0;
+    uint32_t hole_busy_mask = 0;
     uint32_t pool_mask = (T->npool >= 32) ? 0xFFFFFFFFu : ((1u << T->npool) - 1u);
     uint32_t caller_mask = (T->ncaller >= 32) ? 0xFFFFFFFFu : ((1u << T->ncaller) - 1u);
     uint32_t callee_mask = pool_mask & ~caller_mask;
+    // Detect call-sparse switch-dispatch loops (e.g. luaV_execute): many backedges
+    // to a single loop header AND <= 25% of blocks contain a call, so calls live
+    // in cold mutually-exclusive slow-path cases rather than the hot dispatch path.
+    bool is_dispatch_loop = false;
+    if (hdr_in && n_calls_tot > 0) {
+        size_t n_call_blks = 0;
+        uint32_t max_hdr_in = 0;
+        bool has_cold_loop_call = false;
+        for (size_t b = 0; b < n_blocks; b++) {
+            if (call_off[b] < call_off[b + 1]) {
+                n_call_blks++;
+                if (loop_depth && loop_depth[b] > 0 && hdr_in[b] == 0)
+                    has_cold_loop_call = true;
+            }
+            if (hdr_in[b] > max_hdr_in) max_hdr_in = hdr_in[b];
+            if (hdr_in[b] >= 8u) is_dispatch_loop = true;
+        }
+        if (!is_dispatch_loop && has_cold_loop_call && n_calls_tot <= 64u && n_blocks >= 8u)
+            is_dispatch_loop = true;
+        size_t call_blk_lim = (has_cold_loop_call && n_calls_tot <= 64u) ? (n_blocks / 2u) : (n_blocks / 4u);
+        if (max_hdr_in < 64u && n_call_blks > call_blk_lim) is_dispatch_loop = false;
+    }
 
     for (uint32_t k = 0; k < nv; k++) {
         uint32_t vi = order[k];
@@ -1375,16 +1617,31 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                 act_vi[a] = act_vi[nact]; act_end[a] = act_end[nact]; act_pk[a] = act_pk[nact];
             } else a++;
         }
+        // Retire hole-filled block-local intervals whose end < fp.
+        for (size_t h = 0; h < nhole; ) {
+            if (hole_end[h] < fp) {
+                hole_busy_mask &= ~(1u << hole_pk[h]);
+                nhole--;
+                hole_end[h] = hole_end[nhole]; hole_pk[h] = hole_pk[nhole];
+            } else h++;
+        }
         // Dead-on-def / never-used values keep their slot.
         uint32_t lu = last_use[vi];
         if (lu <= fp) continue;
         bool callee_only = crosses[vi];
+        if (T->remat_alloca) {
+            MLIR_OpHandle dop = MLIR_GetValueDefiningOp(ctx, handle[vi]);
+            if (dop != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, dop) == OP_TYPE_LLVM_MLIR_ADDRESSOF &&
+                (callee_only || weight[vi] < (n_calls_tot == 0 ? 10ull : 20ull)))
+                continue;
+        }
         if (has_hints && hint_src[vi] >= 0) {
             int32_t vV = hint_src[vi];
             for (size_t a = 0; a < nact; a++) {
                 if (act_vi[a] != (uint32_t)vV) continue;
                 if (act_end[a] != fp) break;   // not a clean death
                 if (callee_only && act_pk[a] < T->ncaller) break; // reg class
+                if (hole_busy_mask & (1u << act_pk[a])) break;
                 uint8_t pk = act_pk[a];
                 home_pk[vi] = (int8_t)pk;        // inherit V's physical register
                 act_vi[a] = vi; act_end[a] = lu; // ownership transfers; reg stays busy
@@ -1392,9 +1649,15 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             }
             if (home_pk[vi] >= 0) continue;
         }
-        uint32_t avail = (~busy_mask) & (callee_only ? callee_mask : pool_mask);
+        uint32_t avail = (~(busy_mask | hole_busy_mask)) & (callee_only ? callee_mask : pool_mask);
         if (avail) {
             uint32_t found = ra_ctz64((uint64_t)avail);
+            if (has_hints && hint_src[vi] >= 0) {
+                int8_t hpk = home_pk[hint_src[vi]];
+                if (hpk >= 0 && (avail & (1u << (uint32_t)hpk)) &&
+                    (callee_only || hpk < T->ncaller || n_calls_tot == 0))
+                    found = (uint32_t)hpk;
+            }
             busy_mask |= (1u << found);
             act_vi[nact] = vi; act_end[nact] = lu; act_pk[nact] = (uint8_t)found; nact++;
             home_pk[vi] = (int8_t)found;
@@ -1403,6 +1666,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         size_t evict_a = (size_t)-1; uint64_t best_w = 0; uint32_t best_end = 0;
         for (size_t a = 0; a < nact; a++) {
             if (callee_only && act_pk[a] < T->ncaller) continue;
+            if (hole_busy_mask & (1u << act_pk[a])) continue;
             uint64_t aw = weight[act_vi[a]]; uint32_t ae = act_end[a];
             if (evict_a == (size_t)-1 || aw < best_w || (aw == best_w && ae > best_end)) {
                 evict_a = a; best_w = aw; best_end = ae;
@@ -1413,10 +1677,795 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             home_pk[act_vi[evict_a]] = -1;          // evicted -> slot
             act_vi[evict_a] = vi; act_end[evict_a] = lu; // reuse its register
             home_pk[vi] = (int8_t)act_pk[evict_a];
+        } else if (bw_g) {
+            // Live-range hole-filling (after eviction fails): if `vi` lives strictly
+            // inside a small contiguous block span [b0..b1] (block-local or <= 12-block
+            // opcode-local global) and an active global `gv` in `act_vi[a]` is provably
+            // dead in EVERY block b in [b0..b1], borrow `gv`'s register without evicting `gv`!
+            uint32_t b0 = def_blk[vi], b1 = b0;
+            bool span_ok = (glob_id[vi] == UINT32_MAX);
+            if (!span_ok) {
+                // Find [b0..b1] covering [fp..lu] (first_pos/last_use already cover all
+                // live_in/live_out blocks of `vi`).
+                uint32_t fp_op = halfopen ? (fp / 2u) : fp;
+                uint32_t lu_op = halfopen ? (lu / 2u) : lu;
+                while (b0 > 0 && block_first[b0] > fp_op) b0--;
+                while (b1 + 1 < n_blocks && block_last[b1] < lu_op && (b1 - b0) <= 12u) b1++;
+                if (block_first[b0] <= fp_op && block_last[b1] >= lu_op && (b1 - b0) <= 12u)
+                    span_ok = true;
+            }
+            if (span_ok) {
+                for (int pass = 0; pass < 2 && home_pk[vi] < 0; pass++) {
+                    if (pass == 1) {
+                        if (!(callee_only && is_dispatch_loop && T->call_save_mask && !env->linear_crosses &&
+                              caller_mask && weight[vi] > call_cross_w[vi] / 16ull))
+                            break;
+                    }
+                    for (size_t a = 0; a < nact; a++) {
+                        uint8_t pk = act_pk[a];
+                        if (pass == 0 && callee_only && pk < T->ncaller) continue;
+                        if (pass == 1 && pk >= T->ncaller) continue;
+                        if (hole_busy_mask & (1u << pk)) continue;
+                        uint32_t gv = act_vi[a];
+                        uint32_t g = glob_id[gv];
+                        if (g == UINT32_MAX) continue;
+                        if (def_blk[gv] >= b0 && def_blk[gv] <= b1) continue;
+                        bool dead_all = true;
+                        for (uint32_t bb = b0; bb <= b1; bb++) {
+                            if (a64_bs_test(live_in + (size_t)bb * bw_g, g) ||
+                                a64_bs_test(live_out + (size_t)bb * bw_g, g)) {
+                                dead_all = false; break;
+                            }
+                        }
+                        if (!dead_all) continue;
+                        hole_busy_mask |= (1u << pk);
+                        hole_end[nhole] = lu; hole_pk[nhole] = pk; nhole++;
+                        home_pk[vi] = (int8_t)pk;
+                        break;
+                    }
+                }
+            }
+        }
+        if (home_pk[vi] < 0 && callee_only && T->call_save_mask && !env->linear_crosses && caller_mask) {
+            // Callee-saved regs are full with higher-weight values. If keeping `vi`
+            // in a caller-saved reg and saving/restoring only around crossed calls is
+            // cheaper than spilling on every use, allocate from caller_mask.
+            uint64_t vi_cost = is_dispatch_loop ? (call_cross_w[vi] / 16ull) : (call_cross_w[vi] * 2ull);
+            if (weight[vi] > vi_cost) {
+                uint64_t vi_eff = weight[vi] - vi_cost;
+                uint32_t cavail = (~(busy_mask | hole_busy_mask)) & caller_mask;
+                if (cavail) {
+                    uint32_t found = ra_ctz64((uint64_t)cavail);
+                    busy_mask |= (1u << found);
+                    act_vi[nact] = vi; act_end[nact] = lu; act_pk[nact] = (uint8_t)found; nact++;
+                    home_pk[vi] = (int8_t)found;
+                } else {
+                    size_t cevict = (size_t)-1; uint64_t cbest_w = 0; uint32_t cbest_end = 0;
+                    for (size_t a = 0; a < nact; a++) {
+                        if (act_pk[a] >= T->ncaller) continue;
+                        if (hole_busy_mask & (1u << act_pk[a])) continue;
+                        uint32_t av = act_vi[a];
+                        uint64_t ac = crosses[av] ? (is_dispatch_loop ? (call_cross_w[av] / 16ull) : (call_cross_w[av] * 2ull)) : 0ull;
+                        uint64_t aw = weight[av] > ac ? (weight[av] - ac) : 0ull;
+                        uint32_t ae = act_end[a];
+                        if (cevict == (size_t)-1 || aw < cbest_w || (aw == cbest_w && ae > cbest_end)) {
+                            cevict = a; cbest_w = aw; cbest_end = ae;
+                        }
+                    }
+                    if (cevict != (size_t)-1 && cbest_w < vi_eff) {
+                        home_pk[act_vi[cevict]] = -1;
+                        act_vi[cevict] = vi; act_end[cevict] = lu;
+                        home_pk[vi] = (int8_t)act_pk[cevict];
+                    }
+                }
+            }
         }
     }
 
-    // --- 4b. Assign frame slots to spilled values with min-heap reuse. ---
+    // --- 4.0b. Post-linear-scan exact bitset spill-rescue pass ---
+    // Linear scan uses contiguous intervals [first_pos..last_use], which over-estimates
+    // interference across mutually-exclusive switch/branch paths (e.g. luaV_execute,
+    // sqlite3VdbeExec). Using exact per-block liveness bitsets, rescue high-weight
+    // spilled values into any physical register whose live blocks are 100% disjoint!
+    if (bw_g && n_blocks > 1 && n_blocks <= 4096 && T->npool <= RA_MAXPOOL) {
+        size_t n_spilled = 0;
+        for (uint32_t vi = 0; vi < nv; vi++) {
+            if (home_pk[vi] < 0 && last_use[vi] > first_pos[vi]) n_spilled++;
+        }
+        if (n_spilled > 0) {
+            size_t nb_w = (n_blocks + 63u) / 64u;
+            uint64_t *reg_blks      = (uint64_t *)calloc((size_t)T->npool * nb_w, sizeof(uint64_t));
+            uint64_t *reg_glob_blks = (uint64_t *)calloc((size_t)T->npool * nb_w, sizeof(uint64_t));
+            uint64_t *v_blks        = (uint64_t *)malloc(nb_w * sizeof(uint64_t));
+            uint32_t *sp_list       = (uint32_t *)malloc(n_spilled * sizeof(uint32_t));
+            int32_t  *b_reg_head    = (int32_t  *)malloc((size_t)T->npool * sizeof(int32_t));
+            int32_t  *b_val_next    = (int32_t  *)malloc(nv_sz * sizeof(int32_t));
+            for (int pk = 0; pk < T->npool; pk++) b_reg_head[pk] = -1;
+            for (uint32_t vi = 0; vi < nv; vi++) b_val_next[vi] = -1;
+            // Build predecessor CSR from succ_off / succ_idx so block-arg defs
+            // conservatively occupy their predecessor blocks (edge-copy safety).
+            uint32_t *pred_off = (uint32_t *)calloc(n_blocks + 1u, sizeof(uint32_t));
+            uint32_t n_edges = succ_off[n_blocks];
+            for (uint32_t e = 0; e < n_edges; e++) pred_off[succ_idx[e] + 1u]++;
+            for (size_t b = 0; b < n_blocks; b++) pred_off[b + 1u] += pred_off[b];
+            uint32_t *pred_idx = (uint32_t *)malloc((n_edges ? n_edges : 1u) * sizeof(uint32_t));
+            uint32_t *pred_cur = (uint32_t *)malloc(n_blocks * sizeof(uint32_t));
+            memcpy(pred_cur, pred_off, n_blocks * sizeof(uint32_t));
+            for (size_t b = 0; b < n_blocks; b++) {
+                for (uint32_t e = succ_off[b]; e < succ_off[b + 1]; e++) {
+                    uint32_t s = succ_idx[e];
+                    pred_idx[pred_cur[s]++] = (uint32_t)b;
+                }
+            }
+            free(pred_cur);
+
+            // Seed reg_blks[pk] with all already-allocated values.
+            size_t sp_n = 0;
+            for (uint32_t vi = 0; vi < nv; vi++) {
+                if (last_use[vi] <= first_pos[vi]) continue;
+                int8_t pk = home_pk[vi];
+                if (pk < 0) {
+                    if (T->remat_alloca) {
+                        MLIR_OpHandle dop = MLIR_GetValueDefiningOp(ctx, handle[vi]);
+                        if (dop != MLIR_INVALID_HANDLE && MLIR_GetOpType(ctx, dop) == OP_TYPE_LLVM_MLIR_ADDRESSOF &&
+                            (crosses[vi] || weight[vi] < (n_calls_tot == 0 ? 10ull : 20ull)))
+                            continue;
+                    }
+                    sp_list[sp_n++] = vi;
+                    continue;
+                }
+                uint64_t *rb  = reg_blks      + (size_t)pk * nb_w;
+                uint64_t *rgb = reg_glob_blks + (size_t)pk * nb_w;
+                uint32_t db = def_blk[vi];
+                a64_bs_set(rb, db);
+                bool is_ba = (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE);
+                if (is_ba) {
+                    a64_bs_set(rgb, db);
+                    for (uint32_t pe = pred_off[db]; pe < pred_off[db + 1]; pe++) {
+                        a64_bs_set(rb,  pred_idx[pe]);
+                        a64_bs_set(rgb, pred_idx[pe]);
+                    }
+                }
+                uint32_t g = glob_id[vi];
+                if (g != UINT32_MAX) {
+                    a64_bs_set(rgb, db);
+                    size_t gw = g >> 6;
+                    uint64_t gbit = 1ull << (g & 63u);
+                    for (size_t b = 0; b < n_blocks; b++) {
+                        if ((live_in[b * bw_g + gw] & gbit) || (live_out[b * bw_g + gw] & gbit)) {
+                            a64_bs_set(rb,  (uint32_t)b);
+                            a64_bs_set(rgb, (uint32_t)b);
+                        }
+                    }
+                } else if (!is_ba) {
+                    // Track pure block-local values in per-reg list for exact sub-block rescue.
+                    b_val_next[vi] = b_reg_head[pk];
+                    b_reg_head[pk] = (int32_t)vi;
+                }
+            }
+
+            // Heapsort sp_list by descending weight[vi] (no function pointers for C99/tinyC).
+            for (size_t i = sp_n / 2; i > 0; i--) {
+                size_t root = i - 1;
+                while (root * 2 + 1 < sp_n) {
+                    size_t ch = root * 2 + 1;
+                    if (ch + 1 < sp_n && weight[sp_list[ch + 1]] < weight[sp_list[ch]]) ch++;
+                    if (weight[sp_list[root]] <= weight[sp_list[ch]]) break;
+                    uint32_t tmp = sp_list[root]; sp_list[root] = sp_list[ch]; sp_list[ch] = tmp;
+                    root = ch;
+                }
+            }
+            for (size_t end = sp_n; end > 1; end--) {
+                uint32_t tmp = sp_list[0]; sp_list[0] = sp_list[end - 1]; sp_list[end - 1] = tmp;
+                size_t root = 0, lim = end - 1;
+                while (root * 2 + 1 < lim) {
+                    size_t ch = root * 2 + 1;
+                    if (ch + 1 < lim && weight[sp_list[ch + 1]] < weight[sp_list[ch]]) ch++;
+                    if (weight[sp_list[root]] <= weight[sp_list[ch]]) break;
+                    tmp = sp_list[root]; sp_list[root] = sp_list[ch]; sp_list[ch] = tmp;
+                    root = ch;
+                }
+            }
+
+            // Greedily assign each spilled value to a disjoint physical register.
+            for (size_t si = 0; si < sp_n; si++) {
+                uint32_t vi = sp_list[si];
+                bool callee_only = crosses[vi] != 0;
+                uint64_t vi_cost = is_dispatch_loop ? (call_cross_w[vi] / 16ull) : (call_cross_w[vi] * 2ull);
+                bool allow_cs_fallback = callee_only &&
+                                         T->call_save_mask && !env->linear_crosses &&
+                                         caller_mask && (weight[vi] > vi_cost);
+                memset(v_blks, 0, nb_w * sizeof(uint64_t));
+                uint32_t db = def_blk[vi];
+                a64_bs_set(v_blks, db);
+                if (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE) {
+                    for (uint32_t pe = pred_off[db]; pe < pred_off[db + 1]; pe++)
+                        a64_bs_set(v_blks, pred_idx[pe]);
+                }
+                uint32_t g = glob_id[vi];
+                if (g != UINT32_MAX) {
+                    size_t gw = g >> 6;
+                    uint64_t gbit = 1ull << (g & 63u);
+                    for (size_t b = 0; b < n_blocks; b++) {
+                        if ((live_in[b * bw_g + gw] & gbit) || (live_out[b * bw_g + gw] & gbit))
+                            a64_bs_set(v_blks, (uint32_t)b);
+                    }
+                }
+                // Try preferred class first: caller-saved for non-crossing, callee-saved for crossing.
+                int8_t chosen = -1;
+                uint32_t masks[2];
+                int nmasks = 0;
+                if (!callee_only) {
+                    masks[nmasks++] = caller_mask;
+                    masks[nmasks++] = callee_mask;
+                } else {
+                    masks[nmasks++] = callee_mask;
+                    if (allow_cs_fallback) masks[nmasks++] = caller_mask;
+                }
+                bool vi_is_ba = (db > 0 && MLIR_GetValueDefiningOp(ctx, handle[vi]) == MLIR_INVALID_HANDLE);
+                bool vi_pure_local = (g == UINT32_MAX && !vi_is_ba);
+                bool vi_live_in_db = (g != UINT32_MAX) &&
+                                     ((live_in[(size_t)db * bw_g + (g >> 6)] & (1ull << (g & 63u))) != 0);
+                for (int mi = 0; mi < nmasks && chosen < 0; mi++) {
+                    uint32_t m = masks[mi];
+                    while (m) {
+                        uint32_t pk = ra_ctz64((uint64_t)m);
+                        m &= m - 1u;
+                        const uint64_t *rb  = reg_blks      + (size_t)pk * nb_w;
+                        const uint64_t *rgb = reg_glob_blks + (size_t)pk * nb_w;
+                        bool disj = true;
+                        for (size_t w = 0; w < nb_w; w++) {
+                            if (rb[w] & v_blks[w]) { disj = false; break; }
+                        }
+                        if (!disj && vi_pure_local && !(rgb[db >> 6] & (1ull << (db & 63u)))) {
+                            // Exact sub-block interference check against block-local values in `pk` in block `db`.
+                            disj = true;
+                            uint32_t vfp = first_pos[vi], vlu = last_use[vi];
+                            for (int32_t u = b_reg_head[pk]; u >= 0; u = b_val_next[u]) {
+                                if (def_blk[u] != db) continue;
+                                if (!(last_use[u] < vfp || vlu < first_pos[u])) { disj = false; break; }
+                            }
+                        } else if (!disj && !vi_pure_local && !vi_is_ba && !vi_live_in_db) {
+                            // Global `vi` defined in `db` (not live-in to `db`): if `pk` has no global
+                            // interference anywhere in `v_blks` and only block-local overlap in `db`,
+                            // check that every block-local `u` in `pk` in `db` dies strictly before `vi` starts.
+                            bool glob_ok = true;
+                            for (size_t w = 0; w < nb_w; w++) {
+                                if (rgb[w] & v_blks[w]) { glob_ok = false; break; }
+                                uint64_t ov = rb[w] & v_blks[w];
+                                if (w == (db >> 6)) ov &= ~(1ull << (db & 63u));
+                                if (ov) { glob_ok = false; break; }
+                            }
+                            if (glob_ok) {
+                                disj = true;
+                                uint32_t vfp = first_pos[vi];
+                                for (int32_t u = b_reg_head[pk]; u >= 0; u = b_val_next[u]) {
+                                    if (def_blk[u] != db) continue;
+                                    if (last_use[u] >= vfp) { disj = false; break; }
+                                }
+                            }
+                        }
+                        if (disj) { chosen = (int8_t)pk; break; }
+                    }
+                }
+                if (chosen >= 0) {
+                    home_pk[vi] = chosen;
+                    uint64_t *rb  = reg_blks      + (size_t)chosen * nb_w;
+                    uint64_t *rgb = reg_glob_blks + (size_t)chosen * nb_w;
+                    for (size_t w = 0; w < nb_w; w++) rb[w] |= v_blks[w];
+                    if (vi_pure_local) {
+                        b_val_next[vi] = b_reg_head[chosen];
+                        b_reg_head[chosen] = (int32_t)vi;
+                    } else {
+                        for (size_t w = 0; w < nb_w; w++) rgb[w] |= v_blks[w];
+                    }
+                }
+            }
+
+            free(b_val_next); free(b_reg_head); free(pred_idx); free(pred_off);
+            free(sp_list); free(v_blks); free(reg_glob_blks); free(reg_blks);
+        }
+    }
+
+    // --- 4.0c. Post-RA exact-liveness phi-copy recoloring ---
+    // Eliminate remaining register-to-register block-arg copies (e.g. sieve's
+    // count_merged, interp's sp_next, core_state_transition's str_next) by
+    // recoloring either the block-arg dst (Case A) or a block-local src (Case B)
+    // to its copy partner's register whenever exact per-block/in-block liveness
+    // proves zero interference.
+    if (env->phi_coalesce && bw_g && n_blocks > 1 && n_blocks <= 4096 && T->npool <= RA_MAXPOOL) {
+        size_t nb_w = (n_blocks + 63u) / 64u;
+        uint64_t *v_blks = (uint64_t *)malloc(nb_w * sizeof(uint64_t));
+        int32_t *reg_head = (int32_t *)malloc((size_t)T->npool * sizeof(int32_t));
+        int32_t *val_next = (int32_t *)malloc(nv_sz * sizeof(int32_t));
+        uint32_t *pred_off = (uint32_t *)calloc(n_blocks + 1u, sizeof(uint32_t));
+        uint32_t n_edges = succ_off[n_blocks];
+        for (uint32_t e = 0; e < n_edges; e++) pred_off[succ_idx[e] + 1u]++;
+        for (size_t b = 0; b < n_blocks; b++) pred_off[b + 1u] += pred_off[b];
+        uint32_t *pred_idx = (uint32_t *)malloc((n_edges ? n_edges : 1u) * sizeof(uint32_t));
+        uint32_t *pred_cur = (uint32_t *)malloc(n_blocks * sizeof(uint32_t));
+        memcpy(pred_cur, pred_off, n_blocks * sizeof(uint32_t));
+        for (size_t b = 0; b < n_blocks; b++) {
+            for (uint32_t e = succ_off[b]; e < succ_off[b + 1]; e++) {
+                uint32_t s = succ_idx[e];
+                pred_idx[pred_cur[s]++] = (uint32_t)b;
+            }
+        }
+        free(pred_cur);
+
+        for (int pk = 0; pk < T->npool; pk++) reg_head[pk] = -1;
+        for (uint32_t vi = 0; vi < nv; vi++) {
+            int8_t pk = home_pk[vi];
+            if (pk >= 0 && last_use[vi] > first_pos[vi]) {
+                val_next[vi] = reg_head[pk];
+                reg_head[pk] = (int32_t)vi;
+            } else {
+                val_next[vi] = -1;
+            }
+        }
+
+        // Case A: Majority-vote block-arg recoloring.
+        // For each block-arg `vd` (in block `db > 0`), tally votes for each register `pk`
+        // across ALL incoming copy edges (`pred -> db`) AND outgoing copy edges (`db -> succ`),
+        // then pick the highest-vote interference-free register (strictly beating current `pkd`).
+        for (int pass = 0; pass < 2; pass++) {
+            bool any_rc = false;
+            for (size_t db = 1; db < n_blocks; db++) {
+                MLIR_BlockHandle succ = blk_h[db];
+                size_t dna = MLIR_GetBlockNumArgs(ctx, succ);
+                if (dna == 0) continue;
+                MLIR_OpHandle dterm = MLIR_GetBlockTerminator(ctx, succ);
+                size_t dns = (dterm != MLIR_INVALID_HANDLE) ? MLIR_GetOpNumSuccessors(ctx, dterm) : 0;
+                for (size_t k = 0; k < dna; k++) {
+                    uint32_t vd;
+                    if (!RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &vd)) continue;
+                    int8_t pkd = home_pk[vd];
+                    if (last_use[vd] <= first_pos[vd]) continue;
+                    // Rescue spilled block args on high-fanin dispatch latches (>= 4 preds),
+                    // or on low-fanin headers in dispatch loops (e.g. luaV_execute ^bb18 `trap`)
+                    // that feed >= 8 outgoing dispatch-latch copies (verified below via votes >= 16).
+                    bool high_vote_rescue = (pkd < 0 && is_dispatch_loop && pred_off[db + 1] - pred_off[db] < 4u);
+                    if (pkd < 0 && pred_off[db + 1] - pred_off[db] < 4u && !high_vote_rescue) continue;
+
+                    uint32_t votes[RA_MAXPOOL];
+                    memset(votes, 0, (size_t)T->npool * sizeof(uint32_t));
+                    uint32_t spill_votes = 0;
+                    // Incoming edges: pred -> db arg k
+                    for (uint32_t pe = pred_off[db]; pe < pred_off[db + 1]; pe++) {
+                        uint32_t pb = pred_idx[pe];
+                        MLIR_OpHandle pterm = MLIR_GetBlockTerminator(ctx, blk_h[pb]);
+                        if (pterm == MLIR_INVALID_HANDLE) continue;
+                        size_t pns = MLIR_GetOpNumSuccessors(ctx, pterm);
+                        for (size_t ps = 0; ps < pns; ps++) {
+                            if (MLIR_GetOpSuccessor(ctx, pterm, ps) != succ) continue;
+                            if (MLIR_GetOpNumSuccessorOperands(ctx, pterm, ps) <= k) continue;
+                            uint32_t vs;
+                            if (RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, pterm, ps, k), &vs) &&
+                                vs != vd) {
+                                if (home_pk[vs] >= 0) votes[home_pk[vs]] += 1u;
+                                else spill_votes += 1u;
+                            }
+                        }
+                    }
+                    // Outgoing edges: db -> s2 passing vd to s2's arg k2 (weighted 2x for latch->hdr!)
+                    for (size_t ds = 0; ds < dns; ds++) {
+                        MLIR_BlockHandle s2 = MLIR_GetOpSuccessor(ctx, dterm, ds);
+                        size_t dnso = MLIR_GetOpNumSuccessorOperands(ctx, dterm, ds);
+                        for (size_t k2 = 0; k2 < dnso; k2++) {
+                            if (MLIR_GetOpSuccessorOperand(ctx, dterm, ds, k2) == handle[vd]) {
+                                uint32_t vd2;
+                                if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, s2, k2), &vd2) &&
+                                    vd2 != vd) {
+                                    if (home_pk[vd2] >= 0) votes[home_pk[vd2]] += 2u;
+                                    else spill_votes += 2u;
+                                }
+                            }
+                        }
+                    }
+
+                    // Build `v_blks` for `vd` only if some candidate strictly beats `pkd`
+                    // (for spilled `vd`, candidate must beat `spill_votes` so we never force
+                    // mostly-spilled edges to load into a register only to re-spill).
+                    bool allow_cs_vd = is_dispatch_loop && T->call_save_mask && !env->linear_crosses &&
+                                       (weight[vd] > call_cross_w[vd] / 16ull);
+                    uint32_t cur_v = (pkd >= 0) ? votes[pkd] : spill_votes;
+                    if (high_vote_rescue && cur_v < 15u) cur_v = 15u;
+                    bool has_better = false;
+                    for (int pk = 0; pk < T->npool; pk++) {
+                        if (pk != pkd && votes[pk] > cur_v && !(crosses[vd] && pk < T->ncaller && !allow_cs_vd)) {
+                            has_better = true; break;
+                        }
+                    }
+                    if (!has_better) continue;
+
+                    memset(v_blks, 0, nb_w * sizeof(uint64_t));
+                    a64_bs_set(v_blks, (uint32_t)db);
+                    uint32_t gd = glob_id[vd];
+                    if (gd != UINT32_MAX) {
+                        size_t gw = gd >> 6; uint64_t gbit = 1ull << (gd & 63u);
+                        for (size_t bb = 0; bb < n_blocks; bb++)
+                            if ((live_in[bb * bw_g + gw] & gbit) || (live_out[bb * bw_g + gw] & gbit))
+                                a64_bs_set(v_blks, (uint32_t)bb);
+                    }
+
+                    // Pick highest-vote interference-free candidate `best_pk`.
+                    int8_t best_pk = -1;
+                    uint32_t best_v = cur_v;
+                    for (int pk = 0; pk < T->npool; pk++) {
+                        if (pk == pkd || votes[pk] <= best_v) continue;
+                        if (crosses[vd] && pk < T->ncaller && !allow_cs_vd) continue;
+                        bool ok = true;
+                        for (int32_t ui = reg_head[pk]; ui >= 0 && ok; ui = val_next[ui]) {
+                            uint32_t u = (uint32_t)ui;
+                            uint32_t gu = glob_id[u];
+                            if (a64_bs_test(v_blks, def_blk[u])) {
+                                bool u_live_in_db = (gu != UINT32_MAX) &&
+                                    ((live_in[db * bw_g + (gu >> 6)] & (1ull << (gu & 63u))) != 0);
+                                if (!(gd == UINT32_MAX && def_blk[u] == (uint32_t)db &&
+                                      !u_live_in_db && last_use[vd] <= first_pos[u] &&
+                                      MLIR_GetValueDefiningOp(ctx, handle[u]) != MLIR_INVALID_HANDLE)) {
+                                    ok = false; break;
+                                }
+                            }
+                            if (gu != UINT32_MAX) {
+                                size_t gw = gu >> 6; uint64_t gbit = 1ull << (gu & 63u);
+                                for (size_t bb = 0; bb < n_blocks; bb++) {
+                                    if (!a64_bs_test(v_blks, (uint32_t)bb)) continue;
+                                    if (gd == UINT32_MAX && bb == db && def_blk[u] == (uint32_t)db &&
+                                        !(live_in[db * bw_g + gw] & gbit) && last_use[vd] <= first_pos[u] &&
+                                        MLIR_GetValueDefiningOp(ctx, handle[u]) != MLIR_INVALID_HANDLE)
+                                        continue;
+                                    if ((live_in[bb * bw_g + gw] & gbit) || (live_out[bb * bw_g + gw] & gbit)) {
+                                        ok = false; break;
+                                    }
+                                }
+                            }
+                        }
+                        if (ok) { best_pk = (int8_t)pk; best_v = votes[pk]; }
+                    }
+                    if (best_pk >= 0) {
+                        if (pkd >= 0) {
+                            int32_t *pp = &reg_head[pkd];
+                            while (*pp >= 0 && *pp != (int32_t)vd) pp = &val_next[*pp];
+                            if (*pp == (int32_t)vd) *pp = val_next[vd];
+                        }
+                        val_next[vd] = reg_head[best_pk];
+                        reg_head[best_pk] = (int32_t)vd;
+                        home_pk[vd] = best_pk;
+                        any_rc = true;
+                    }
+                }
+            }
+
+            // Case B: try recoloring block-local op-defined `vs` to `pkd`.
+            for (size_t b = 0; b < n_blocks; b++) {
+                MLIR_BlockHandle bk = blk_h[b];
+                MLIR_OpHandle term = MLIR_GetBlockTerminator(ctx, bk);
+                if (term == MLIR_INVALID_HANDLE) continue;
+                size_t ns = MLIR_GetOpNumSuccessors(ctx, term);
+                for (size_t s = 0; s < ns; s++) {
+                    size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
+                    if (nso == 0) continue;
+                    MLIR_BlockHandle succ = MLIR_GetOpSuccessor(ctx, term, s);
+                    for (size_t k = 0; k < nso; k++) {
+                        uint32_t vs, vd;
+                        if (!RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &vs)) continue;
+                        if (!RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &vd)) continue;
+                        if (vs == vd) continue;
+                        int8_t pks = home_pk[vs], pkd = home_pk[vd];
+                        if (pks < 0 || pkd < 0 || pks == pkd) continue;
+                        if (last_use[vs] <= first_pos[vs] || last_use[vd] <= first_pos[vd]) continue;
+
+                        if (glob_id[vs] == UINT32_MAX && def_blk[vs] == (uint32_t)b &&
+                            !(crosses[vs] && pkd < T->ncaller)) {
+                            MLIR_OpHandle sdef = MLIR_GetValueDefiningOp(ctx, handle[vs]);
+                            if (sdef == MLIR_INVALID_HANDLE) continue;
+                            size_t no = MLIR_GetBlockNumOps(ctx, bk);
+                            size_t def_idx = no;
+                            for (size_t ii = 0; ii < no; ii++) {
+                                if (MLIR_GetBlockOp(ctx, bk, ii) == sdef) { def_idx = ii; break; }
+                            }
+                            if (def_idx >= no) continue;
+                            bool ok = true;
+                            for (int32_t ui = reg_head[pkd]; ui >= 0 && ok; ui = val_next[ui]) {
+                                uint32_t u = (uint32_t)ui;
+                                uint32_t gu = glob_id[u];
+                                bool in_b = (def_blk[u] == (uint32_t)b);
+                                bool out_b = false;
+                                if (gu != UINT32_MAX) {
+                                    size_t gw = gu >> 6; uint64_t gbit = 1ull << (gu & 63u);
+                                    if (live_in[b * bw_g + gw] & gbit) in_b = true;
+                                    if (live_out[b * bw_g + gw] & gbit) { in_b = true; out_b = true; }
+                                }
+                                if (!in_b) continue;
+                                if (out_b) { ok = false; break; }
+                                if (def_blk[u] == (uint32_t)b && def_pos[u] >= def_pos[vs]) { ok = false; break; }
+                                // Check if `u` is used by any op strictly after `def_idx` in `b`
+                                // or by any terminator successor operand of `b`.
+                                MLIR_ValueHandle uh = handle[u];
+                                for (size_t ii = def_idx + 1; ii < no && ok; ii++) {
+                                    MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, ii);
+                                    size_t nop = MLIR_GetOpNumOperands(ctx, op);
+                                    for (size_t oi = 0; oi < nop; oi++) {
+                                        MLIR_ValueHandle ov = MLIR_GetOpOperand(ctx, op, oi);
+                                        if (ov == uh) { ok = false; break; }
+                                        if (T->remat_skip) {
+                                            int32_t dmy = 0;
+                                            for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+                                                MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+                                                if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd))) {
+                                                    ov = MLIR_GetOpOperand(ctx, gd, 0);
+                                                    if (ov == uh) { ok = false; break; }
+                                                } else break;
+                                            }
+                                        }
+                                        if (!ok) break;
+                                    }
+                                }
+                                if (ok) {
+                                    for (size_t s2 = 0; s2 < ns && ok; s2++) {
+                                        size_t nso2 = MLIR_GetOpNumSuccessorOperands(ctx, term, s2);
+                                        for (size_t k2 = 0; k2 < nso2; k2++) {
+                                            if (MLIR_GetOpSuccessorOperand(ctx, term, s2, k2) == uh) {
+                                                ok = false; break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (ok) {
+                                int32_t *pp = &reg_head[pks];
+                                while (*pp >= 0 && *pp != (int32_t)vs) pp = &val_next[*pp];
+                                if (*pp == (int32_t)vs) *pp = val_next[vs];
+                                val_next[vs] = reg_head[pkd];
+                                reg_head[pkd] = (int32_t)vs;
+                                home_pk[vs] = pkd;
+                                any_rc = true;
+                            }
+                        } else if (n_blocks <= 16 && glob_id[vs] != UINT32_MAX &&
+                                   MLIR_GetValueDefiningOp(ctx, handle[vs]) != MLIR_INVALID_HANDLE &&
+                                   !(crosses[vs] && pkd < T->ncaller)) {
+                            // Case C: global op-defined `vs` (e.g. pre-loop init passed as
+                            // loop-header block-arg) — recolor `vs` to `pkd` only if `vs`
+                            // is NOT already coalesced with another block-arg in `pks` and
+                            // their exact live-block sets are 100% disjoint!
+                            bool already_coal = false;
+                            for (size_t s2 = 0; s2 < ns && !already_coal; s2++) {
+                                MLIR_BlockHandle sb2 = MLIR_GetOpSuccessor(ctx, term, s2);
+                                size_t nso2 = MLIR_GetOpNumSuccessorOperands(ctx, term, s2);
+                                for (size_t k2 = 0; k2 < nso2; k2++) {
+                                    if (MLIR_GetOpSuccessorOperand(ctx, term, s2, k2) == handle[vs]) {
+                                        uint32_t vd2;
+                                        if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, sb2, k2), &vd2) &&
+                                            home_pk[vd2] == pks) {
+                                            already_coal = true; break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (already_coal) continue;
+                            memset(v_blks, 0, nb_w * sizeof(uint64_t));
+                            a64_bs_set(v_blks, def_blk[vs]);
+                            uint32_t gs = glob_id[vs];
+                            size_t gsw = gs >> 6; uint64_t gsbit = 1ull << (gs & 63u);
+                            for (size_t bb = 0; bb < n_blocks; bb++)
+                                if ((live_in[bb * bw_g + gsw] & gsbit) || (live_out[bb * bw_g + gsw] & gsbit))
+                                    a64_bs_set(v_blks, (uint32_t)bb);
+                            bool ok = true;
+                            for (int32_t ui = reg_head[pkd]; ui >= 0 && ok; ui = val_next[ui]) {
+                                uint32_t u = (uint32_t)ui;
+                                if (a64_bs_test(v_blks, def_blk[u])) { ok = false; break; }
+                                uint32_t gu = glob_id[u];
+                                if (gu != UINT32_MAX) {
+                                    size_t gw = gu >> 6; uint64_t gbit = 1ull << (gu & 63u);
+                                    for (size_t bb = 0; bb < n_blocks; bb++) {
+                                        if (!a64_bs_test(v_blks, (uint32_t)bb)) continue;
+                                        if ((live_in[bb * bw_g + gw] & gbit) || (live_out[bb * bw_g + gw] & gbit)) {
+                                            ok = false; break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (ok) {
+                                int32_t *pp = &reg_head[pks];
+                                while (*pp >= 0 && *pp != (int32_t)vs) pp = &val_next[*pp];
+                                if (*pp == (int32_t)vs) *pp = val_next[vs];
+                                val_next[vs] = reg_head[pkd];
+                                reg_head[pkd] = (int32_t)vs;
+                                home_pk[vs] = pkd;
+                                any_rc = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!any_rc) break;
+        }
+        free(pred_idx); free(pred_off); free(val_next); free(reg_head); free(v_blks);
+    }
+
+    // --- 4a. Populate per-call live caller-saved register masks if any call-crossing
+    //         value was assigned a caller-saved register. ---
+    if (T->call_save_mask && !env->linear_crosses && n_calls_tot > 0) {
+        bool any_cs = false;
+        for (uint32_t vi = 0; vi < nv; vi++) {
+            if (crosses[vi] && home_pk[vi] >= 0 && home_pk[vi] < T->ncaller) {
+                any_cs = true; break;
+            }
+        }
+        if (any_cs) {
+            uint32_t used_cs = 0;
+            uint64_t *live_g  = bw_g ? (live_out + n_blocks * bw_g * 3 + bw_g) : NULL;
+            uint64_t *cs_glob = bw_g ? (live_g + bw_g) : NULL;
+            if (bw_g) {
+                memset(cs_glob, 0, bw_g * sizeof(uint64_t));
+                for (uint32_t g = 0; g < n_glob; g++) {
+                    uint32_t vi = glob_vi[g];
+                    if (crosses[vi] && home_pk[vi] >= 0 && home_pk[vi] < T->ncaller)
+                        a64_bs_set(cs_glob, g);
+                }
+            }
+            for (size_t b = 0; b < n_blocks; b++) {
+                uint32_t c0 = call_off[b], c1 = call_off[b + 1];
+                if (c0 == c1) continue;
+                MLIR_BlockHandle bk = blk_h[b];
+                uint32_t bfirst = block_first[b];
+                uint32_t v0 = blk_vstart[b], v1 = blk_vstart[b + 1];
+                // Helper: local values in caller-saved regs crossing call cp.
+                if (bw_g) {
+                    const uint64_t *LO = live_out + b * bw_g;
+                    const uint64_t *K  = kill_g + b * bw_g;
+                    const uint64_t *G  = gen_g + b * bw_g;
+                    bool const_live = (b > 0 || n_entry_args == 0);
+                    if (const_live) {
+                        for (size_t wi = 0; wi < bw_g; wi++) {
+                            if (K[wi] != 0 || (G[wi] & ~LO[wi]) != 0) { const_live = false; break; }
+                        }
+                    }
+                    if (const_live) {
+                        uint32_t gmask = 0;
+                        for (size_t wi = 0; wi < bw_g; wi++) {
+                            uint64_t w = LO[wi] & cs_glob[wi];
+                            while (w) {
+                                uint32_t g = (uint32_t)(wi * 64u) + ra_ctz64(w);
+                                w &= w - 1;
+                                gmask |= (1u << (uint32_t)home_pk[glob_vi[g]]);
+                            }
+                        }
+                        for (uint32_t c = c0; c < c1; c++) {
+                            uint32_t cp = call_pos_arr[c];
+                            uint32_t mask = gmask;
+                            for (uint32_t vi = v0; vi < v1; vi++) {
+                                if (glob_id[vi] != UINT32_MAX) continue;
+                                if (!crosses[vi] || home_pk[vi] < 0 || home_pk[vi] >= T->ncaller) continue;
+                                if (def_pos[vi] < A64_DEFP(cp) && last_use[vi] > A64_USEP(cp))
+                                    mask |= (1u << (uint32_t)home_pk[vi]);
+                            }
+                            if (mask) {
+                                MLIR_OpHandle cop = MLIR_GetBlockOp(ctx, bk, (size_t)(cp - bfirst));
+                                sm_put(T->call_save_mask, (MLIR_ValueHandle)cop, (int32_t)mask);
+                                used_cs |= mask;
+                            }
+                        }
+                    } else {
+                        size_t no = MLIR_GetBlockNumOps(ctx, bk);
+                        uint32_t fci = first_call[b];
+                        memcpy(live_g, LO, bw_g * sizeof(uint64_t));
+                        if (no > 0) {
+                            MLIR_OpHandle term = MLIR_GetBlockOp(ctx, bk, no - 1);
+                            size_t ns = MLIR_GetOpNumSuccessors(ctx, term);
+                            for (size_t s = 0; s < ns; s++) {
+                                size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
+                                for (size_t k = 0; k < nso; k++) {
+                                    uint32_t vi;
+                                    if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi) &&
+                                        glob_id[vi] != UINT32_MAX) a64_bs_set(live_g, glob_id[vi]);
+                                }
+                            }
+                        }
+                        uint32_t c_idx = c1;
+                        uint32_t next_call_i = call_pos_arr[c_idx - 1] - bfirst;
+                        for (size_t ii = no; ii-- > (size_t)fci; ) {
+                            MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, ii);
+                            if (ra_is_folded(T, ctx, op)) continue;
+                            if (T->remat_skip && ra_is_remat_passthrough(MLIR_GetOpType(ctx, op)) &&
+                                MLIR_GetOpNumResults(ctx, op) == 1) {
+                                int32_t dmy = 0;
+                                if (sm_get_fast(T->remat_skip, MLIR_GetOpResult(ctx, op, 0), &dmy)) continue;
+                            }
+                            if (ii == (size_t)next_call_i) {
+                                uint32_t rg = UINT32_MAX;
+                                if (MLIR_GetOpNumResults(ctx, op)) {
+                                    uint32_t rvi;
+                                    if (RA_VMAP_GET(MLIR_GetOpResult(ctx, op, 0), &rvi))
+                                        rg = glob_id[rvi];
+                                }
+                                bool had_rg = (rg != UINT32_MAX && a64_bs_test(live_g, rg));
+                                if (had_rg) a64_bs_clear(live_g, rg);
+                                uint32_t mask = 0;
+                                for (size_t wi = 0; wi < bw_g; wi++) {
+                                    uint64_t w = live_g[wi] & cs_glob[wi];
+                                    while (w) {
+                                        uint32_t g = (uint32_t)(wi * 64u) + ra_ctz64(w);
+                                        w &= w - 1;
+                                        mask |= (1u << (uint32_t)home_pk[glob_vi[g]]);
+                                    }
+                                }
+                                if (had_rg) a64_bs_set(live_g, rg);
+                                uint32_t cp = call_pos_arr[c_idx - 1];
+                                for (uint32_t vi = v0; vi < v1; vi++) {
+                                    if (glob_id[vi] != UINT32_MAX) continue;
+                                    if (!crosses[vi] || home_pk[vi] < 0 || home_pk[vi] >= T->ncaller) continue;
+                                    if (def_pos[vi] < A64_DEFP(cp) && last_use[vi] > A64_USEP(cp))
+                                        mask |= (1u << (uint32_t)home_pk[vi]);
+                                }
+                                if (mask) {
+                                    sm_put(T->call_save_mask, (MLIR_ValueHandle)op, (int32_t)mask);
+                                    used_cs |= mask;
+                                }
+                                c_idx--;
+                                if (c_idx > c0) next_call_i = call_pos_arr[c_idx - 1] - bfirst;
+                                else next_call_i = UINT32_MAX;
+                            }
+                            size_t nr = MLIR_GetOpNumResults(ctx, op);
+                            for (size_t r = 0; r < nr; r++) {
+                                uint32_t vi;
+                                if (RA_VMAP_GET(MLIR_GetOpResult(ctx, op, r), &vi) &&
+                                    glob_id[vi] != UINT32_MAX) a64_bs_clear(live_g, glob_id[vi]);
+                            }
+                            size_t nop = MLIR_GetOpNumOperands(ctx, op);
+                            for (size_t k = 0; k < nop; k++) {
+                                MLIR_ValueHandle ov = MLIR_GetOpOperand(ctx, op, k);
+                                if (T->remat_skip) {
+                                    int32_t dmy = 0;
+                                    for (int hop = 0; hop < 4 && sm_get_fast(T->remat_skip, ov, &dmy); hop++) {
+                                        MLIR_OpHandle gd = MLIR_GetValueDefiningOp(ctx, ov);
+                                        if (gd != MLIR_INVALID_HANDLE && ra_is_remat_passthrough(MLIR_GetOpType(ctx, gd)))
+                                            ov = MLIR_GetOpOperand(ctx, gd, 0);
+                                        else break;
+                                    }
+                                }
+                                uint32_t vi;
+                                if (RA_VMAP_GET(ov, &vi) &&
+                                    glob_id[vi] != UINT32_MAX) a64_bs_set(live_g, glob_id[vi]);
+                            }
+                            MLIR_ValueHandle mbase, midx;
+                            if (ra_memfuse(T, ctx, op, &mbase, &midx)) {
+                                uint32_t vi;
+                                if (RA_VMAP_GET(mbase, &vi) && glob_id[vi] != UINT32_MAX)
+                                    a64_bs_set(live_g, glob_id[vi]);
+                                if (RA_VMAP_GET(midx, &vi) && glob_id[vi] != UINT32_MAX)
+                                    a64_bs_set(live_g, glob_id[vi]);
+                            }
+                            MLIR_ValueHandle sfx;
+                            if (ra_shiftfuse(T, ctx, op, &sfx)) {
+                                uint32_t vi;
+                                if (RA_VMAP_GET(sfx, &vi) && glob_id[vi] != UINT32_MAX)
+                                    a64_bs_set(live_g, glob_id[vi]);
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t c = c0; c < c1; c++) {
+                        uint32_t cp = call_pos_arr[c];
+                        uint32_t mask = 0;
+                        for (uint32_t vi = v0; vi < v1; vi++) {
+                            if (!crosses[vi] || home_pk[vi] < 0 || home_pk[vi] >= T->ncaller) continue;
+                            if (def_pos[vi] < A64_DEFP(cp) && last_use[vi] > A64_USEP(cp))
+                                mask |= (1u << (uint32_t)home_pk[vi]);
+                        }
+                        if (mask) {
+                            MLIR_OpHandle cop = MLIR_GetBlockOp(ctx, bk, (size_t)(cp - bfirst));
+                            sm_put(T->call_save_mask, (MLIR_ValueHandle)cop, (int32_t)mask);
+                            used_cs |= mask;
+                        }
+                    }
+                }
+            }
+            if (T->call_save_used) *T->call_save_used = used_cs;
+        }
+    }
+    // --- 4b. Assign frame slots to spilled values (phi-coalescing + min-heap reuse). ---
     int32_t next_slot = 0;
     {
         size_t n_spills = 0;
@@ -1440,11 +2489,101 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         }
         if (n_spills > 0) {
             bool no_reuse = env->no_slot_reuse;
+            int32_t *sm_d = sm->dense;
+            // Phase 4b-1: Coalesce spilled block-arg copy pairs (e.g. loop header <-> latch
+            // spilled phi webs in sqlite3VdbeExec / luaV_execute) into shared stack slots
+            // whenever their exact live-block sets are 100% disjoint!
+            int32_t *coal_slot = NULL;
+            if (!no_reuse && bw_g && n_blocks > 1 && n_blocks <= 4096) {
+                size_t nb_w = (n_blocks + 63u) / 64u;
+                const int32_t max_coal = 256;
+                coal_slot = (int32_t *)malloc(nv * sizeof(int32_t));
+                for (uint32_t vi = 0; vi < nv; vi++) coal_slot[vi] = -1;
+                uint64_t *slot_blks = (uint64_t *)calloc((size_t)max_coal * nb_w, sizeof(uint64_t));
+                uint64_t *b_src = (uint64_t *)malloc(nb_w * sizeof(uint64_t));
+                uint64_t *b_dst = (uint64_t *)malloc(nb_w * sizeof(uint64_t));
+                for (size_t b = 0; b < n_blocks; b++) {
+                    MLIR_BlockHandle bk = blk_h[b];
+                    size_t no = MLIR_GetBlockNumOps(ctx, bk);
+                    if (no == 0) continue;
+                    MLIR_OpHandle term = MLIR_GetBlockOp(ctx, bk, no - 1);
+                    size_t ns = MLIR_GetOpNumSuccessors(ctx, term);
+                    for (size_t s = 0; s < ns; s++) {
+                        size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, term, s);
+                        if (nso == 0) continue;
+                        MLIR_BlockHandle tb = MLIR_GetOpSuccessor(ctx, term, s);
+                        for (size_t k = 0; k < nso; k++) {
+                            uint32_t svi, dvi;
+                            if (!RA_VMAP_GET(MLIR_GetOpSuccessorOperand(ctx, term, s, k), &svi)) continue;
+                            if (!RA_VMAP_GET(MLIR_GetBlockArg(ctx, tb, k), &dvi)) continue;
+                            if (svi == dvi) continue;
+                            if (home_pk[svi] >= 0 || home_pk[dvi] >= 0) continue;
+                            if (last_use[svi] <= first_pos[svi] || last_use[dvi] <= first_pos[dvi]) continue;
+                            int32_t ss = coal_slot[svi], ds = coal_slot[dvi];
+                            if (ss >= 0 && ds >= 0) continue;
+                            if (ss < 0 && ds < 0 && next_slot >= max_coal) continue;
+                            // Build exact live-block bitset for any unassigned endpoint.
+                            if (ss < 0) {
+                                memset(b_src, 0, nb_w * sizeof(uint64_t));
+                                a64_bs_set(b_src, def_blk[svi]);
+                                uint32_t gs = glob_id[svi];
+                                if (gs != UINT32_MAX) {
+                                    size_t gw = gs >> 6; uint64_t gbit = 1ull << (gs & 63u);
+                                    for (size_t bb = 0; bb < n_blocks; bb++)
+                                        if ((live_in[bb * bw_g + gw] & gbit) || (live_out[bb * bw_g + gw] & gbit))
+                                            a64_bs_set(b_src, (uint32_t)bb);
+                                }
+                            }
+                            if (ds < 0) {
+                                memset(b_dst, 0, nb_w * sizeof(uint64_t));
+                                a64_bs_set(b_dst, def_blk[dvi]);
+                                uint32_t gd = glob_id[dvi];
+                                if (gd != UINT32_MAX) {
+                                    size_t gw = gd >> 6; uint64_t gbit = 1ull << (gd & 63u);
+                                    for (size_t bb = 0; bb < n_blocks; bb++)
+                                        if ((live_in[bb * bw_g + gw] & gbit) || (live_out[bb * bw_g + gw] & gbit))
+                                            a64_bs_set(b_dst, (uint32_t)bb);
+                                }
+                            }
+                            if (ss < 0 && ds < 0) {
+                                bool disj = true;
+                                for (size_t w = 0; w < nb_w; w++)
+                                    if (b_src[w] & b_dst[w]) { disj = false; break; }
+                                if (disj) {
+                                    int32_t sl = next_slot++;
+                                    coal_slot[svi] = sl;
+                                    coal_slot[dvi] = sl;
+                                    uint64_t *sb = slot_blks + (size_t)sl * nb_w;
+                                    for (size_t w = 0; w < nb_w; w++) sb[w] = b_src[w] | b_dst[w];
+                                }
+                            } else if (ss >= 0) {
+                                uint64_t *sb = slot_blks + (size_t)ss * nb_w;
+                                bool disj = true;
+                                for (size_t w = 0; w < nb_w; w++)
+                                    if (sb[w] & b_dst[w]) { disj = false; break; }
+                                if (disj) {
+                                    coal_slot[dvi] = ss;
+                                    for (size_t w = 0; w < nb_w; w++) sb[w] |= b_dst[w];
+                                }
+                            } else {
+                                uint64_t *sb = slot_blks + (size_t)ds * nb_w;
+                                bool disj = true;
+                                for (size_t w = 0; w < nb_w; w++)
+                                    if (sb[w] & b_src[w]) { disj = false; break; }
+                                if (disj) {
+                                    coal_slot[svi] = ds;
+                                    for (size_t w = 0; w < nb_w; w++) sb[w] |= b_src[w];
+                                }
+                            }
+                        }
+                    }
+                }
+                free(b_dst); free(b_src); free(slot_blks);
+            }
             uint32_t *sl_slot = (uint32_t *)ra_bump(mbuf, &moff, nv_sz * sizeof(uint32_t));
             uint32_t *sl_end  = (uint32_t *)ra_bump(mbuf, &moff, nv_sz * sizeof(uint32_t));
             uint32_t *freelist= (uint32_t *)ra_bump(mbuf, &moff, nv_sz * sizeof(uint32_t));
             size_t n_sact = 0, n_free = 0;
-            int32_t *sm_d = sm->dense;
             for (uint32_t k = 0; k < nv; k++) {
                 uint32_t vi = order[k];
                 uint32_t fp = first_pos[vi];
@@ -1453,12 +2592,27 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     sl_heap_pop(sl_end, sl_slot, &n_sact);
                 }
                 if (home_pk[vi] >= 0) continue;           // register-homed: no slot
-                uint32_t slot = (!no_reuse && n_free > 0) ? freelist[--n_free]
-                                                          : (uint32_t)next_slot++;
-                if (last_use[vi] > fp) {
-                    sl_heap_push(sl_end, sl_slot, &n_sact, last_use[vi], slot);
-                } else if (!no_reuse) {
-                    freelist[n_free++] = slot;
+                // Skip spill slots for dead 0-use non-entry block args (e.g. widened IVs)
+                // and dead 0-use call results so x64 drops dead stores to them completely.
+                if (last_use[vi] <= fp) {
+                    MLIR_OpHandle dop = MLIR_GetValueDefiningOp(ctx, handle[vi]);
+                    if ((def_blk[vi] > 0 && dop == MLIR_INVALID_HANDLE) ||
+                        (dop != MLIR_INVALID_HANDLE &&
+                         (MLIR_GetOpType(ctx, dop) == OP_TYPE_LLVM_CALL ||
+                          MLIR_GetOpType(ctx, dop) == OP_TYPE_FUNC_CALL)))
+                        continue;
+                }
+                uint32_t slot;
+                if (coal_slot && coal_slot[vi] >= 0) {
+                    slot = (uint32_t)coal_slot[vi];
+                } else {
+                    slot = (!no_reuse && n_free > 0) ? freelist[--n_free]
+                                                     : (uint32_t)next_slot++;
+                    if (last_use[vi] > fp) {
+                        sl_heap_push(sl_end, sl_slot, &n_sact, last_use[vi], slot);
+                    } else if (!no_reuse) {
+                        freelist[n_free++] = slot;
+                    }
                 }
                 if (sm_d) {
                     uintptr_t idx = (uintptr_t)handle[vi] - min_vh;
@@ -1467,8 +2621,10 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     sm_put(sm, handle[vi], (int32_t)slot);
                 }
             }
+            if (coal_slot) free(coal_slot);
         }
     }
+    #undef RA_VMAP_GET
     if (env->spill_stats) {
         for (uint32_t vi = 0; vi < nv; vi++) {
             if (home_pk[vi] >= 0) continue;
