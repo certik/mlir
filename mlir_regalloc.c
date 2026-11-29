@@ -2021,9 +2021,11 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     if (!RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &vd)) continue;
                     int8_t pkd = home_pk[vd];
                     if (last_use[vd] <= first_pos[vd]) continue;
-                    // Only rescue spilled block args on high-fanin dispatch latches (>= 4 preds,
-                    // e.g. sqlite3VdbeExec's loop latch) so small 2-pred loops aren't perturbed.
-                    if (pkd < 0 && pred_off[db + 1] - pred_off[db] < 4u) continue;
+                    // Rescue spilled block args on high-fanin dispatch latches (>= 4 preds),
+                    // or on low-fanin headers in dispatch loops (e.g. luaV_execute ^bb18 `trap`)
+                    // that feed >= 8 outgoing dispatch-latch copies (verified below via votes >= 16).
+                    bool high_vote_rescue = (pkd < 0 && is_dispatch_loop && pred_off[db + 1] - pred_off[db] < 4u);
+                    if (pkd < 0 && pred_off[db + 1] - pred_off[db] < 4u && !high_vote_rescue) continue;
 
                     uint32_t votes[RA_MAXPOOL];
                     memset(votes, 0, (size_t)T->npool * sizeof(uint32_t));
@@ -2064,10 +2066,13 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     // Build `v_blks` for `vd` only if some candidate strictly beats `pkd`
                     // (for spilled `vd`, candidate must beat `spill_votes` so we never force
                     // mostly-spilled edges to load into a register only to re-spill).
+                    bool allow_cs_vd = is_dispatch_loop && T->call_save_mask && !env->linear_crosses &&
+                                       (weight[vd] > call_cross_w[vd] / 16ull);
                     uint32_t cur_v = (pkd >= 0) ? votes[pkd] : spill_votes;
+                    if (high_vote_rescue && cur_v < 15u) cur_v = 15u;
                     bool has_better = false;
                     for (int pk = 0; pk < T->npool; pk++) {
-                        if (pk != pkd && votes[pk] > cur_v && !(crosses[vd] && pk < T->ncaller)) {
+                        if (pk != pkd && votes[pk] > cur_v && !(crosses[vd] && pk < T->ncaller && !allow_cs_vd)) {
                             has_better = true; break;
                         }
                     }
@@ -2088,7 +2093,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     uint32_t best_v = cur_v;
                     for (int pk = 0; pk < T->npool; pk++) {
                         if (pk == pkd || votes[pk] <= best_v) continue;
-                        if (crosses[vd] && pk < T->ncaller) continue;
+                        if (crosses[vd] && pk < T->ncaller && !allow_cs_vd) continue;
                         bool ok = true;
                         for (int32_t ui = reg_head[pk]; ui >= 0 && ok; ui = val_next[ui]) {
                             uint32_t u = (uint32_t)ui;
