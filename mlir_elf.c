@@ -33,7 +33,23 @@ void obj_add_reloc(ObjFunc *f, uint32_t off, uint32_t pcrel_from,
     r->pcrel_from = pcrel_from;
     r->sym_len = 0;
     r->to_data = to_data;
+    r->is_abs64 = false;
     r->sym = sym;
+    r->addend = addend;
+}
+
+void obj_add_reloc_abs64(ObjFunc *f, uint32_t off, int64_t addend) {
+    if (f->n_relocs == f->c_relocs) {
+        f->c_relocs = f->c_relocs ? f->c_relocs * 2 : 4;
+        f->relocs = (ObjReloc *)realloc(f->relocs, f->c_relocs * sizeof(ObjReloc));
+    }
+    ObjReloc *r = &f->relocs[f->n_relocs++];
+    r->off = off;
+    r->pcrel_from = 0;
+    r->sym_len = 0;
+    r->to_data = false;
+    r->is_abs64 = true;
+    r->sym = NULL;
     r->addend = addend;
 }
 
@@ -136,6 +152,8 @@ bool mlir_obj_to_elf(ObjModule *m, uint8_t **out_data, size_t *out_size) {
     for (size_t k = 0; k < n; k++) {
         size_t fi = order[k];
         ObjFunc *f = &m->funcs[fi];
+        size_t falign = (f->code.len >= 4096) ? 64u : 16u;
+        cursor = align_up_sz((size_t)cursor, falign);
         f->va = ELF_BASE_VADDR + cursor;
         cursor += f->code.len;
         size_t nl = strlen(f->name);
@@ -151,6 +169,12 @@ bool mlir_obj_to_elf(ObjModule *m, uint8_t **out_data, size_t *out_size) {
         ObjFunc *f = &m->funcs[i];
         for (size_t r = 0; r < f->n_relocs; r++) {
             ObjReloc *rl = &f->relocs[r];
+            if (rl->is_abs64) {
+                uint64_t val = f->va + (uint64_t)rl->addend;
+                uint8_t *p = f->code.data + rl->off;
+                memcpy(p, &val, 8);
+                continue;
+            }
             uint64_t target_va;
             if (rl->to_data) {
                 target_va = data_va + (uint64_t)rl->addend;
@@ -220,9 +244,11 @@ bool mlir_obj_to_elf(ObjModule *m, uint8_t **out_data, size_t *out_size) {
     buf_le64(&img, total);        // p_memsz
     buf_le64(&img, ELF_PAGE);     // p_align
 
-    // Code, in layout order.
+    // Code, in layout order (16-byte aligned so function entries & internal 16B
+    // loop alignments land on true 16-byte virtual-address boundaries).
     for (size_t k = 0; k < n; k++) {
         ObjFunc *f = &m->funcs[order[k]];
+        buf_pad_to(&img, (size_t)(f->va - ELF_BASE_VADDR));
         buf_append(&img, f->code.data, f->code.len);
     }
     // Pad to data, then the initialized prefix of the data blob.
