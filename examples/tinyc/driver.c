@@ -22,6 +22,7 @@
 #include "mlir_llvm_load_cse.h"
 #include "mlir_llvm_arith_gvn.h"
 #include "mlir_llvm_dce.h"
+#include "mlir_llvm_opt.h"
 #include "mlir_llvm_to_wasmssa.h"
 #include "mlir_wasmssa_to_wasmstack.h"
 #include "mlir_wasm_to_wat.h"
@@ -1121,6 +1122,7 @@ static int tinyc_main(void) {
     // wasm->macho path. "llvm" routes the `llvm` dialect directly through
     // the unified llvm -> aarch64 -> macho backend.
     bool macho_backend_llvm = false;
+    int opt_level = 0;
     bool host_varargs = false;
     // `--lowering=upstream` switches the four lowering / translation calls
     // below to the *Upstream variants (which run upstream MLIR's pass
@@ -1304,6 +1306,10 @@ static int tinyc_main(void) {
         }
         else if (strcmp(argv[i], "--macho-backend=wasm") == 0) { macho_backend_llvm = false; }
         else if (strcmp(argv[i], "--macho-backend=llvm") == 0) { macho_backend_llvm = true; }
+        else if (strcmp(argv[i], "-O0") == 0) { opt_level = 0; }
+        else if (strcmp(argv[i], "-O1") == 0 || strcmp(argv[i], "-O") == 0) { opt_level = 1; }
+        else if (strcmp(argv[i], "-O2") == 0) { opt_level = 2; }
+        else if (strcmp(argv[i], "-O3") == 0) { opt_level = 3; }
         else if (strncmp(argv[i], "--wasm-runtime-obj=", 19) == 0) {
             wasm_runtime_objs[n_wasm_runtime_objs++] = argv[i] + 19;
         }
@@ -1814,6 +1820,7 @@ static int tinyc_main(void) {
     // redundant SSA construction + edge-copy overhead.
     uint64_t t_m2r = ts_now();
     bool skip_m2r_x64 = (emit_x64 || emit_elf) &&
+                        opt_level == 0 &&
                         !getenv("TINYC_X64_GLOBAL_RA") &&
                         !getenv("TINYC_FORCE_MEM2REG");
     if (!skip_m2r_x64 && !getenv("TINYC_NO_MEM2REG"))
@@ -1832,6 +1839,39 @@ static int tinyc_main(void) {
             return 1;
         }
         ts_add(TS_LOWER, t_lo);
+        bool run_native_opts = opt_level >= 1 &&
+#ifdef TINYC_HAS_UPSTREAM
+            !use_upstream;
+#else
+            true;
+#endif
+        if (run_native_opts) {
+            mlir_llvm_constfold(ctx, module);
+            mlir_llvm_simplify_cfg(ctx, module);
+            if (opt_level >= 2) {
+                mlir_llvm_dce(ctx, module);
+                mlir_llvm_tre(ctx, module);
+                mlir_llvm_ipcp(ctx, module);
+                mlir_llvm_constfold(ctx, module);
+                mlir_llvm_simplify_cfg(ctx, module);
+                mlir_llvm_dce(ctx, module);
+                mlir_llvm_arith_gvn(ctx, module);
+                mlir_llvm_licm(ctx, module);
+                mlir_llvm_constfold(ctx, module);
+                mlir_llvm_simplify_cfg(ctx, module);
+            }
+            uint64_t t_lcse = ts_now();
+            mlir_llvm_load_cse(ctx, module);
+            ts_add(TS_LOAD_CSE, t_lcse);
+            uint64_t t_gvn = ts_now();
+            mlir_llvm_arith_gvn(ctx, module);
+            ts_add(TS_ARITH_GVN, t_gvn);
+            mlir_llvm_constfold(ctx, module);
+            uint64_t t_dce = ts_now();
+            mlir_llvm_dce(ctx, module);
+            mlir_llvm_licm(ctx, module);
+            ts_add(TS_DCE, t_dce);
+        }
         if (getenv("TINYC_DUMP_LOWERED")) {
             string s = MLIR_PrintOperationGeneric(ctx, module);
             println(str_lit("{}"), s);
