@@ -1,4 +1,4 @@
-// LLVM-dialect optimization passes for -O1/-O2 (LICM, TRE, simplify-CFG, constfold, IPCP).
+// LLVM-dialect optimization passes for -O1/-O2 (LICM, etc.).
 #pragma once
 
 #include "mlir_api.h"
@@ -12,6 +12,9 @@ extern "C" {
 // outside a natural loop into the loop's unique unconditional preheader.
 void mlir_llvm_licm(MLIR_Context *ctx, MLIR_OpHandle module);
 
+// Small-function inliner on flat `llvm`-dialect CFGs.
+void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module);
+
 // Tail-recursion elimination (direct + accumulator ADD/MUL) on flat `llvm` CFGs.
 void mlir_llvm_tre(MLIR_Context *ctx, MLIR_OpHandle module);
 
@@ -20,6 +23,9 @@ void mlir_llvm_simplify_cfg(MLIR_Context *ctx, MLIR_OpHandle module);
 
 // Constant folding, algebraic identities, and constant-condition branch folding.
 void mlir_llvm_constfold(MLIR_Context *ctx, MLIR_OpHandle module);
+
+// Exact-trip-count loop unroller (complete unroll <= 8, 4x unroll for trip % 4 == 0).
+void mlir_llvm_unroll(MLIR_Context *ctx, MLIR_OpHandle module);
 
 // Interprocedural constant & signed-range propagation for internal (static) functions.
 void mlir_llvm_ipcp(MLIR_Context *ctx, MLIR_OpHandle module);
