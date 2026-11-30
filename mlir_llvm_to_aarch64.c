@@ -28,6 +28,7 @@
 
 #include "mlir_llvm_to_aarch64.h"
 #include "mlir_llvm_type_layout.h"
+#include "mlir_llvm_opt.h"
 #include "mlir_regalloc.h"
 
 // ---------------------------------------------------------------------------
@@ -270,6 +271,41 @@ static void emit_str_x_off(MLIR_Context *ctx, MLIR_BlockHandle blk,
         emit_mov_imm32(ctx, blk, 17, byte_off);
         emit_ldst_x_reg(ctx, blk, OP_TYPE_AARCH64_STR_X_REG, rt, base, 17);
     }
+}
+// Paired callee-save. off is a multiple of 8 in [-512, 504].
+static void emit_stp_x(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                       uint8_t rt, uint8_t rt2, uint8_t rn, uint32_t off) {
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_STP_X,
+             a64_pack(rt, rn, rt2, 0, 0, false, false, off));
+}
+static void emit_ldp_x(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                       uint8_t rt, uint8_t rt2, uint8_t rn, uint32_t off) {
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_LDP_X,
+             a64_pack(rt, rn, rt2, 0, 0, false, false, off));
+}
+// Writeback pair. `pre` selects stp [rn, #off]! versus ldp [rn], #off.
+// `off` is a signed byte offset, a multiple of 8, in [-512, 504].
+static void emit_pair_wb(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                         uint8_t rt, uint8_t rt2, uint8_t rn, int32_t off, bool pre) {
+    emit_i64(ctx, blk, pre ? OP_TYPE_AARCH64_STP_X : OP_TYPE_AARCH64_LDP_X,
+             a64_pack(rt, rn, rt2, 0, 0, false, true, (uint32_t)off));
+}
+static void emit_str_x_pre(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                           uint8_t rt, uint8_t rn, int32_t off) {
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_STR_X_PRE,
+             a64_pack(rt, rn, 0, 0, 0, false, false, (uint32_t)off));
+}
+static void emit_ldr_x_post(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                            uint8_t rt, uint8_t rn, int32_t off) {
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_LDR_X_POST,
+             a64_pack(rt, rn, 0, 0, 0, false, false, (uint32_t)off));
+}
+// ldr/str Rt, [Xn, Rm, LSL|SXTW #shift]. size is 1, 2, 4, or 8.
+static void emit_ldst_regoff(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                             uint8_t rt, uint8_t rn, uint8_t rm,
+                             unsigned size, unsigned shift, bool sxtw, bool store) {
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_LDST_REGOFF,
+             a64_pack(rt, rn, rm, sxtw ? 1u : 0u, shift, false, store, (uint32_t)size));
 }
 static void emit_add_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
                          uint8_t rd, uint8_t rn, uint16_t imm12, bool sf) {
@@ -824,7 +860,16 @@ typedef struct {
                                    // load/store folds to a single `ldr/str [x27,
                                    // #off]` (x27 = reserved globals-cluster base).
                                    // The addressof is in skip/memspine. NULL=none.
+    SlotMap          *addrfuse;    // load/store pointer that is a single-use
+                                   // llvm.gep folded into an immediate or
+                                   // scaled-register addressing mode. The gep
+                                   // result is in skip/memspine. NULL = none.
     bool              ok;
+    // Byte offset of a 32-byte scratch area used by the fdot2 lowering to
+    // park pointer/accumulator operands before clobbering x9/x10/x11.
+    // `has_fdot` distinguishes a legitimate offset of 0 from "no intrinsic".
+    uint32_t          dot_scratch;
+    bool              has_fdot;
 } LowerCtx;
 
 // mov xd, xn  (orr xd, xzr, xn). 64-bit; safe for our full-register slot model.
@@ -1213,6 +1258,452 @@ static bool emit_store_wasm_mem_pages(LowerCtx *L, MLIR_BlockHandle blk, uint8_t
     emit_adrp_data(ctx, blk, base, tgt, pages_off);
     emit_add_data_lo(ctx, blk, base, base, tgt, pages_off);
     emit_ldst_x(ctx, blk, OP_TYPE_AARCH64_STR_W, val_rd, base, 0);
+    return true;
+}
+
+// aarch64.vop kinds. Must match the encoder in mlir_aarch64_asm.c.
+#define VOP_FMADD 0u
+#define VOP_LDR_D 1u
+#define VOP_LDR_Q 3u
+#define VOP_FMLA  4u
+#define VOP_INS   5u
+#define VOP_FADDP 6u
+#define VOP_MOVI  7u
+#define VOP_DUP   9u
+#define VOP_ADD12 10u  // add Xd, Xn, #imm12, lsl #12
+#define VOP_LDR_D_POST 11u  // ldr Dt, [Xn], #simm9
+
+static void emit_vop(MLIR_Context *ctx, MLIR_BlockHandle blk, unsigned kind,
+                     uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, uint32_t imm) {
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_VOP,
+             a64_pack(rd, rn, rm, ra, kind, false, false, imm));
+}
+
+// Add `n` bytes to Xd. n == 0 is a no-op. Uses x11 only when n is not an
+// imm12 or a shifted-imm12.
+static void emit_add_bytes(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                           uint8_t rd, int64_t n) {
+    if (n <= 0) return;
+    if (n <= 4095) {
+        emit_add_imm(ctx, blk, rd, rd, (uint16_t)n, true);
+        return;
+    }
+    if ((n & 4095) == 0 && (n >> 12) <= 4095) {
+        emit_vop(ctx, blk, VOP_ADD12, rd, rd, 0, 0, (uint32_t)(n >> 12));
+        return;
+    }
+    emit_load_imm(ctx, blk, 11, (uint64_t)n, true);
+    emit_3reg(ctx, blk, OP_TYPE_AARCH64_ADD_REG, rd, rd, 11, true);
+}
+
+// One fmla of the next two f64 elements. x9 = ptrA, x10 = ptrB.
+// sa/sb are byte strides. acc is the destination V register (v.2d), and
+// must not be v4/v5/v16 (those are temps). d6 is reserved for the init acc.
+static void emit_fdot_pair(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                           int64_t sa, int64_t sb, uint8_t acc) {
+    if (sa == 8) {
+        emit_vop(ctx, blk, VOP_LDR_Q, 4, 9, 0, 0, 0);
+        emit_add_imm(ctx, blk, 9, 9, 16, true);
+    } else if (sa == 0) {
+        emit_vop(ctx, blk, VOP_LDR_D, 4, 9, 0, 0, 0);
+        emit_vop(ctx, blk, VOP_DUP, 4, 4, 0, 0, 0);
+    } else {
+        emit_vop(ctx, blk, VOP_LDR_D, 4, 9, 0, 0, 0);
+        emit_add_bytes(ctx, blk, 9, sa);
+        emit_vop(ctx, blk, VOP_LDR_D, 16, 9, 0, 0, 0);
+        emit_add_bytes(ctx, blk, 9, sa);
+        emit_vop(ctx, blk, VOP_INS, 4, 16, 0, 0, 0);
+    }
+    if (sb == 0) {
+        emit_vop(ctx, blk, VOP_LDR_D, 5, 10, 0, 0, 0);
+        emit_vop(ctx, blk, VOP_DUP, 5, 5, 0, 0, 0);
+    } else if ((sb & 7) == 0 && sb <= 32760) {
+        emit_vop(ctx, blk, VOP_LDR_D, 5, 10, 0, 0, 0);
+        emit_vop(ctx, blk, VOP_LDR_D, 16, 10, 0, 0, (uint32_t)sb);
+        emit_vop(ctx, blk, VOP_INS, 5, 16, 0, 0, 0);
+        emit_add_bytes(ctx, blk, 10, sb * 2);
+    } else {
+        emit_vop(ctx, blk, VOP_LDR_D, 5, 10, 0, 0, 0);
+        emit_add_bytes(ctx, blk, 10, sb);
+        emit_vop(ctx, blk, VOP_LDR_D, 16, 10, 0, 0, 0);
+        emit_add_bytes(ctx, blk, 10, sb);
+        emit_vop(ctx, blk, VOP_INS, 5, 16, 0, 0, 0);
+    }
+    emit_vop(ctx, blk, VOP_FMLA, acc, 4, 5, 0, 0);
+}
+
+// One scalar f64 step. x9/x10 are the pointers. td/ts are temp D regs,
+// acc is the scalar accumulator (fmadd Dd, Dtd, Dts, Dacc).
+static void emit_fdot_scalar_into(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                                  int64_t sa, int64_t sb,
+                                  uint8_t td, uint8_t ts, uint8_t acc) {
+    if (sa == 8) emit_vop(ctx, blk, VOP_LDR_D_POST, td, 9, 0, 0, 8);
+    else {
+        emit_vop(ctx, blk, VOP_LDR_D, td, 9, 0, 0, 0);
+        emit_add_bytes(ctx, blk, 9, sa);
+    }
+    emit_vop(ctx, blk, VOP_LDR_D, ts, 10, 0, 0, 0);
+    emit_add_bytes(ctx, blk, 10, sb);
+    emit_vop(ctx, blk, VOP_FMADD, acc, td, ts, acc, 0);
+}
+
+static void emit_fdot_scalar(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                             int64_t sa, int64_t sb) {
+    // Vector-path tail: temps d4/d5, accumulator d7 (v0-v3 stay intact).
+    emit_fdot_scalar_into(ctx, blk, sa, sb, 4, 5, 7);
+}
+
+// Strided dot product (A contiguous, B stride >= 16). Four independent
+// scalar FMADD chains so the accumulator latency is hidden; each B stream
+// lives in its own pointer so the strided loads don't serialize. x12-x15
+// are borrowed from the allocatable pool and restored. x9=ptrA, x10=ptrB
+// and d6=init are already set up by the caller.
+static void emit_fdot_strided(LowerCtx *L, MLIR_ValueHandle res,
+                              int64_t sb, int64_t trip) {
+    MLIR_Context *ctx = L->ctx;
+    uint32_t scr = L->dot_scratch;
+    emit_str_x_off(ctx, L->cur, 12, 31, scr);
+    emit_str_x_off(ctx, L->cur, 13, 31, scr + 8);
+    emit_str_x_off(ctx, L->cur, 14, 31, scr + 16);
+    emit_str_x_off(ctx, L->cur, 15, 31, scr + 24);
+    emit_mov_reg(ctx, L->cur, 12, 10);
+    emit_add_bytes(ctx, L->cur, 12, sb);
+    emit_mov_reg(ctx, L->cur, 13, 10);
+    emit_add_bytes(ctx, L->cur, 13, sb * 2);
+    emit_mov_reg(ctx, L->cur, 14, 10);
+    emit_add_bytes(ctx, L->cur, 14, sb * 3);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 2, 31);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 3, 31);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 4, 31);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 5, 31);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 7, 31);
+
+    int64_t n4 = trip / 4;
+    int rem = (int)(trip - n4 * 4);
+    int64_t step = sb * 4;
+    MLIR_BlockHandle done = new_block(L);
+    MLIR_BlockHandle tailb = rem ? new_block(L) : done;
+    if (n4 > 0) {
+        MLIR_BlockHandle loopb = new_block(L);
+        uint8_t ptrs[4];
+        uint8_t accs[4];
+        int i;
+        ptrs[0] = 10; ptrs[1] = 12; ptrs[2] = 13; ptrs[3] = 14;
+        accs[0] = 2;  accs[1] = 3;  accs[2] = 4;  accs[3] = 5;
+        emit_load_imm(ctx, L->cur, 17, (uint64_t)n4, true);
+        emit_b(ctx, L->cur, loopb);
+        for (i = 0; i < 4; i++) {
+            emit_vop(ctx, loopb, VOP_LDR_D_POST, 0, 9, 0, 0, 8);
+            emit_vop(ctx, loopb, VOP_LDR_D, 1, ptrs[i], 0, 0, 0);
+            emit_add_bytes(ctx, loopb, ptrs[i], step);
+            emit_vop(ctx, loopb, VOP_FMADD, accs[i], 0, 1, accs[i], 0);
+        }
+        emit_sub_imm(ctx, loopb, 17, 17, 1, true);
+        emit_cbnz(ctx, loopb, 17, true, loopb);
+        emit_b(ctx, loopb, tailb);
+    } else {
+        emit_b(ctx, L->cur, tailb);
+    }
+    if (rem) {
+        int i;
+        for (i = 0; i < rem; i++)
+            emit_fdot_scalar_into(ctx, tailb, 8, sb, 0, 1, 7);
+        emit_b(ctx, tailb, done);
+    }
+    L->cur = done;
+    emit_fp_binop(ctx, done, "fadd", 64, 2, 2, 3);
+    emit_fp_binop(ctx, done, "fadd", 64, 2, 2, 4);
+    emit_fp_binop(ctx, done, "fadd", 64, 2, 2, 5);
+    emit_fp_binop(ctx, done, "fadd", 64, 2, 2, 7);
+    emit_fp_binop(ctx, done, "fadd", 64, 2, 2, 6);
+    emit_ldr_x_off(ctx, done, 12, 31, scr);
+    emit_ldr_x_off(ctx, done, 13, 31, scr + 8);
+    emit_ldr_x_off(ctx, done, 14, 31, scr + 16);
+    emit_ldr_x_off(ctx, done, 15, 31, scr + 24);
+    {
+        uint8_t rd = def_val(L, res, 9);
+        emit_fmov_gp_v(ctx, done, false, true, rd, 2);
+        fin_val(L, res, rd);
+    }
+}
+
+// Lower tinyc.aarch64.fdot2(ptrA, ptrB, strideA, strideB, trip, acc) -> f64.
+// Strides and trip are constants. The loop uses only the reserved scratches
+// x9/x10/x11/x17 and caller-saved V registers v0-v7, so it does not clobber
+// a value the linear scan homed in the allocatable GP pool.
+static void emit_fdot2(LowerCtx *L, MLIR_OpHandle op) {
+    MLIR_Context *ctx = L->ctx;
+    if (MLIR_GetOpNumOperands(ctx, op) != 6 || MLIR_GetOpNumResults(ctx, op) != 1) {
+        LFAIL("llvm->aarch64: fdot2 arity\n");
+    }
+    if (!L->has_fdot) {
+        LFAIL("llvm->aarch64: fdot2 without scratch frame\n");
+    }
+    int64_t sa = 0, sb = 0, trip = 0;
+    uint8_t a64 = 0, b64 = 0, t64 = 0;
+    if (!L->cm || !cm_get(L->cm, MLIR_GetOpOperand(ctx, op, 2), &sa, &a64) ||
+        !cm_get(L->cm, MLIR_GetOpOperand(ctx, op, 3), &sb, &b64) ||
+        !cm_get(L->cm, MLIR_GetOpOperand(ctx, op, 4), &trip, &t64)) {
+        LFAIL("llvm->aarch64: fdot2 stride/trip are not constants\n");
+    }
+    if (sa < 0 || sb < 0 || trip < 0 || (sa & 7) || (sb & 7) || trip > 1000000000ll) {
+        LFAIL("llvm->aarch64: fdot2 bad stride/trip\n");
+    }
+    MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
+    uint32_t scr = L->dot_scratch;
+    // Park the three runtime operands, then reload into fixed scratches.
+    // use_val may itself write x9, so nothing live sits there yet.
+    {
+        uint8_t r = use_val(L, MLIR_GetOpOperand(ctx, op, 0), 9);
+        if (!L->ok) return;
+        emit_str_x_off(ctx, L->cur, r, 31, scr);
+        r = use_val(L, MLIR_GetOpOperand(ctx, op, 1), 9);
+        if (!L->ok) return;
+        emit_str_x_off(ctx, L->cur, r, 31, scr + 8);
+        r = use_val(L, MLIR_GetOpOperand(ctx, op, 5), 9);
+        if (!L->ok) return;
+        emit_str_x_off(ctx, L->cur, r, 31, scr + 16);
+    }
+    emit_ldr_x_off(ctx, L->cur, 9, 31, scr);
+    emit_ldr_x_off(ctx, L->cur, 10, 31, scr + 8);
+    emit_ldr_x_off(ctx, L->cur, 11, 31, scr + 16);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 6, 11);          // d6 = acc init
+    // Strided B (matmul): four scalar FMADD streams beat a 2-wide fmla that
+    // still has to gather B. Contiguous B stays on the fmla path below.
+    if (sa == 8 && sb >= 16 && (sb % 8) == 0 &&
+        sb <= (INT64_C(0x7fffffffffffffff) / 4)) {
+        emit_fdot_strided(L, res, sb, trip);
+        return;
+    }
+    emit_vop(ctx, L->cur, VOP_MOVI, 0, 0, 0, 0, 0);
+    emit_vop(ctx, L->cur, VOP_MOVI, 1, 0, 0, 0, 0);
+    emit_vop(ctx, L->cur, VOP_MOVI, 2, 0, 0, 0, 0);
+    emit_vop(ctx, L->cur, VOP_MOVI, 3, 0, 0, 0, 0);
+    emit_fmov_gp_v(ctx, L->cur, true, true, 7, 31);          // d7 = 0 (scalar tail)
+
+    // 8-wide chunks (four independent v.2d accumulators) hide FMUL latency.
+    // The leftover 0..7 elements are a few scalar/pair steps into v0/d7.
+    int64_t n8 = trip / 8;
+    int rem = (int)(trip - n8 * 8);
+
+    MLIR_BlockHandle done = new_block(L);
+    MLIR_BlockHandle tailb = rem ? new_block(L) : done;
+
+    if (n8 > 0) {
+        MLIR_BlockHandle loopb = new_block(L);
+        emit_load_imm(ctx, L->cur, 17, (uint64_t)n8, true);
+        emit_b(ctx, L->cur, loopb);
+        emit_fdot_pair(ctx, loopb, sa, sb, 0);
+        emit_fdot_pair(ctx, loopb, sa, sb, 1);
+        emit_fdot_pair(ctx, loopb, sa, sb, 2);
+        emit_fdot_pair(ctx, loopb, sa, sb, 3);
+        emit_sub_imm(ctx, loopb, 17, 17, 1, true);
+        emit_cbnz(ctx, loopb, 17, true, loopb);
+        emit_b(ctx, loopb, tailb);
+    } else {
+        emit_b(ctx, L->cur, tailb);
+    }
+    if (rem) {
+        int pairs = rem / 2;
+        int sc = rem & 1;
+        int p;
+        for (p = 0; p < pairs; p++)
+            emit_fdot_pair(ctx, tailb, sa, sb, 0);
+        for (p = 0; p < sc; p++)
+            emit_fdot_scalar(ctx, tailb, sa, sb);
+        emit_b(ctx, tailb, done);
+    }
+    L->cur = done;
+    emit_vop(ctx, done, VOP_FADDP, 0, 0, 0, 0, 0);
+    emit_vop(ctx, done, VOP_FADDP, 1, 1, 0, 0, 0);
+    emit_vop(ctx, done, VOP_FADDP, 2, 2, 0, 0, 0);
+    emit_vop(ctx, done, VOP_FADDP, 3, 3, 0, 0, 0);
+    emit_fp_binop(ctx, done, "fadd", 64, 0, 0, 1);
+    emit_fp_binop(ctx, done, "fadd", 64, 0, 0, 2);
+    emit_fp_binop(ctx, done, "fadd", 64, 0, 0, 3);
+    emit_fp_binop(ctx, done, "fadd", 64, 0, 0, 7);
+    emit_fp_binop(ctx, done, "fadd", 64, 0, 0, 6);
+    uint8_t rd = def_val(L, res, 9);
+    emit_fmov_gp_v(ctx, done, false, true, rd, 0);
+    fin_val(L, res, rd);
+}
+
+static bool is_fdot2(MLIR_Context *ctx, MLIR_OpHandle op) {
+    if (MLIR_GetOpType(ctx, op) != OP_TYPE_LLVM_CALL_INTRINSIC) return false;
+    string nm = MLIR_GetCallee(ctx, op);
+    return nm.size == 19 && memcmp(nm.str, "tinyc.aarch64.fdot2", 19) == 0;
+}
+
+static bool region_has_fdot(MLIR_Context *ctx, MLIR_RegionHandle reg) {
+    size_t nb = MLIR_GetRegionNumBlocks(ctx, reg);
+    for (size_t b = 0; b < nb; b++) {
+        MLIR_BlockHandle blk = MLIR_GetRegionBlock(ctx, reg, b);
+        size_t n = MLIR_GetBlockNumOps(ctx, blk);
+        for (size_t i = 0; i < n; i++)
+            if (is_fdot2(ctx, MLIR_GetBlockOp(ctx, blk, i))) return true;
+    }
+    return false;
+}
+
+// Fold a single-use llvm.gep used as a load/store pointer into one addressing
+// mode. On success *idx is MLIR_INVALID_HANDLE for an immediate displacement
+// (*imm bytes, aligned, scaled imm12) and a real value for
+// `base + idx * stride [+ imm]`. *sxtw is true when the index is 32-bit
+// (the addressing mode sign-extends it). *shift is 0 or log2(stride), and is
+// only non-zero when it equals log2(sz). A non-zero *imm next to a dynamic
+// index is applied with one add/sub-immediate into a scratch before the
+// scaled access. Returns false when the gep does not fit; the caller then
+// emits the address arithmetically.
+static bool addrfuse_match(MLIR_Context *ctx, MLIR_ValueHandle ptr, unsigned sz,
+                           MLIR_ValueHandle *base, MLIR_ValueHandle *idx,
+                           int64_t *imm, unsigned *shift, bool *sxtw) {
+    *idx = MLIR_INVALID_HANDLE;
+    *imm = 0;
+    *shift = 0;
+    *sxtw = false;
+    if (sz != 1 && sz != 2 && sz != 4 && sz != 8) return false;
+    MLIR_OpHandle gop = MLIR_GetValueDefiningOp(ctx, ptr);
+    if (!gop || MLIR_GetOpType(ctx, gop) != OP_TYPE_LLVM_GEP) return false;
+    if (MLIR_GetOpNumOperands(ctx, gop) < 1 || MLIR_GetOpNumResults(ctx, gop) != 1)
+        return false;
+    MLIR_AttributeHandle eta = MLIR_GetOpAttr(ctx, gop, MLIR_KEY_ELEM_TYPE);
+    MLIR_AttributeHandle ria = MLIR_GetOpAttr(ctx, gop, MLIR_KEY_RAW_CONSTANT_INDICES);
+    if (eta == MLIR_INVALID_HANDLE || ria == MLIR_INVALID_HANDLE) return false;
+    if (MLIR_GetAttributeDenseSize(ctx, ria) > 64) return false;
+    MLIR_TypeHandle elem_ty = MLIR_GetAttributeTypeValue(ctx, eta);
+    int32_t cidx[64];
+    size_t n_idx = parse_i32_array(ctx, ria, cidx, 64);
+    if (n_idx == 0) return false;
+    *base = MLIR_GetOpOperand(ctx, gop, 0);
+    int64_t byte_const = 0;
+    unsigned n_dyn = 0;
+    unsigned dyn_stride = 0;
+    size_t op_idx = 1;
+    MLIR_TypeHandle cur_ty = elem_ty;
+    for (size_t i = 0; i < n_idx; i++) {
+        bool is_dyn = (cidx[i] == (int32_t)0x80000000);
+        unsigned stride;
+        if (i == 0) {
+            stride = a64_type_size(ctx, elem_ty);
+        } else if (MLIR_GetTypeKind(ctx, cur_ty) == MLIR_TYPE_KIND_LLVM_STRUCT) {
+            if (is_dyn || cidx[i] < 0) return false;
+            unsigned foff = a64_struct_field_offset(ctx, cur_ty, (size_t)cidx[i]);
+            cur_ty = MLIR_GetTypeLLVMStructField(ctx, cur_ty, (size_t)cidx[i]);
+            byte_const += (int64_t)foff;
+            continue;
+        } else if (MLIR_GetTypeKind(ctx, cur_ty) == MLIR_TYPE_KIND_LLVM_ARRAY) {
+            MLIR_TypeHandle et = MLIR_GetTypeElement(ctx, cur_ty);
+            stride = a64_type_size(ctx, et);
+            cur_ty = et;
+        } else {
+            return false;
+        }
+        if (stride == 0) continue;
+        if (is_dyn) {
+            if (op_idx >= MLIR_GetOpNumOperands(ctx, gop)) return false;
+            if (n_dyn >= 1) return false;
+            *idx = MLIR_GetOpOperand(ctx, gop, op_idx++);
+            dyn_stride = stride;
+            n_dyn++;
+        } else if (cidx[i] != 0) {
+            int64_t cst = cidx[i];
+            if (cst > 4095 || cst < -4095) return false;
+            byte_const += cst * (int64_t)stride;
+        }
+    }
+    if (n_dyn == 0) {
+        if (byte_const < 0) return false;
+        if ((byte_const % (int64_t)sz) != 0) return false;
+        if ((uint64_t)byte_const / sz > 4095u) return false;
+        *imm = byte_const;
+        return true;
+    }
+    if (dyn_stride == 0 || (dyn_stride & (dyn_stride - 1u)) != 0) return false;
+    unsigned sh = 0;
+    while (sh < 32 && (1u << sh) != dyn_stride) sh++;
+    if (sh >= 32) return false;
+    unsigned lsh = sz == 8 ? 3u : sz == 4 ? 2u : sz == 2 ? 1u : 0u;
+    if (sh != 0 && sh != lsh) return false;
+    unsigned iw = a64_type_size(ctx, MLIR_GetValueType(ctx, *idx));
+    if (iw != 4 && iw != 8) return false;
+    if (byte_const > 4095 || byte_const < -4095) return false;
+    *shift = sh;
+    *sxtw = (iw == 4);
+    *imm = byte_const;
+    return true;
+}
+
+// Materialise `v` into its home register, or into a scratch that is not one of
+// the registers already holding a sibling operand. A spilled reload must not
+// land on a register that still has to be read by this same instruction.
+static uint8_t use_avoiding(LowerCtx *L, MLIR_ValueHandle v,
+                            const uint8_t *taken, int ntaken, bool zr) {
+    int32_t reg;
+    if (L->rm && sm_get(L->rm, v, &reg)) return (uint8_t)reg;
+    if (zr && operand_is_zero(L, v)) return 31;
+    uint8_t cands[4];
+    cands[0] = 9; cands[1] = 10; cands[2] = 11; cands[3] = 16;
+    for (int i = 0; i < 4; i++) {
+        bool bad = false;
+        for (int j = 0; j < ntaken; j++) if (cands[i] == taken[j]) bad = true;
+        if (!bad) return use_val(L, v, cands[i]);
+    }
+    return use_val(L, v, 17);
+}
+
+// Emit the folded load or store. Returns true when `ptr` is in the addrfuse
+// map (the access is emitted, or lowering has failed). `val` is the stored
+// value; `res` is the load result. One of them is unused.
+static bool emit_addrfuse_access(LowerCtx *L, MLIR_BlockHandle blk,
+                                 MLIR_ValueHandle ptr, MLIR_ValueHandle val,
+                                 MLIR_ValueHandle res, unsigned sz, bool store) {
+    if (!L->addrfuse) return false;
+    int32_t tag;
+    if (!sm_get(L->addrfuse, ptr, &tag)) return false;
+    MLIR_Context *ctx = L->ctx;
+    MLIR_ValueHandle base, idx;
+    int64_t imm;
+    unsigned shift;
+    bool sxtw;
+    if (!addrfuse_match(ctx, ptr, sz, &base, &idx, &imm, &shift, &sxtw)) {
+        fprintf(stderr, "llvm->aarch64: addrfuse decode failed in '%.*s'\n",
+                (int)L->sym.size, L->sym.str);
+        L->ok = false;
+        return true;
+    }
+    uint8_t taken[3];
+    int nt = 0;
+    uint8_t data = 0;
+    if (store) {
+        data = use_avoiding(L, val, taken, nt, true);
+        taken[nt++] = data;
+    }
+    uint8_t rn = use_avoiding(L, base, taken, nt, false);
+    taken[nt++] = rn;
+    uint8_t rm = 0;
+    if (idx != MLIR_INVALID_HANDLE) {
+        rm = use_avoiding(L, idx, taken, nt, false);
+        taken[nt++] = rm;
+    }
+    if (!L->ok) return true;
+    if (!store) data = def_val(L, res, 9);
+    if (idx == MLIR_INVALID_HANDLE) {
+        MLIR_OpType t = sz == 1 ? (store ? OP_TYPE_AARCH64_STRB_IMM : OP_TYPE_AARCH64_LDRB_IMM)
+                      : sz == 2 ? (store ? OP_TYPE_AARCH64_STRH_IMM : OP_TYPE_AARCH64_LDRH_IMM)
+                      : sz == 4 ? (store ? OP_TYPE_AARCH64_STR_W    : OP_TYPE_AARCH64_LDR_W)
+                                : (store ? OP_TYPE_AARCH64_STR_X    : OP_TYPE_AARCH64_LDR_X);
+        emit_ldst_x(ctx, blk, t, data, rn, (uint32_t)imm);
+    } else {
+        if (imm != 0) {
+            // x17 is reserved scratch and is not used to materialise operands.
+            if (imm > 0) emit_add_imm(ctx, blk, 17, rn, (uint16_t)imm, true);
+            else         emit_sub_imm(ctx, blk, 17, rn, (uint16_t)(-imm), true);
+            rn = 17;
+        }
+        emit_ldst_regoff(ctx, blk, data, rn, rm, sz, shift, sxtw, store);
+    }
+    if (!store) fin_val(L, res, data);
+    (void)nt;
     return true;
 }
 
@@ -1750,6 +2241,8 @@ static void lower_op(LowerCtx *L, MLIR_OpHandle op) {
             emit_ldst_x(ctx, blk, t, rv, 27, (uint32_t)goff);
             return;
         }
+        if (emit_addrfuse_access(L, blk, ptr, val, MLIR_INVALID_HANDLE, sz, true))
+            return;
         uint8_t rv = use_val_zr(L, val, 9);
         uint8_t rp = use_val(L, ptr, 10);
         if (!L->ok) return;
@@ -1794,6 +2287,8 @@ static void lower_op(LowerCtx *L, MLIR_OpHandle op) {
             fin_val(L, res, rd);
             return;
         }
+        if (emit_addrfuse_access(L, blk, ptr, MLIR_INVALID_HANDLE, res, sz, false))
+            return;
         uint8_t rp = use_val(L, ptr, 10);
         if (!L->ok) return;
         uint8_t rd = def_val(L, res, 9);
@@ -2073,6 +2568,13 @@ static void lower_op(LowerCtx *L, MLIR_OpHandle op) {
         emit_csel(ctx, blk, rd, 9, 10, 9, false);                      // old or -1
         fin_val(L, res, rd);
         break;
+    }
+
+    case OP_TYPE_LLVM_CALL_INTRINSIC: {
+        if (is_fdot2(ctx, op)) { emit_fdot2(L, op); break; }
+        LFAIL("llvm->aarch64: unsupported intrinsic '%.*s' in '%.*s'\n",
+              (int)MLIR_GetCallee(ctx, op).size, MLIR_GetCallee(ctx, op).str,
+              (int)L->sym.size, L->sym.str);
     }
 
     default:
@@ -2669,13 +3171,99 @@ static inline uint8_t a64_pool_reg(int pk) {
 // `base` and up. Emitted just after the prologue and just before each epilogue.
 static void emit_callee_saves(MLIR_Context *ctx, MLIR_BlockHandle blk,
                               uint32_t mask, uint32_t base, bool restore) {
+    bool pair_ok = getenv("TINYC_NO_STP") == NULL;
     uint32_t off = base;
-    for (int k = 0; k < A64_NSAVED; k++) {
-        if (!(mask & (1u << k))) continue;
-        uint8_t reg = (uint8_t)(A64_SAVE_BASE + k);
-        if (restore) emit_ldr_x_off(ctx, blk, reg, 31, off);
-        else         emit_str_x_off(ctx, blk, reg, 31, off);
-        off += 8;
+    int k = 0;
+    while (k < A64_NSAVED) {
+        if (!(mask & (1u << k))) { k++; continue; }
+        int k2 = k + 1;
+        while (k2 < A64_NSAVED && !(mask & (1u << k2))) k2++;
+        uint8_t r1 = (uint8_t)(A64_SAVE_BASE + k);
+        // STP/LDP encodes a signed imm7 scaled by 8 (byte offset -512..504).
+        // Saved regs are packed at consecutive 8-byte slots, so one pair
+        // covers the same bytes as two str/ldr.
+        if (pair_ok && k2 < A64_NSAVED && (off & 7u) == 0 && off <= 504u) {
+            uint8_t r2 = (uint8_t)(A64_SAVE_BASE + k2);
+            if (restore) emit_ldp_x(ctx, blk, r1, r2, 31, off);
+            else         emit_stp_x(ctx, blk, r1, r2, 31, off);
+            off += 16;
+            k = k2 + 1;
+        } else {
+            if (restore) emit_ldr_x_off(ctx, blk, r1, 31, off);
+            else         emit_str_x_off(ctx, blk, r1, 31, off);
+            off += 8;
+            k++;
+        }
+    }
+}
+
+// True when the frame is nothing but the callee-save area. The saves then
+// share one allocation with fp/lr:
+//   stp x19, x20, [sp, #-(frame+16)]!
+//   stp fp, lr, [sp, #frame]
+//   add fp, sp, #frame
+// instead of stp fp/lr; mov fp,sp; sub sp; stp saves.
+static bool compact_frame_ok(uint32_t mask, uint32_t save_base, uint32_t frame) {
+    if (getenv("TINYC_NO_COMPACT_FRAME") != NULL) return false;
+    if (mask == 0 || save_base != 0) return false;
+    if (frame < 16 || (frame & 15u) != 0) return false;
+    if (frame + 16u > 512u) return false;
+    return true;
+}
+
+// `restore` emits the matching epilogue. The first saved register (or the
+// first pair) is the writeback that moves sp; the rest, then fp/lr, use
+// offsets from the final sp. Memory layout matches emit_callee_saves: saved
+// regs packed from [sp,#0].
+static void emit_compact_frame(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                               uint32_t mask, uint32_t frame, bool restore) {
+    int regs[8];
+    int n = 0;
+    int k;
+    for (k = 0; k < A64_NSAVED; k++)
+        if (mask & (1u << k)) regs[n++] = A64_SAVE_BASE + k;
+    int32_t total = (int32_t)(frame + 16u);
+    if (!restore) {
+        if (n >= 2) {
+            emit_pair_wb(ctx, blk, (uint8_t)regs[0], (uint8_t)regs[1], 31, -total, true);
+            k = 2;
+        } else {
+            emit_str_x_pre(ctx, blk, (uint8_t)regs[0], 31, -total);
+            k = 1;
+        }
+        uint32_t off = (uint32_t)k * 8u;
+        while (k < n) {
+            if (k + 1 < n) {
+                emit_stp_x(ctx, blk, (uint8_t)regs[k], (uint8_t)regs[k + 1], 31, off);
+                off += 16;
+                k += 2;
+            } else {
+                emit_str_x(ctx, blk, (uint8_t)regs[k], 31, off);
+                off += 8;
+                k++;
+            }
+        }
+        emit_stp_x(ctx, blk, 29, 30, 31, frame);
+        emit_add_imm(ctx, blk, 29, 31, (uint16_t)frame, true);
+    } else {
+        emit_ldp_x(ctx, blk, 29, 30, 31, frame);
+        k = n >= 2 ? 2 : 1;
+        uint32_t off = (uint32_t)k * 8u;
+        while (k < n) {
+            if (k + 1 < n) {
+                emit_ldp_x(ctx, blk, (uint8_t)regs[k], (uint8_t)regs[k + 1], 31, off);
+                off += 16;
+                k += 2;
+            } else {
+                emit_ldr_x(ctx, blk, (uint8_t)regs[k], 31, off);
+                off += 8;
+                k++;
+            }
+        }
+        if (n >= 2)
+            emit_pair_wb(ctx, blk, (uint8_t)regs[0], (uint8_t)regs[1], 31, total, false);
+        else
+            emit_ldr_x_post(ctx, blk, (uint8_t)regs[0], 31, total);
     }
 }
 
@@ -2798,15 +3386,40 @@ bool a64_shiftfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op,
     return shiftfuse_decode(ctx, op, shiftfuse, xv, NULL, NULL);
 }
 
+bool a64_addrfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op, SlotMap *addrfuse,
+                       MLIR_ValueHandle *base, MLIR_ValueHandle *idx) {
+    if (!addrfuse) return false;
+    MLIR_OpType opn_ty = MLIR_GetOpType(ctx, op);
+    size_t nop = MLIR_GetOpNumOperands(ctx, op);
+    MLIR_ValueHandle P = MLIR_INVALID_HANDLE;
+    unsigned sz = 0;
+    if (opn_ty == OP_TYPE_LLVM_LOAD && nop >= 1) {
+        P = MLIR_GetOpOperand(ctx, op, 0);
+        sz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, op, 0)));
+    } else if (opn_ty == OP_TYPE_LLVM_STORE && nop >= 2) {
+        P = MLIR_GetOpOperand(ctx, op, 1);
+        sz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, op, 0)));
+    }
+    if (P == MLIR_INVALID_HANDLE) return false;
+    int32_t tag;
+    if (!sm_get(addrfuse, P, &tag)) return false;
+    int64_t imm;
+    unsigned shift;
+    bool sxtw;
+    return addrfuse_match(ctx, P, sz, base, idx, &imm, &shift, &sxtw);
+}
+
 
 // Build the aarch64 RegTarget for one function (pool from a64_pool_reg; pass
 // NULL maps to disable a class of fusion).
-static RegTarget a64_regtarget(SlotMap *memfuse, SlotMap *memspine, SlotMap *shiftfuse) {
+static RegTarget a64_regtarget(SlotMap *memfuse, SlotMap *memspine, SlotMap *shiftfuse,
+                               SlotMap *addrfuse) {
     RegTarget T;
     memset(&T, 0, sizeof(T));
     T.npool = A64_NPOOL; T.ncaller = A64_NCALLER; T.nhome = A64_NHOME;
     for (int pk = 0; pk < A64_NPOOL; pk++) T.pool[pk] = a64_pool_reg(pk);
     T.memfuse = memfuse; T.memspine = memspine; T.shiftfuse = shiftfuse;
+    T.addrfuse = addrfuse;
     return T;
 }
 
@@ -2985,6 +3598,18 @@ static void peephole_block(MLIR_Context *ctx, MLIR_BlockHandle blk,
             else nc = 0;
             break;
         }
+        case OP_TYPE_AARCH64_LDST_REGOFF: {
+            uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+            bool store = ((v >> 31) & 1u) != 0;
+            uint8_t rt = (uint8_t)(v & 31u);
+            uint8_t rn = (uint8_t)((v >> 6) & 31u);
+            if (store) {
+                if (rn == 31) nc = 0;            // could alias a spill slot
+            } else {
+                a64sc_kill_reg(cache, &nc, rt);
+            }
+            break;
+        }
         case OP_TYPE_AARCH64_ADD_IMM: case OP_TYPE_AARCH64_SUB_IMM:
         case OP_TYPE_AARCH64_ADD_REG: case OP_TYPE_AARCH64_SUB_REG:
         case OP_TYPE_AARCH64_AND_IMM: {
@@ -2999,8 +3624,13 @@ static void peephole_block(MLIR_Context *ctx, MLIR_BlockHandle blk,
                 MLIR_OpHandle prev = MLIR_GetBlockOp(ctx, blk, i - 1);
                 MLIR_OpType pt = MLIR_GetOpType(ctx, prev);
                 int32_t prt;
-                if ((pt == OP_TYPE_AARCH64_LDRB_IMM ||
-                     pt == OP_TYPE_AARCH64_LDRB_REG) &&
+                bool prev_ldrb = (pt == OP_TYPE_AARCH64_LDRB_IMM ||
+                                  pt == OP_TYPE_AARCH64_LDRB_REG);
+                if (!prev_ldrb && pt == OP_TYPE_AARCH64_LDST_REGOFF) {
+                    uint64_t pvld = (uint64_t)MLIR_GetOpInlineI64(ctx, prev);
+                    prev_ldrb = ((pvld >> 31) & 1u) == 0 && (unsigned)(pvld >> 32) == 1u;
+                }
+                if (prev_ldrb &&
                     a64_attr_i(ctx, prev, MLIR_KEY_RT, &prt) && prt == rd) {
                     erase[nerase++] = op;   // value already byte-zero-extended
                     break;                  // Rd unchanged; cache stays valid
@@ -3230,6 +3860,245 @@ static FusePlan analyze_cond_fusion(LowerCtx *L, MLIR_OpHandle term,
     return p;
 }
 
+static bool a64_int_const(MLIR_Context *ctx, MLIR_ValueHandle v, int64_t *out) {
+    MLIR_OpHandle d = MLIR_GetValueDefiningOp(ctx, v);
+    if (d == MLIR_INVALID_HANDLE ||
+        MLIR_GetOpType(ctx, d) != OP_TYPE_LLVM_MLIR_CONSTANT)
+        return false;
+    MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, d, MLIR_KEY_VALUE);
+    if (a == MLIR_INVALID_HANDLE) return false;
+    MLIR_AttrKind k = MLIR_GetAttributeKind(ctx, a);
+    if (k != MLIR_ATTR_KIND_INTEGER && k != MLIR_ATTR_KIND_BOOL) return false;
+    *out = MLIR_GetAttributeInteger(ctx, a);
+    return true;
+}
+
+static int a64_src_index(MLIR_BlockHandle *src, size_t n, MLIR_BlockHandle h) {
+    for (size_t i = 0; i < n; i++) if (src[i] == h) return (int)i;
+    return -1;
+}
+
+// Dense switch: a chain of `icmp eq (v, C) -> cond_br` blocks. Emit one
+// compare, a b.hi to the default, and an indirect jump through a table.
+// Compare-only blocks are marked in skip_blk. Returns false without
+// emitting anything when the block is not such a chain.
+static bool try_emit_jtab(LowerCtx *L, MLIR_BlockHandle sb,
+                          MLIR_BlockHandle *src_blks, MLIR_BlockHandle *out_blks,
+                          size_t n_blocks, uint8_t *skip_blk, size_t self_i) {
+    if (g_a64_opt_level < 2 || getenv("TINYC_NO_JTAB")) return false;
+    MLIR_Context *ctx = L->ctx;
+    size_t no = MLIR_GetBlockNumOps(ctx, sb);
+    if (no < 2) return false;
+    MLIR_OpHandle term = MLIR_GetBlockOp(ctx, sb, no - 1);
+    if (MLIR_GetOpType(ctx, term) != OP_TYPE_LLVM_COND_BR) return false;
+    if (MLIR_GetOpNumOperands(ctx, term) < 1) return false;
+    if (MLIR_GetOpNumSuccessorOperands(ctx, term, 0) != 0) return false;
+    if (MLIR_GetOpNumSuccessorOperands(ctx, term, 1) != 0) return false;
+
+    MLIR_ValueHandle cond = MLIR_GetOpOperand(ctx, term, 0);
+    MLIR_OpHandle icmp = MLIR_GetValueDefiningOp(ctx, cond);
+    if (icmp == MLIR_INVALID_HANDLE ||
+        MLIR_GetOpType(ctx, icmp) != OP_TYPE_LLVM_ICMP) return false;
+    MLIR_AttributeHandle pa = MLIR_GetOpAttr(ctx, icmp, MLIR_KEY_PREDICATE);
+    if (!pa || MLIR_GetAttributeInteger(ctx, pa) != 0) return false;
+    MLIR_ValueHandle a0 = MLIR_GetOpOperand(ctx, icmp, 0);
+    MLIR_ValueHandle a1 = MLIR_GetOpOperand(ctx, icmp, 1);
+    MLIR_ValueHandle sw = MLIR_INVALID_HANDLE;
+    int64_t c0 = 0;
+    if (a64_int_const(ctx, a1, &c0)) sw = a0;
+    else if (a64_int_const(ctx, a0, &c0)) sw = a1;
+    else return false;
+
+    int t0 = a64_src_index(src_blks, n_blocks, MLIR_GetOpSuccessor(ctx, term, 0));
+    int f0 = a64_src_index(src_blks, n_blocks, MLIR_GetOpSuccessor(ctx, term, 1));
+    if (t0 < 0 || f0 < 0) return false;
+
+    int64_t vals[512];
+    int tgts[512];
+    int chain[512];
+    size_t n_cases = 1, n_chain = 0;
+    vals[0] = c0;
+    tgts[0] = t0;
+    int cur = f0;
+    while (cur >= 0 && (size_t)cur != self_i && n_cases < 512) {
+        bool seen = false;
+        for (size_t q = 0; q < n_chain; q++) if (chain[q] == cur) { seen = true; break; }
+        if (seen) break;
+        if ((size_t)cur <= self_i) break;
+        MLIR_BlockHandle cb = src_blks[cur];
+        if (MLIR_GetBlockNumPredecessors(ctx, cb) != 1) break;
+        if (MLIR_GetBlockNumArgs(ctx, cb) != 0) break;
+        size_t cno = MLIR_GetBlockNumOps(ctx, cb);
+        if (cno < 2) break;
+        MLIR_OpHandle cterm = MLIR_GetBlockOp(ctx, cb, cno - 1);
+        if (MLIR_GetOpType(ctx, cterm) != OP_TYPE_LLVM_COND_BR) break;
+        if (MLIR_GetOpNumSuccessorOperands(ctx, cterm, 0) != 0) break;
+        if (MLIR_GetOpNumSuccessorOperands(ctx, cterm, 1) != 0) break;
+        MLIR_ValueHandle ccond = MLIR_GetOpOperand(ctx, cterm, 0);
+        bool okb = true;
+        int n_icmp = 0;
+        for (size_t oi = 0; oi + 1 < cno; oi++) {
+            MLIR_OpHandle cop = MLIR_GetBlockOp(ctx, cb, oi);
+            MLIR_OpType ot = MLIR_GetOpType(ctx, cop);
+            if (ot == OP_TYPE_LLVM_MLIR_CONSTANT || ot == OP_TYPE_LLVM_MLIR_ZERO)
+                continue;
+            if (ot == OP_TYPE_LLVM_ICMP && MLIR_GetOpNumResults(ctx, cop) == 1 &&
+                MLIR_GetOpResult(ctx, cop, 0) == ccond) {
+                n_icmp++;
+                continue;
+            }
+            okb = false;
+            break;
+        }
+        if (!okb || n_icmp != 1) break;
+        MLIR_OpHandle cicmp = MLIR_GetValueDefiningOp(ctx, ccond);
+        if (cicmp == MLIR_INVALID_HANDLE ||
+            MLIR_GetOpType(ctx, cicmp) != OP_TYPE_LLVM_ICMP) break;
+        MLIR_AttributeHandle cpa = MLIR_GetOpAttr(ctx, cicmp, MLIR_KEY_PREDICATE);
+        if (!cpa || MLIR_GetAttributeInteger(ctx, cpa) != 0) break;
+        MLIR_ValueHandle ca0 = MLIR_GetOpOperand(ctx, cicmp, 0);
+        MLIR_ValueHandle ca1 = MLIR_GetOpOperand(ctx, cicmp, 1);
+        int64_t cv = 0;
+        MLIR_ValueHandle csw = MLIR_INVALID_HANDLE;
+        if (a64_int_const(ctx, ca1, &cv)) csw = ca0;
+        else if (a64_int_const(ctx, ca0, &cv)) csw = ca1;
+        else break;
+        if (csw != sw) break;
+        int ct = a64_src_index(src_blks, n_blocks, MLIR_GetOpSuccessor(ctx, cterm, 0));
+        int cf = a64_src_index(src_blks, n_blocks, MLIR_GetOpSuccessor(ctx, cterm, 1));
+        if (ct < 0 || cf < 0) break;
+        chain[n_chain++] = cur;
+        vals[n_cases] = cv;
+        tgts[n_cases] = ct;
+        n_cases++;
+        cur = cf;
+    }
+    if (n_cases < 8 || cur < 0) return false;
+    int64_t min_c = vals[0], max_c = vals[0];
+    for (size_t i = 1; i < n_cases; i++) {
+        if (vals[i] < min_c) min_c = vals[i];
+        if (vals[i] > max_c) max_c = vals[i];
+    }
+    if (max_c < min_c) return false;
+    uint64_t span64 = (uint64_t)max_c - (uint64_t)min_c + 1u;
+    if (span64 < 8 || span64 > 512) return false;
+    if ((uint64_t)n_cases * 2u < span64) return false;
+    if (min_c > 4095 || min_c < -4095) return false;
+    for (size_t i = 0; i < n_cases; i++) {
+        for (size_t q = 0; q < n_chain; q++)
+            if (tgts[i] == chain[q]) return false;
+    }
+
+    MLIR_TypeHandle sty = MLIR_GetValueType(ctx, sw);
+    bool sf = MLIR_GetTypeKind(ctx, sty) == MLIR_TYPE_KIND_INTEGER &&
+              MLIR_GetTypeWidth(ctx, sty) > 32;
+    if (!mat_into(L, sw, 9)) return false;
+    if (min_c > 0)
+        emit_sub_imm(ctx, L->cur, 9, 9, (uint16_t)min_c, sf);
+    else if (min_c < 0)
+        emit_add_imm(ctx, L->cur, 9, 9, (uint16_t)(-min_c), sf);
+    emit_cmp_imm(ctx, L->cur, 9, (uint16_t)(span64 - 1u), sf);
+    MLIR_BlockHandle def = out_blks[cur];
+    emit_bcond(ctx, L->cur, 8 /* HI */, def);
+
+    MLIR_BlockHandle *suc = (MLIR_BlockHandle *)malloc(span64 * sizeof(MLIR_BlockHandle));
+    for (uint32_t k = 0; k < span64; k++) suc[k] = def;
+    for (size_t i = 0; i < n_cases; i++) {
+        uint32_t idx = (uint32_t)(vals[i] - min_c);
+        suc[idx] = out_blks[tgts[i]];
+    }
+    MLIR_NamedAttr attrs[2];
+    attrs[0] = attr_i32(ctx, MLIR_KEY_RN, 9);
+    attrs[1] = attr_i32(ctx, MLIR_KEY_IMM12, (int64_t)span64);
+    MLIR_OpSpec spec = {0};
+    spec.type = OP_TYPE_AARCH64_JTAB;
+    spec.attrs = attrs;
+    spec.n_attrs = 2;
+    spec.successors = suc;
+    spec.n_successors = (uint32_t)span64;
+    MLIR_AppendBlockOp(ctx, L->cur, MLIR_CreateOpFromSpec(ctx, &spec));
+    free(suc);
+    for (size_t q = 0; q < n_chain; q++) skip_blk[chain[q]] = 1;
+    return true;
+}
+
+// A header that is exactly `cmp; b.cond Exit; b Body`, with Body ending in
+// `b Header`, executes two branches per iteration. Rotate the latch so Body
+// ends in `cmp; b.!cond Body; b Exit`: one branch on the continue path.
+// The header cmp stays for the first entry.
+static void rotate_simple_latch(MLIR_Context *ctx, MLIR_RegionHandle reg) {
+    if (getenv("TINYC_NO_ROTATE") != NULL) return;
+    size_t n = MLIR_GetRegionNumBlocks(ctx, reg);
+    for (size_t i = 0; i < n; i++) {
+        MLIR_BlockHandle hdr = MLIR_GetRegionBlock(ctx, reg, i);
+        size_t hn = MLIR_GetBlockNumOps(ctx, hdr);
+        if (hn != 3) continue;
+        MLIR_OpHandle cmp = MLIR_GetBlockOp(ctx, hdr, 0);
+        MLIR_OpHandle bc  = MLIR_GetBlockOp(ctx, hdr, 1);
+        MLIR_OpHandle jmp = MLIR_GetBlockOp(ctx, hdr, 2);
+        MLIR_OpType cty = MLIR_GetOpType(ctx, cmp);
+        if (cty != OP_TYPE_AARCH64_CMP_IMM && cty != OP_TYPE_AARCH64_CMP_REG) continue;
+        if (MLIR_GetOpType(ctx, bc) != OP_TYPE_AARCH64_B_COND) continue;
+        if (MLIR_GetOpType(ctx, jmp) != OP_TYPE_AARCH64_B) continue;
+        if (!MLIR_OpHasInlineI64(ctx, cmp)) continue;
+        if (MLIR_GetOpNumSuccessors(ctx, bc) != 1) continue;
+        if (MLIR_GetOpNumSuccessors(ctx, jmp) != 1) continue;
+        MLIR_BlockHandle exitb = MLIR_GetOpSuccessor(ctx, bc, 0);
+        MLIR_BlockHandle body  = MLIR_GetOpSuccessor(ctx, jmp, 0);
+        if (body == hdr || exitb == hdr || body == exitb) continue;
+        size_t bn = MLIR_GetBlockNumOps(ctx, body);
+        if (bn < 1) continue;
+        MLIR_OpHandle back = MLIR_GetBlockOp(ctx, body, bn - 1);
+        if (MLIR_GetOpType(ctx, back) != OP_TYPE_AARCH64_B) continue;
+        if (MLIR_GetOpNumSuccessors(ctx, back) != 1) continue;
+        if (MLIR_GetOpSuccessor(ctx, back, 0) != hdr) continue;
+        int32_t cond = 0;
+        if (!a64_attr_i(ctx, bc, MLIR_KEY_COND, &cond)) continue;
+        MLIR_EraseOp(ctx, back);
+        emit_i64(ctx, body, cty, (uint64_t)MLIR_GetOpInlineI64(ctx, cmp));
+        emit_bcond(ctx, body, (uint8_t)(cond ^ 1), body);
+        emit_b(ctx, body, exitb);
+    }
+}
+
+// Place the untaken edge of a conditional immediately after the branch so the
+// unconditional `b` is deleted as a fallthrough. The taken edge stays a
+// `b.cond`. Both edges were explicit branches before this, so the untaken
+// path loses one jump and the taken path is unchanged.
+static void prefer_false_fallthrough(MLIR_Context *ctx, MLIR_RegionHandle reg) {
+    if (getenv("TINYC_NO_FALSEFALL") != NULL) return;
+    size_t n = MLIR_GetRegionNumBlocks(ctx, reg);
+    if (n < 3) return;
+    MLIR_BlockHandle *snap = (MLIR_BlockHandle *)malloc(n * sizeof(MLIR_BlockHandle));
+    if (!snap) return;
+    for (size_t i = 0; i < n; i++) snap[i] = MLIR_GetRegionBlock(ctx, reg, i);
+    MLIR_BlockHandle entry = snap[0];
+    for (size_t i = 0; i < n; i++) {
+        MLIR_BlockHandle blk = snap[i];
+        size_t no = MLIR_GetBlockNumOps(ctx, blk);
+        if (no < 2) continue;
+        MLIR_OpHandle bop = MLIR_GetBlockOp(ctx, blk, no - 1);
+        MLIR_OpHandle cop = MLIR_GetBlockOp(ctx, blk, no - 2);
+        if (MLIR_GetOpType(ctx, bop) != OP_TYPE_AARCH64_B) continue;
+        MLIR_OpType ct = MLIR_GetOpType(ctx, cop);
+        if (ct != OP_TYPE_AARCH64_B_COND && ct != OP_TYPE_AARCH64_CBZ &&
+            ct != OP_TYPE_AARCH64_CBNZ) continue;
+        if (MLIR_GetOpNumSuccessors(ctx, bop) != 1) continue;
+        MLIR_BlockHandle ft = MLIR_GetOpSuccessor(ctx, bop, 0);
+        if (ft == entry || ft == blk) continue;
+        size_t nb = MLIR_GetRegionNumBlocks(ctx, reg);
+        size_t bi = (size_t)-1, fi = (size_t)-1;
+        for (size_t k = 0; k < nb; k++) {
+            MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, reg, k);
+            if (bk == blk) bi = k;
+            else if (bk == ft) fi = k;
+        }
+        if (fi == (size_t)-1 || bi == (size_t)-1 || fi == bi + 1) continue;
+        MLIR_InsertRegionBlockAfter(ctx, reg, ft, blk);
+    }
+    free(snap);
+}
+
 static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                                      string sym, GlobalMap *gm) {
     MLIR_RegionHandle src_region = MLIR_GetOpRegion(ctx, fn, 0);
@@ -3440,6 +4309,53 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
         }
     }
 
+    // Address-mode fusion: a load/store whose pointer is a single-use llvm.gep
+    // of `base + scaled index [+ const]` becomes one ldr/str. The gep result
+    // is not emitted and not allocated; base and index are re-injected as uses
+    // of the load/store. A spine value with no home register (memspine and not
+    // pinned in rm) cannot be the base or the index: nothing writes its slot.
+    SlotMap addrfuse = {0}; addrfuse.arena = MLIR_GetArenaAllocator(ctx);
+    bool do_addrfuse = do_fuse && !getenv("TINYC_NO_ADDRFUSE");
+    if (do_addrfuse) {
+        int nfold = 0;
+        for (size_t b = 0; b < n_blocks; b++) {
+            MLIR_BlockHandle sb = MLIR_GetRegionBlock(ctx, src_region, b);
+            size_t no = MLIR_GetBlockNumOps(ctx, sb);
+            for (size_t i = 0; i < no; i++) {
+                MLIR_OpHandle o = MLIR_GetBlockOp(ctx, sb, i);
+                MLIR_OpType opn_ty = MLIR_GetOpType(ctx, o);
+                MLIR_ValueHandle P = MLIR_INVALID_HANDLE; unsigned vsz = 0;
+                if (opn_ty == OP_TYPE_LLVM_LOAD && MLIR_GetOpNumOperands(ctx, o) >= 1) {
+                    P = MLIR_GetOpOperand(ctx, o, 0);
+                    vsz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, o, 0)));
+                } else if (opn_ty == OP_TYPE_LLVM_STORE && MLIR_GetOpNumOperands(ctx, o) >= 2) {
+                    P = MLIR_GetOpOperand(ctx, o, 1);
+                    vsz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, o, 0)));
+                }
+                if (P == MLIR_INVALID_HANDLE) continue;
+                int32_t st;
+                if (sm_get(&memfuse, P, &st) || sm_get(&gfuse, P, &st) ||
+                    sm_get(&skip, P, &st))
+                    continue;
+                int32_t c;
+                if (!sm_get(&uc, P, &c) || c != 1) continue;
+                MLIR_ValueHandle base, idx; int64_t imm; unsigned shift; bool sxtw;
+                if (!addrfuse_match(ctx, P, vsz, &base, &idx, &imm, &shift, &sxtw))
+                    continue;
+                int32_t hr;
+                if (sm_get(&memspine, base, &st) && !sm_get(&rm, base, &hr)) continue;
+                if (idx != MLIR_INVALID_HANDLE &&
+                    sm_get(&memspine, idx, &st) && !sm_get(&rm, idx, &hr)) continue;
+                sm_put(&addrfuse, P, 1);
+                sm_put(&memspine, P, 1);
+                sm_put(&skip, P, 1);
+                nfold++;
+            }
+        }
+        if (nfold && getenv("TINYC_ADDRFUSE_LOG"))
+            fprintf(stderr, "addrfuse %.*s n=%d\n", (int)sym.size, sym.str, nfold);
+    }
+
     uint32_t saved_mask = 0;
     bool global_ok = false;
     if (!getenv("TINYC_NO_REGALLOC")) {
@@ -3448,7 +4364,8 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
         // functions bail (A64_GLOBAL_BAIL) and fall back to the block-local
         // allocator, as does TINYC_BLOCK_REGALLOC=1 (A/B debugging aid).
         RegTarget rt = a64_regtarget(do_memfuse ? &memfuse : NULL, &memspine,
-                                     do_shiftfuse ? &shiftfuse : NULL);
+                                     do_shiftfuse ? &shiftfuse : NULL,
+                                     do_addrfuse ? &addrfuse : NULL);
         saved_mask = RA_BAIL;
         if (!getenv("TINYC_BLOCK_REGALLOC"))
             saved_mask = mlir_regalloc_global(ctx, src_region, n_blocks, &rm,
@@ -3488,6 +4405,15 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
     for (uint32_t mtmp = saved_mask; mtmp; mtmp &= mtmp - 1) num_saved++;
     uint32_t save_base = (base_bytes + 7u) & ~7u;
     uint32_t frame_size = (save_base + num_saved * 8u + 15u) & ~15u;
+    uint32_t dot_scratch = 0;
+    bool has_fdot = region_has_fdot(ctx, src_region);
+    if (has_fdot) {
+        // 32 bytes: ptrA, ptrB, acc bits. frame_size is already 16-aligned,
+        // so appending 32 keeps the 16-byte alignment. Offset 0 is legal
+        // when the function otherwise needs no frame.
+        dot_scratch = frame_size;
+        frame_size += 32;
+    }
     if (frame_size > 0xff0000u)
         A64_FAIL("llvm->aarch64: function '%.*s' frame %u too large\n",
                  (int)sym.size, sym.str, frame_size);
@@ -3515,7 +4441,10 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                    do_fuse ? &skip : NULL, MLIR_INVALID_HANDLE,
                    do_memfuse ? &memfuse : NULL,
                    do_shiftfuse ? &shiftfuse : NULL,
-                   do_globalpin ? &gfuse : NULL, true };
+                   do_globalpin ? &gfuse : NULL,
+                   do_addrfuse ? &addrfuse : NULL, true };
+    L.dot_scratch = dot_scratch;
+    L.has_fdot = has_fdot;
 
     // Prologue + incoming-param placement in the entry block. Now that the
     // allocator pool includes the argument registers x0..x8, a param may be
@@ -3526,8 +4455,12 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
     // never alias an arg register and stay sequential. emit_callee_saves ran
     // first, so a param homed in a callee-saved register overwrites an
     // already-saved value.
-    emit_prologue(ctx, out_blks[0], frame_size);
-    emit_callee_saves(ctx, out_blks[0], saved_mask, save_base, false);
+    if (compact_frame_ok(saved_mask, save_base, frame_size))
+        emit_compact_frame(ctx, out_blks[0], saved_mask, frame_size, false);
+    else {
+        emit_prologue(ctx, out_blks[0], frame_size);
+        emit_callee_saves(ctx, out_blks[0], saved_mask, save_base, false);
+    }
     L.cur = out_blks[0];
     {
         size_t nreg = nargs < 8 ? nargs : 8;
@@ -3560,14 +4493,16 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
         }
     }
 
+    uint8_t *jskip = (uint8_t *)calloc(n_blocks ? n_blocks : 1, 1);
     for (size_t b = 0; b < n_blocks; b++) {
+        if (jskip[b]) continue;
         L.cur = out_blks[b];
         MLIR_BlockHandle sb = src_blks[b];
         size_t no = MLIR_GetBlockNumOps(ctx, sb);
         if (no == 0) {
             fprintf(stderr, "llvm->aarch64: empty block in '%.*s'\n",
                     (int)sym.size, sym.str);
-            free(src_blks); free(out_blks);
+            free(src_blks); free(out_blks); free(jskip);
             return MLIR_INVALID_HANDLE;
         }
         // Compute the branch-fusion plan for this block's terminator before
@@ -3587,7 +4522,7 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                 if (sm_get(&skip, MLIR_GetOpResult(ctx, o, 0), &dummy)) continue;
             }
             lower_op(&L, o);
-            if (!L.ok) { free(src_blks); free(out_blks); return MLIR_INVALID_HANDLE; }
+            if (!L.ok) { free(src_blks); free(out_blks); free(jskip); return MLIR_INVALID_HANDLE; }
         }
         MLIR_OpHandle term = term0;
         MLIR_OpType tn_ty = MLIR_GetOpType(ctx, term);
@@ -3597,28 +4532,35 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                 if (!mat_into(&L, MLIR_GetOpOperand(ctx, term, 0), 0)) {
                     fprintf(stderr, "llvm->aarch64: undefined return value "
                             "in '%.*s'\n", (int)sym.size, sym.str);
-                    free(src_blks); free(out_blks);
+                    free(src_blks); free(out_blks); free(jskip);
                     return MLIR_INVALID_HANDLE;
                 }
             } else if (nr > 1) {
                 fprintf(stderr, "llvm->aarch64: multi-value return\n");
-                free(src_blks); free(out_blks);
+                free(src_blks); free(out_blks); free(jskip);
                 return MLIR_INVALID_HANDLE;
             }
-            emit_callee_saves(ctx, L.cur, saved_mask, save_base, true);
-            emit_epilogue(ctx, L.cur, frame_size);
+            if (compact_frame_ok(saved_mask, save_base, frame_size))
+                emit_compact_frame(ctx, L.cur, saved_mask, frame_size, true);
+            else {
+                emit_callee_saves(ctx, L.cur, saved_mask, save_base, true);
+                emit_epilogue(ctx, L.cur, frame_size);
+            }
             emit_ret(ctx, L.cur);
         } else if (tn_ty == OP_TYPE_LLVM_BR) {
             emit_edge_copies(&L, term, 0);
-            if (!L.ok) { free(src_blks); free(out_blks); return MLIR_INVALID_HANDLE; }
+            if (!L.ok) { free(src_blks); free(out_blks); free(jskip); return MLIR_INVALID_HANDLE; }
             MLIR_BlockHandle d = map_block(src_blks, out_blks, n_blocks,
                                            MLIR_GetOpSuccessor(ctx, term, 0));
             emit_b(ctx, L.cur, d);
+        } else if (tn_ty == OP_TYPE_LLVM_COND_BR &&
+                   try_emit_jtab(&L, sb, src_blks, out_blks, n_blocks, jskip, b)) {
+            // Dense switch lowered to a jump table.
         } else if (tn_ty == OP_TYPE_LLVM_COND_BR) {
             if (MLIR_GetOpNumOperands(ctx, term) < 1) {
                 fprintf(stderr, "llvm->aarch64: llvm.cond_br missing condition "
                         "in '%.*s'\n", (int)sym.size, sym.str);
-                free(src_blks); free(out_blks);
+                free(src_blks); free(out_blks); free(jskip);
                 return MLIR_INVALID_HANDLE;
             }
             // When the condition was fused, the root cmp has already been
@@ -3628,7 +4570,7 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                 if (!mat_into(&L, MLIR_GetOpOperand(ctx, term, 0), 9)) {
                     fprintf(stderr, "llvm->aarch64: undefined cond_br condition "
                             "in '%.*s'\n", (int)sym.size, sym.str);
-                    free(src_blks); free(out_blks);
+                    free(src_blks); free(out_blks); free(jskip);
                     return MLIR_INVALID_HANDLE;
                 }
             }
@@ -3655,7 +4597,7 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
             if (plan.fuse) {
                 if (plan.zt) {
                     uint8_t r = use_val(&L, plan.zt_val, 9);
-                    if (!L.ok) { free(src_blks); free(out_blks); return MLIR_INVALID_HANDLE; }
+                    if (!L.ok) { free(src_blks); free(out_blks); free(jskip); return MLIR_INVALID_HANDLE; }
                     if (plan.zt_nz) emit_cbnz(ctx, cur, r, plan.zt_sf, br_t);
                     else            emit_cbz(ctx, cur, r, plan.zt_sf, br_t);
                 } else {
@@ -3668,13 +4610,13 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
             if (nso_t) {
                 L.cur = br_t;
                 emit_edge_copies(&L, term, 0);
-                if (!L.ok) { free(src_blks); free(out_blks); return MLIR_INVALID_HANDLE; }
+                if (!L.ok) { free(src_blks); free(out_blks); free(jskip); return MLIR_INVALID_HANDLE; }
                 emit_b(ctx, br_t, real_t);
             }
             if (nso_f) {
                 L.cur = br_f;
                 emit_edge_copies(&L, term, 1);
-                if (!L.ok) { free(src_blks); free(out_blks); return MLIR_INVALID_HANDLE; }
+                if (!L.ok) { free(src_blks); free(out_blks); free(jskip); return MLIR_INVALID_HANDLE; }
                 emit_b(ctx, br_f, real_f);
             }
         } else {
@@ -3682,13 +4624,16 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
             fprintf(stderr, "llvm->aarch64: block in '%.*s' ends in "
                     "unsupported terminator '%.*s'\n",
                     (int)sym.size, sym.str, (int)tn.size, tn.str);
-            free(src_blks); free(out_blks);
+            free(src_blks); free(out_blks); free(jskip);
             return MLIR_INVALID_HANDLE;
         }
     }
     free(src_blks);
     free(out_blks);
+    free(jskip);
 
+    rotate_simple_latch(ctx, out_reg);
+    prefer_false_fallthrough(ctx, out_reg);
     peephole_region(ctx, out_reg, slot_bytes);
 
     MLIR_NamedAttr attrs[1];
@@ -3711,7 +4656,9 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
 static MLIR_OpHandle select_func(MLIR_Context *ctx, MLIR_OpHandle fn,
                                  string sym, GlobalMap *gm) {
     MLIR_RegionHandle src_region = MLIR_GetOpRegion(ctx, fn, 0);
-    if (MLIR_GetRegionNumBlocks(ctx, src_region) > 1)
+    // One block or many: the CFG path register-allocates and folds addressing
+    // modes. The spill-everything body below is only the empty-region error.
+    if (MLIR_GetRegionNumBlocks(ctx, src_region) >= 1)
         return select_func_cfg(ctx, fn, sym, gm);
     if (MLIR_GetRegionNumBlocks(ctx, src_region) != 1) {
         A64_FAIL("llvm->aarch64: function '%.*s' has an empty body "
@@ -3769,7 +4716,7 @@ static MLIR_OpHandle select_func(MLIR_Context *ctx, MLIR_OpHandle fn,
 
     LowerCtx L = { ctx, &sm, out_reg, out_blk, sym, frame_size,
                    &am, slot_bytes, gm, nargs, NULL, &cm,
-                   NULL, MLIR_INVALID_HANDLE, NULL, NULL, NULL, true };
+                   NULL, MLIR_INVALID_HANDLE, NULL, NULL, NULL, NULL, true };
     MLIR_OpHandle term = lower_block_ops(&L, src_blk);
     if (!L.ok) return MLIR_INVALID_HANDLE;
 

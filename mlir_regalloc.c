@@ -184,6 +184,21 @@ static inline bool ra_shiftfuse(const RegTarget *T, MLIR_Context *c, MLIR_OpHand
                                 MLIR_ValueHandle *x) {
     return T->shiftfuse != NULL && a64_shiftfuse_uses(c, o, T->shiftfuse, x);
 }
+static inline bool ra_addrfuse(const RegTarget *T, MLIR_Context *c, MLIR_OpHandle o,
+                               MLIR_ValueHandle *base, MLIR_ValueHandle *idx) {
+    return T->addrfuse != NULL && a64_addrfuse_uses(c, o, T->addrfuse, base, idx);
+}
+// Address-fused load/store reads the GEP base and, when present, the dynamic
+// index. Returns 1 (base only) or 2 (base and index), or 0 if `op` is not fused.
+static int ra_addrfuse_ops(const RegTarget *T, MLIR_Context *c, MLIR_OpHandle o,
+                           MLIR_ValueHandle *out) {
+    MLIR_ValueHandle b, i;
+    if (!ra_addrfuse(T, c, o, &b, &i)) return 0;
+    out[0] = b;
+    if (i == MLIR_INVALID_HANDLE) return 1;
+    out[1] = i;
+    return 2;
+}
 
 static inline uint32_t ra_ctz64(uint64_t x) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -1002,6 +1017,18 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     weight[vi] += 1ull;
                 }
             }
+            {
+                MLIR_ValueHandle ax[2];
+                int nx = ra_addrfuse_ops(T, ctx, op, ax);
+                for (int u = 0; u < nx; u++) {
+                    uint32_t vi;
+                    if (RA_VMAP_GET(ax[u], &vi)) {
+                        if (up > last_use[vi]) last_use[vi] = up;
+                        if (up < first_pos[vi]) first_pos[vi] = up;
+                        weight[vi] += 1ull;
+                    }
+                }
+            }
             op_pos++;
         }
     } else {
@@ -1092,6 +1119,14 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                 if (ra_shiftfuse(T, ctx, op, &sfx)) {
                     uint32_t vi;
                     if (RA_VMAP_GET(sfx, &vi)) RA_RECORD_USE(vi, b, up, w);
+                }
+                {
+                    MLIR_ValueHandle ax[2];
+                    int nx = ra_addrfuse_ops(T, ctx, op, ax);
+                    for (int u = 0; u < nx; u++) {
+                        uint32_t vi;
+                        if (RA_VMAP_GET(ax[u], &vi)) RA_RECORD_USE(vi, b, up, w);
+                    }
                 }
                 op_pos++;
             }
@@ -1429,6 +1464,15 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             uint32_t vi;
                             if (RA_VMAP_GET(sfx, &vi) && glob_id[vi] != UINT32_MAX)
                                 a64_bs_set(live_g, glob_id[vi]);
+                        }
+                        {
+                            MLIR_ValueHandle ax[2];
+                            int nx = ra_addrfuse_ops(T, ctx, op, ax);
+                            for (int u = 0; u < nx; u++) {
+                                uint32_t vi;
+                                if (RA_VMAP_GET(ax[u], &vi) && glob_id[vi] != UINT32_MAX)
+                                    a64_bs_set(live_g, glob_id[vi]);
+                            }
                         }
                     }
                 }
@@ -2444,6 +2488,15 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                                 if (RA_VMAP_GET(sfx, &vi) && glob_id[vi] != UINT32_MAX)
                                     a64_bs_set(live_g, glob_id[vi]);
                             }
+                            {
+                                MLIR_ValueHandle ax[2];
+                                int nx = ra_addrfuse_ops(T, ctx, op, ax);
+                                for (int u = 0; u < nx; u++) {
+                                    uint32_t vi;
+                                    if (RA_VMAP_GET(ax[u], &vi) && glob_id[vi] != UINT32_MAX)
+                                        a64_bs_set(live_g, glob_id[vi]);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2838,6 +2891,19 @@ uint32_t mlir_regalloc_cfg(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         else if ((int32_t)i > last_use[vi])
                             last_use[vi] = (int32_t)i;
                     }
+                }
+            }
+            {
+                MLIR_ValueHandle ax[2];
+                int nx = ra_addrfuse_ops(T, ctx, op, ax);
+                for (int u = 0; u < nx; u++) {
+                    int32_t vi;
+                    if (!sm_get(&idx, ax[u], &vi)) continue;
+                    usedv[vi] = 1; use_cnt[vi]++;
+                    if ((int32_t)b != def_block[vi] || is_call)
+                        disq[vi] = 1;
+                    else if ((int32_t)i > last_use[vi])
+                        last_use[vi] = (int32_t)i;
                 }
             }
         }

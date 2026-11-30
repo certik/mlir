@@ -27,6 +27,12 @@ void mlir_llvm_constfold(MLIR_Context *ctx, MLIR_OpHandle module);
 // Exact-trip-count loop unroller (complete unroll <= 8, 4x unroll for trip % 4 == 0).
 void mlir_llvm_unroll(MLIR_Context *ctx, MLIR_OpHandle module);
 
+// Rewrite a straight-line f64 dot-product loop (`s += a[i]*b[i]`, constant
+// trip >= 2) into `llvm.call_intrinsic "tinyc.aarch64.fdot2"`. The aarch64
+// backend lowers that intrinsic to a 2-wide NEON fmla loop. No-op on loops
+// that do not match. Gated by the caller (aarch64 -O2); TINYC_NO_VECDOT disables it.
+void mlir_llvm_vecdot(MLIR_Context *ctx, MLIR_OpHandle module);
+
 // Interprocedural constant & signed-range propagation for internal (static) functions.
 void mlir_llvm_ipcp(MLIR_Context *ctx, MLIR_OpHandle module);
 

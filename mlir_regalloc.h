@@ -67,19 +67,24 @@ bool a64_memfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op, SlotMap *memfuse,
                       MLIR_ValueHandle *base, MLIR_ValueHandle *idx);
 bool a64_shiftfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op, SlotMap *shiftfuse,
                         MLIR_ValueHandle *xv);
+// If `op` is an address-fused load/store, output the GEP base and (when the
+// address has a dynamic index) that index. *idx is MLIR_INVALID_HANDLE for an
+// immediate-only fold. The GEP result itself is a spine and is not a use.
+bool a64_addrfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op, SlotMap *addrfuse,
+                       MLIR_ValueHandle *base, MLIR_ValueHandle *idx);
 
 // Register-pool + fold/fusion description for one target. Data only.
 //   pool[0..ncaller)        caller-saved physical registers
 //   pool[ncaller..npool)    callee-saved physical registers
 //   nhome                   # of top callee-saved regs reserved as unique
 //                           block-arg homes (block-local path)
-//   memfuse/memspine/shiftfuse  per-function fold/fusion maps, or NULL.
+//   memfuse/memspine/shiftfuse/addrfuse  per-function fold/fusion maps, or NULL.
 typedef struct RegTarget {
     int npool;
     int ncaller;
     int nhome;
     uint8_t pool[RA_MAXPOOL];
-    SlotMap *memfuse, *memspine, *shiftfuse;
+    SlotMap *memfuse, *memspine, *shiftfuse, *addrfuse;
     SlotMap *remat_skip;
     SlotMap *call_save_mask;    // optional: (ValueHandle)call_op -> live caller-saved pool bitmask
     uint32_t *call_save_used;   // optional: union of all masks written to call_save_mask

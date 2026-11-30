@@ -1884,6 +1884,10 @@ static int tinyc_main(void) {
                 mlir_llvm_dce(ctx, module);
                 mlir_llvm_arith_gvn(ctx, module);
                 mlir_llvm_licm(ctx, module);
+                // Before unroll, so the inner product is still a single fadd
+                // and not a 4-deep scalar chain. Wasm/x64 never see the intrinsic.
+                if ((emit_macho && macho_backend_llvm) || emit_aarch64)
+                    mlir_llvm_vecdot(ctx, module);
                 mlir_llvm_unroll(ctx, module);
                 mlir_llvm_constfold(ctx, module);
                 mlir_llvm_simplify_cfg(ctx, module);
