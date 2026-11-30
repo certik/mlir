@@ -372,8 +372,9 @@ uint32_t mlir_regalloc_fast(MLIR_Context *ctx, MLIR_RegionHandle reg,
         blk_nops[b] = (uint32_t)no;
         for (size_t i = 0; i < no; i++) {
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
-            if (MLIR_GetOpNumRegions(ctx, op) > 0) return RA_BAIL;
             MLIR_OpType oty = MLIR_GetOpType(ctx, op);
+            if ((oty == OP_TYPE_SCF_IF || oty == OP_TYPE_SCF_WHILE || oty == 0) &&
+                MLIR_GetOpNumRegions(ctx, op) > 0) return RA_BAIL;
             if (oty == OP_TYPE_LLVM_CALL) has_call = 1;
             else if (oty == OP_TYPE_LLVM_ALLOCA) {
                 if (g_ra_fast_allocas_n == g_ra_fast_allocas_cap) {
@@ -736,8 +737,9 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         size_t no = MLIR_GetBlockNumOps(ctx, bk);
         for (size_t i = 0; i < no; i++) {
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
-            if (MLIR_GetOpNumRegions(ctx, op) > 0) return RA_BAIL;
             MLIR_OpType oty = MLIR_GetOpType(ctx, op);
+            if ((oty == OP_TYPE_SCF_IF || oty == OP_TYPE_SCF_WHILE || oty == 0) &&
+                MLIR_GetOpNumRegions(ctx, op) > 0) return RA_BAIL;
             if (oty == OP_TYPE_LLVM_CALL) {
                 if (first_call[b] == UINT32_MAX) first_call[b] = (uint32_t)i;
                 if (n_calls_tot == call_pos_cap) {
