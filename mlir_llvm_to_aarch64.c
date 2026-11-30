@@ -3929,6 +3929,101 @@ static void peephole_logic(MLIR_Context *ctx, MLIR_BlockHandle blk) {
     }
     for (size_t k = 0; k < nd; k++) MLIR_EraseOp(ctx, drop[k]);
     free(drop);
+
+    // `and rd, rn, #m; cmp rd, #0` -> `tst rn, #m` when rd dies at the compare.
+    // The CRC bit test is this, with shifts between the and and the csel.
+    n = MLIR_GetBlockNumOps(ctx, blk);
+    MLIR_OpHandle *toss = (MLIR_OpHandle *)malloc((n ? n : 1) * sizeof(MLIR_OpHandle));
+    size_t nt = 0;
+    for (size_t oi = 0; oi < n; oi++) {
+        MLIR_OpHandle andop = MLIR_GetBlockOp(ctx, blk, oi);
+        if (MLIR_GetOpType(ctx, andop) != OP_TYPE_AARCH64_LOGIC_IMM) continue;
+        uint64_t av = (uint64_t)MLIR_GetOpInlineI64(ctx, andop);
+        if (((av >> 12) & 63u) != 0) continue;          // and, not orr/eor
+        if (((av >> 31) & 1u) != 0) continue;            // already flag-setting
+        int rd = (int)(av & 63u);
+        int rn = (int)((av >> 6) & 63u);
+        size_t j = oi + 1;
+        int dead = 1;
+        for (; j < n && j < oi + 12; j++) {
+            MLIR_OpHandle mid = MLIR_GetBlockOp(ctx, blk, j);
+            if (MLIR_GetOpType(ctx, mid) == OP_TYPE_AARCH64_CMP_IMM) break;
+            if (!a64_logic_gap_ok(ctx, mid, rd)) { dead = 0; break; }
+            if (rn != rd && !a64_logic_gap_ok(ctx, mid, rn)) { dead = 0; break; }
+        }
+        if (!dead || j >= n) continue;
+        MLIR_OpHandle cmp = MLIR_GetBlockOp(ctx, blk, j);
+        int32_t crn, cimm;
+        if (!a64_attr_i(ctx, cmp, MLIR_KEY_RN, &crn) || crn != rd) continue;
+        if (!a64_attr_i(ctx, cmp, MLIR_KEY_IMM12, &cimm) || cimm != 0) continue;
+        int flags_ok = 1;
+        size_t user = j + 1;
+        for (; user < n && user < j + 8; user++) {
+            MLIR_OpHandle u = MLIR_GetBlockOp(ctx, blk, user);
+            MLIR_OpType ut = MLIR_GetOpType(ctx, u);
+            if (ut == OP_TYPE_AARCH64_CSEL || ut == OP_TYPE_AARCH64_CSET ||
+                ut == OP_TYPE_AARCH64_B_COND) break;
+            if (!a64_logic_gap_ok(ctx, u, rd)) { flags_ok = 0; break; }
+            if (rn != rd && !a64_logic_gap_ok(ctx, u, rn)) { flags_ok = 0; break; }
+        }
+        if (!flags_ok || user >= n) continue;
+        MLIR_OpType ut = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, user));
+        if (ut != OP_TYPE_AARCH64_CSEL && ut != OP_TYPE_AARCH64_CSET &&
+            ut != OP_TYPE_AARCH64_B_COND) continue;
+        // rd must be dead after the compare. Unknown ops are treated as reads.
+        int live = 0;
+        for (size_t u = j + 1; u < n; u++) {
+            MLIR_OpHandle later = MLIR_GetBlockOp(ctx, blk, u);
+            MLIR_OpType lt = MLIR_GetOpType(ctx, later);
+            int32_t lr = -1, ln = -1, lm = -1;
+            int reads = 0, writes = 0, known = 1;
+            switch (lt) {
+            case OP_TYPE_AARCH64_MOVZ: case OP_TYPE_AARCH64_MOVK:
+            case OP_TYPE_AARCH64_CSET:
+                if (a64_attr_i(ctx, later, MLIR_KEY_RD, &lr) && lr == rd) writes = 1;
+                break;
+            case OP_TYPE_AARCH64_ASR_IMM: case OP_TYPE_AARCH64_LSR_IMM:
+            case OP_TYPE_AARCH64_LSL_IMM: case OP_TYPE_AARCH64_ADD_IMM:
+            case OP_TYPE_AARCH64_SUB_IMM: case OP_TYPE_AARCH64_MOV_X:
+            case OP_TYPE_AARCH64_UXTW: case OP_TYPE_AARCH64_SXTW:
+                if (a64_attr_i(ctx, later, MLIR_KEY_RN, &ln) && ln == rd) reads = 1;
+                if (a64_attr_i(ctx, later, MLIR_KEY_RD, &lr) && lr == rd) writes = 1;
+                break;
+            case OP_TYPE_AARCH64_ADD_REG: case OP_TYPE_AARCH64_SUB_REG:
+            case OP_TYPE_AARCH64_AND_REG: case OP_TYPE_AARCH64_ORR_REG:
+            case OP_TYPE_AARCH64_EOR_REG: case OP_TYPE_AARCH64_CSEL:
+                if (a64_attr_i(ctx, later, MLIR_KEY_RN, &ln) && ln == rd) reads = 1;
+                if (a64_attr_i(ctx, later, MLIR_KEY_RM, &lm) && lm == rd) reads = 1;
+                if (a64_attr_i(ctx, later, MLIR_KEY_RD, &lr) && lr == rd) writes = 1;
+                break;
+            case OP_TYPE_AARCH64_LOGIC_IMM:
+                if (a64_attr_i(ctx, later, MLIR_KEY_RN, &ln) && ln == rd) reads = 1;
+                if (a64_attr_i(ctx, later, MLIR_KEY_RD, &lr) && lr == rd) writes = 1;
+                break;
+            case OP_TYPE_AARCH64_CMP_IMM: case OP_TYPE_AARCH64_CMP_REG:
+                if (a64_attr_i(ctx, later, MLIR_KEY_RN, &ln) && ln == rd) reads = 1;
+                if (lt == OP_TYPE_AARCH64_CMP_REG &&
+                    a64_attr_i(ctx, later, MLIR_KEY_RM, &lm) && lm == rd) reads = 1;
+                break;
+            default:
+                known = 0;
+                break;
+            }
+            if (!known || reads) { live = 1; break; }
+            if (writes) break;
+        }
+        if (live) continue;
+        // TST the source. When the and overwrote its own source, that source
+        // register still holds the pre-and value once the and is removed.
+        int src = rn;
+        uint64_t tv = (av & ~63ull) | 31ull;             // rd = wzr
+        tv = (tv & ~(63ull << 6)) | ((uint64_t)(src & 63) << 6);
+        tv |= 1ull << 31;                                // set flags
+        MLIR_RewriteVoidInlineI64(ctx, andop, OP_TYPE_AARCH64_LOGIC_IMM, (int64_t)tv);
+        toss[nt++] = cmp;
+    }
+    for (size_t k = 0; k < nt; k++) MLIR_EraseOp(ctx, toss[k]);
+    free(toss);
 }
 
 static void peephole_region(MLIR_Context *ctx, MLIR_RegionHandle reg,
