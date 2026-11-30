@@ -322,6 +322,16 @@ typedef struct {
     string     wasm_export_name;
     uint16_t   file_id;
     int        line;
+    // Collected during parsing of the function body (avoids a full AST pre-walk in emit.c).
+    string    *addr_taken;
+    size_t     n_addr_taken, cap_addr_taken;
+    uint64_t   addr_taken_bloom;
+    string    *mutated;
+    size_t     n_mutated, cap_mutated;
+    uint64_t   mutated_bloom;
+    string    *labels;
+    size_t     n_labels, cap_labels;
+    bool       has_goto;
 } Func;
 
 DEFINE_VECTOR_FOR_TYPE(Func*, VecFuncPtr)
@@ -344,6 +354,10 @@ typedef struct StructDef {
     int            line;
     bool           is_union;
     bool           layout_computed;
+    bool           size_cached;
+    bool           align_cached;
+    int64_t        cached_size;
+    int64_t        cached_align;
 } StructDef;
 
 DEFINE_VECTOR_FOR_TYPE(StructDef*, VecStructDefPtr)

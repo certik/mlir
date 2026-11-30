@@ -51,6 +51,7 @@ typedef struct {
     // around the body). Used to mangle function-local `static`
     // variables into unique module-scope global names.
     string cur_func_name;
+    Func  *cur_func;
     int    static_local_counter;
     Stmt  *cur_switch;
     int    switch_label_counter;
@@ -59,6 +60,59 @@ typedef struct {
 
 static bool parse_sig_type(P *p, Type *out);
 static void wrap_ptr_to_ptr(P *p, Type *out);
+
+static inline void parse_record_mutated(P *p, string name) {
+    Func *f = p->cur_func;
+    if (!f || name.size == 0) return;
+    uint32_t bit = ((uint32_t)(unsigned char)name.str[0] * 31u + (uint32_t)name.size) & 63u;
+    if ((f->mutated_bloom >> bit) & 1u) {
+        size_t n = name.size;
+        char c0 = name.str[0];
+        for (size_t i = 0; i < f->n_mutated; i++) {
+            string m = f->mutated[i];
+            if (m.size == n && m.str[0] == c0 && str_eq(m, name))
+                return;
+        }
+    }
+    f->mutated_bloom |= (1ull << bit);
+    if (f->n_mutated == f->cap_mutated) {
+        size_t cap = f->cap_mutated ? f->cap_mutated * 2 : 16;
+        string *na = arena_new_array(p->arena, string, cap);
+        for (size_t i = 0; i < f->n_mutated; i++) na[i] = f->mutated[i];
+        f->mutated = na;
+        f->cap_mutated = cap;
+    }
+    f->mutated[f->n_mutated++] = name;
+}
+
+static inline void parse_record_addr_taken(P *p, string name) {
+    Func *f = p->cur_func;
+    if (!f || name.size == 0) return;
+    uint32_t bit = ((uint32_t)(unsigned char)name.str[0] * 31u + (uint32_t)name.size) & 63u;
+    f->addr_taken_bloom |= (1ull << bit);
+    if (f->n_addr_taken == f->cap_addr_taken) {
+        size_t cap = f->cap_addr_taken ? f->cap_addr_taken * 2 : 8;
+        string *na = arena_new_array(p->arena, string, cap);
+        for (size_t i = 0; i < f->n_addr_taken; i++) na[i] = f->addr_taken[i];
+        f->addr_taken = na;
+        f->cap_addr_taken = cap;
+    }
+    f->addr_taken[f->n_addr_taken++] = name;
+    parse_record_mutated(p, name);
+}
+
+static inline void parse_record_label(P *p, string name) {
+    Func *f = p->cur_func;
+    if (!f || name.size == 0) return;
+    if (f->n_labels == f->cap_labels) {
+        size_t cap = f->cap_labels ? f->cap_labels * 2 : 4;
+        string *na = arena_new_array(p->arena, string, cap);
+        for (size_t i = 0; i < f->n_labels; i++) na[i] = f->labels[i];
+        f->labels = na;
+        f->cap_labels = cap;
+    }
+    f->labels[f->n_labels++] = name;
+}
 
 static TcTok cur(P *p) { return p->toks[p->i]; }
 static TcTok peek(P *p, size_t k) { return p->toks[p->i + k < p->n ? p->i + k : p->n - 1]; }
@@ -696,6 +750,7 @@ static Expr *parse_postfix(P *p, Expr *base) {
             Expr *as = new_expr(p, EX_ASSIGN, line);
             as->lvalue = base; as->rhs = bin;
             as->is_post_step = true;
+            if (base && base->kind == EX_VAR) parse_record_mutated(p, base->name);
             base = as;
             continue;
         }
@@ -942,6 +997,7 @@ static Expr *parse_primary(P *p) {
         p->i++;
         Expr *e = new_expr(p, EX_ADDR, t.line);
         e->lhs = parse_primary(p);
+        if (e->lhs && e->lhs->kind == EX_VAR) parse_record_addr_taken(p, e->lhs->name);
         return e;
     }
     case TC_TK_STAR: {
@@ -962,6 +1018,7 @@ static Expr *parse_primary(P *p) {
         Expr *as = new_expr(p, EX_ASSIGN, t.line);
         as->lvalue = target; as->rhs = bin;
         as->is_compound = true;
+        if (target && target->kind == EX_VAR) parse_record_mutated(p, target->name);
         return as;
     }
     case TC_TK_KW_SIZEOF:
@@ -1134,6 +1191,7 @@ static Expr *parse_assign_or_or(P *p) {
         Expr *e = new_expr(p, EX_ASSIGN, line);
         e->lvalue = lhs; e->rhs = bin;
         e->is_compound = true;
+        if (lhs && lhs->kind == EX_VAR) parse_record_mutated(p, lhs->name);
         return e;
     }
     if (cur(p).kind == TC_TK_ASSIGN) {
@@ -1143,6 +1201,7 @@ static Expr *parse_assign_or_or(P *p) {
         Expr *e = new_expr(p, EX_ASSIGN, line);
         e->lvalue = lhs;
         e->rhs = rhs;
+        if (lhs && lhs->kind == EX_VAR) parse_record_mutated(p, lhs->name);
         return e;
     }
     return lhs;
@@ -1943,6 +2002,7 @@ static Stmt *parse_stmt(P *p) {
         expect(p, TC_TK_IDENT, str_lit("expected label after 'goto'"));
         Stmt *s = new_stmt(p, ST_GOTO, t.line);
         s->name = tc_tok_text(nm);
+        if (p->cur_func) p->cur_func->has_goto = true;
         expect(p, TC_TK_SEMI, str_lit("expected ';' after goto"));
         return s;
     }
@@ -1952,6 +2012,7 @@ static Stmt *parse_stmt(P *p) {
         p->i += 2;  // consume IDENT and ':'
         Stmt *s = new_stmt(p, ST_LABEL, t.line);
         s->name = tc_tok_text(t);
+        parse_record_label(p, s->name);
         return s;
     }
     if (t.kind == TC_TK_KW_RETURN) {
@@ -2104,6 +2165,7 @@ static Stmt *parse_stmt(P *p) {
     if (t.kind == TC_TK_KW_SWITCH) {
         p->i++;
         Stmt *s = new_stmt(p, ST_SWITCH, t.line);
+        if (p->cur_func) p->cur_func->has_goto = true;
         expect(p, TC_TK_LPAREN, str_lit("expected '('"));
         s->expr = parse_expr(p);
         expect(p, TC_TK_RPAREN, str_lit("expected ')'"));
@@ -2765,9 +2827,12 @@ static Func *parse_func(P *p) {
         return f;
     }
     string saved_func = p->cur_func_name;
+    Func *saved_func_ptr = p->cur_func;
     p->cur_func_name = f->name;
+    p->cur_func = f;
     parse_block(p, &f->body);
     p->cur_func_name = saved_func;
+    p->cur_func = saved_func_ptr;
     return f;
 }
 

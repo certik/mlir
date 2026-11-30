@@ -5960,7 +5960,7 @@ static void emit_stmt(E *e, Scope *sc, Stmt *st) {
             // name to that global; do not allocate a stack slot and do
             // not re-emit the initializer (the Global captures it).
             if (st->extra && st->extra->decl_static_global_sym.size > 0) {
-                resolve_array_len(e, sc, st->decl_type);
+                if (st->decl_type->array_len_expr) resolve_array_len(e, sc, st->decl_type);
                 sy->type.array_len = st->decl_type->array_len;
                 sy->is_global = true;
                 sy->global_sym = st->extra->decl_static_global_sym;
@@ -5975,7 +5975,7 @@ static void emit_stmt(E *e, Scope *sc, Stmt *st) {
             infer_unsized_array_len(e, st);
             // Constant-expression array length, e.g. `T arr[sizeof(x)/sizeof(x[0])]`.
             // Fold against the current scope so sizeof of in-scope locals works.
-            resolve_array_len(e, sc, st->decl_type);
+            if (st->decl_type->array_len_expr) resolve_array_len(e, sc, st->decl_type);
             sy->type.array_len = st->decl_type->array_len;
 
             // C semantics: an identifier's scope begins immediately after its
@@ -7089,33 +7089,52 @@ static bool is_mutated(E *e, string name) {
 
 // Record every `&name` and assignment target `name = ...` in `ex` / `st`.
 static void collect_addr_taken_expr(E *e, Expr *ex) {
-    if (!ex) return;
-    uint8_t k = ex->kind;
-    if (k == EX_INT || k == EX_VAR || k == EX_STR || k == EX_FLOAT || k == EX_NULL) return;
-    if (k == EX_ADDR && ex->lhs && ex->lhs->kind == EX_VAR) {
-        string an = ex->lhs->name;
-        if (an.size > 0) {
-            uint32_t bit = ((uint32_t)(unsigned char)an.str[0] * 31u + (uint32_t)an.size) & 63u;
-            e->addr_taken_bloom |= (1ull << bit);
+    while (ex) {
+        uint8_t k = ex->kind;
+        if (k == EX_INT || k == EX_VAR || k == EX_STR || k == EX_FLOAT || k == EX_NULL) return;
+        if (k == EX_ADDR && ex->lhs && ex->lhs->kind == EX_VAR) {
+            string an = ex->lhs->name;
+            if (an.size > 0) {
+                uint32_t bit = ((uint32_t)(unsigned char)an.str[0] * 31u + (uint32_t)an.size) & 63u;
+                e->addr_taken_bloom |= (1ull << bit);
+            }
+            if (e->n_addr_taken == e->cap_addr_taken) {
+                size_t cap = e->cap_addr_taken ? e->cap_addr_taken * 2 : 8;
+                string *na = arena_new_array(e->arena, string, cap);
+                for (size_t i = 0; i < e->n_addr_taken; i++) na[i] = e->addr_taken[i];
+                e->addr_taken = na;
+                e->cap_addr_taken = cap;
+            }
+            e->addr_taken[e->n_addr_taken++] = an;
+            record_mutated(e, an);
+            return;
         }
-        if (e->n_addr_taken == e->cap_addr_taken) {
-            size_t cap = e->cap_addr_taken ? e->cap_addr_taken * 2 : 8;
-            string *na = arena_new_array(e->arena, string, cap);
-            for (size_t i = 0; i < e->n_addr_taken; i++) na[i] = e->addr_taken[i];
-            e->addr_taken = na;
-            e->cap_addr_taken = cap;
+        if (k == EX_ASSIGN && ex->lvalue && ex->lvalue->kind == EX_VAR) {
+            record_mutated(e, ex->lvalue->name);
         }
-        e->addr_taken[e->n_addr_taken++] = ex->lhs->name;
-        record_mutated(e, ex->lhs->name);
-    } else if (k == EX_ASSIGN && ex->lvalue && ex->lvalue->kind == EX_VAR) {
-        record_mutated(e, ex->lvalue->name);
-    }
-    if (ex->lhs) collect_addr_taken_expr(e, ex->lhs);
-    if (ex->rhs) collect_addr_taken_expr(e, ex->rhs);
-    if (ex->lvalue) collect_addr_taken_expr(e, ex->lvalue);
-    if (ex->extra) {
-        for (size_t i = 0; i < ex->extra->args.size; i++)
-            collect_addr_taken_expr(e, ex->extra->args.data[i]);
+        if (ex->extra) {
+            size_t na = ex->extra->args.size;
+            Expr **ad = ex->extra->args.data;
+            for (size_t i = 0; i < na; i++) {
+                Expr *a = ad[i];
+                if (a && a->kind != EX_INT && a->kind != EX_VAR && a->kind != EX_STR && a->kind != EX_FLOAT && a->kind != EX_NULL)
+                    collect_addr_taken_expr(e, a);
+            }
+        }
+        Expr *l = ex->lhs, *r = ex->rhs, *lv = ex->lvalue;
+        if (lv && (lv->kind == EX_INT || lv->kind == EX_VAR || lv->kind == EX_STR || lv->kind == EX_FLOAT || lv->kind == EX_NULL)) lv = NULL;
+        if (r && (r->kind == EX_INT || r->kind == EX_VAR || r->kind == EX_STR || r->kind == EX_FLOAT || r->kind == EX_NULL)) r = NULL;
+        if (l && (l->kind == EX_INT || l->kind == EX_VAR || l->kind == EX_STR || l->kind == EX_FLOAT || l->kind == EX_NULL)) l = NULL;
+        if (lv) {
+            if (r) collect_addr_taken_expr(e, r);
+            if (l) collect_addr_taken_expr(e, l);
+            ex = lv;
+        } else if (r) {
+            if (l) collect_addr_taken_expr(e, l);
+            ex = r;
+        } else {
+            ex = l;
+        }
     }
 }
 
@@ -7213,14 +7232,25 @@ static MLIR_OpHandle emit_func(E *e, Func *f) {
     e->terminated = false;
     e->next_ssa = 0;
     e->labels = NULL;
-    // Single pre-pass: collect ST_LABEL blocks, &name addr-taken vars, and
-    // mutated vars in one AST walk.
-    e->n_addr_taken = 0;
-    e->addr_taken_bloom = 0;
-    e->n_mutated = 0;
-    e->mutated_bloom = 0;
-    e->has_goto = false;
-    collect_addr_taken(e, f->body);
+    // Metadata (addr_taken, mutated, labels, has_goto) was collected during
+    // parsing while AST nodes were hot in L1 — no second AST walk needed.
+    e->addr_taken = f->addr_taken;
+    e->n_addr_taken = f->n_addr_taken;
+    e->cap_addr_taken = f->cap_addr_taken;
+    e->addr_taken_bloom = f->addr_taken_bloom;
+    e->mutated = f->mutated;
+    e->n_mutated = f->n_mutated;
+    e->cap_mutated = f->cap_mutated;
+    e->mutated_bloom = f->mutated_bloom;
+    e->has_goto = f->has_goto;
+    for (size_t i = 0; i < f->n_labels; i++) {
+        struct LabelBlock *lb = arena_new(e->arena, struct LabelBlock);
+        lb->name = f->labels[i];
+        lb->block = MLIR_CreateBlock(e->ctx);
+        MLIR_AppendRegionBlock(e->ctx, e->func_region, lb->block);
+        lb->next = e->labels;
+        e->labels = lb;
+    }
 
     size_t arg_off = 0;
     if (sig->sret) {
@@ -7702,10 +7732,13 @@ static int64_t type_size(E *e, Type t) {
     if (t.kind == TY_STRUCT) {
         StructDef *sd = find_struct(e, t.struct_name);
         if (!sd) return 0;
+        if (sd->size_cached) return sd->cached_size;
         if (sd->is_union) {
             MLIR_TypeHandle elem; int64_t es, c;
             union_blob_layout(e, sd, &elem, &es, &c);
-            return es * c;
+            sd->cached_size = es * c;
+            sd->size_cached = true;
+            return sd->cached_size;
         }
         struct_compute_layout(sd);
         int64_t off = 0, max_align = 1;
@@ -7721,20 +7754,20 @@ static int64_t type_size(E *e, Type t) {
             off += fs;
         }
         if (max_align > 0) off = (off + max_align - 1) / max_align * max_align;
+        sd->cached_size = off;
+        sd->size_cached = true;
         return off;
     }
     if (t.kind == TY_ARRAY_STRUCT) {
-        // Inline the TY_STRUCT branch by name rather than recursing
-        // with a Type-by-value parameter — passing a Type with
-        // `kind == TY_STRUCT` re-into `type_size` (which itself takes
-        // `Type` by value) hit a clang -Os miscompile on wasm32-wasi
-        // that returned 0 for the array's element size.
         StructDef *sd = find_struct(e, t.struct_name);
         if (!sd) return 0;
+        if (sd->size_cached) return sd->cached_size * t.array_len;
         if (sd->is_union) {
             MLIR_TypeHandle elem; int64_t es, c;
             union_blob_layout(e, sd, &elem, &es, &c);
-            return es * c * t.array_len;
+            sd->cached_size = es * c;
+            sd->size_cached = true;
+            return sd->cached_size * t.array_len;
         }
         struct_compute_layout(sd);
         int64_t off = 0, max_align = 1;
@@ -7749,6 +7782,8 @@ static int64_t type_size(E *e, Type t) {
             off += fs;
         }
         if (max_align > 0) off = (off + max_align - 1) / max_align * max_align;
+        sd->cached_size = off;
+        sd->size_cached = true;
         return off * t.array_len;
     }
     return 0;
@@ -7770,11 +7805,14 @@ static int64_t type_align(E *e, Type t) {
     if (t.kind == TY_STRUCT) {
         StructDef *sd = find_struct(e, t.struct_name);
         if (!sd) return 1;
+        if (sd->align_cached) return sd->cached_align;
         int64_t a = 1;
         for (size_t i = 0; i < sd->fields.size; i++) {
             int64_t fa = type_align(e, sd->fields.data[i].type);
             if (fa > a) a = fa;
         }
+        sd->cached_align = a;
+        sd->align_cached = true;
         return a;
     }
     if (t.kind == TY_ARRAY_STRUCT) {
