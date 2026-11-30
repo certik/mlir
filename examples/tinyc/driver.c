@@ -157,8 +157,6 @@ static void ts_report(void) {
     ts_print_row("total", total, total);
 }
 
-extern string read_file_ok(Arena *arena, string path);
-
 static int write_string_to_file(string out, const char *path) {
     size_t plen = 0; while (path[plen]) plen++;
     platform_fd_t fd = platform_path_open(path, plen,

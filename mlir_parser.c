@@ -13,17 +13,6 @@
 #include "mlir_api.h"
 #include "op_parsers.h"
 
-// Forward decls for helper scanners (moved to op_parsers.h)
-
-// Parse a single MLIR type token into a string.
-// Handles:
-// - bare types like `i32`, `tensor`
-// - dialect types starting with '!' like `!tt.ptr`
-// - optional nested angle bracket payloads like `<...>` with proper depth
-// On success, consumes the tokens that form the type and writes the
-// concatenated textual form to `*out`. Returns true if a type was parsed.
-bool parse_type_string(Parser *parser, string *out);
-
 // Symbol table implementation
 void symbol_table_init(Arena *arena, ScopedSymbolTable *st) {
     st->scope_capacity = 8;
@@ -525,8 +514,6 @@ bool parse_type_string(Parser *parser, string *out) {
 
 
 
-
-MLIR_OpHandle parse_operation(Parser *parser);
 
 MLIR_BlockHandle parse_block(Parser *parser) {
     MLIR_BlockHandle block = MLIR_INVALID_HANDLE;

@@ -10,15 +10,30 @@
 #
 #  1. Every .c from examples/tinyc/tinyc_sources.sh (all of them, not only the
 #     unity subset), tests/upstream_main.c and $PLATFORM_C is compiled
-#     separately with -fsyntax-only -Wmissing-prototypes
+#     separately with -fsyntax-only -Wmissing-prototypes -Wundef
 #     -Werror=implicit-function-declaration -Werror, once as the debug native
 #     build compiles it (-DMLIR_API_CHECKS) and once as the release builds do
-#     (-DNDEBUG). -Wmissing-prototypes forces every external function to be
-#     declared in a header (or be static), so callers in other files never
-#     depend on an implicit or locally redeclared prototype.
+#     (-DNDEBUG).
 #  2. Every project-owned header is compiled alone (`#include "<hdr>"` from
-#     stdin) to check that it is self-contained.
+#     stdin), with the same flags and define variants, to check that it is
+#     self-contained.
 #
+# What the flags buy:
+#   * Compiling each .c separately with -Werror=implicit-function-declaration
+#     catches a type, macro or function that a file only gets from an earlier
+#     .c in the unity TU.
+#   * -Wmissing-prototypes makes every external function either static or
+#     declared before its definition. That declaration should be in the
+#     header its callers include; the flag alone does not enforce that (a
+#     declaration earlier in the same .c also satisfies it, and a caller can
+#     still write its own `extern` prototype). For a function defined in the
+#     unity TU, such a local redeclaration cannot silently disagree with the
+#     definition, though: the definition and every redeclaration meet in that
+#     one TU, so a mismatch is a "conflicting types" error. A file that also
+#     includes the declaring header gets the same error in its own compile.
+#   * -Wundef catches a `#if FOO` on a macro the file never defines or
+#     includes, which in the unity TU could silently pick up a macro leaked
+#     by an earlier .c.
 # Any diagnostic (warning or error) fails the check. Runs in well under a
 # second on a multi-core machine.
 #
@@ -34,7 +49,7 @@ cd "$(dirname "$0")/.."
 
 . examples/tinyc/tinyc_sources.sh
 
-FLAGS="-fsyntax-only -I corec -I . -Wmissing-prototypes -Werror=implicit-function-declaration -Werror"
+FLAGS="-fsyntax-only -I corec -I . -Wmissing-prototypes -Wundef -Werror=implicit-function-declaration -Werror"
 
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 
@@ -77,7 +92,8 @@ trap 'rm -rf "$OUT_DIR"' EXIT
     echo "c -DPLATFORM_SKIP_ENTRY,-DMLIR_API_CHECKS $PLATFORM_C"
     echo "c -DPLATFORM_SKIP_ENTRY,-DNDEBUG $PLATFORM_C"
     for h in $HEADERS; do
-        echo "h - $h"
+        echo "h -DMLIR_API_CHECKS $h"
+        echo "h -DNDEBUG $h"
     done
 } > "$OUT_DIR/jobs"
 
@@ -85,7 +101,7 @@ trap 'rm -rf "$OUT_DIR"' EXIT
 # non-zero exit status is a failure.
 run_one() {
     kind="$1"; defs="$2"; path="$3"; out="$4"
-    if [ "$defs" = "-" ]; then defs=""; else defs="$(echo "$defs" | tr ',' ' ')"; fi
+    defs="$(echo "$defs" | tr ',' ' ')"
     if [ "$kind" = "c" ]; then
         # shellcheck disable=SC2086
         $CC $FLAGS $defs "$path" > "$out" 2>&1 || echo "(exit status $?)" >> "$out"
