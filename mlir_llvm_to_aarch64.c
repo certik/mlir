@@ -2183,7 +2183,13 @@ static bool collect_allocas(MLIR_Context *ctx, SlotMap *am,
     return true;
 }
 
-typedef struct { uint32_t slot_off; uint32_t target_off; } PtrReloc;
+// fn_target.size > 0: the slot holds that function's address plus target_off
+// (a byte addend). Otherwise target_off is an offset in the data blob.
+typedef struct {
+    uint32_t slot_off;
+    uint32_t target_off;
+    string fn_target;
+} PtrReloc;
 
 // ---------------------------------------------------------------------------
 // Pre-scan the module for `llvm.mlir.global` ops. Each global gets an
@@ -2196,13 +2202,72 @@ typedef struct { uint32_t slot_off; uint32_t target_off; } PtrReloc;
 // return) become an internal data->data pointer reloc (emitted as an
 // `aarch64.data_ptr`). Absent values are zero-filled. Returns false on an
 // unsupported global.
-typedef struct { uint32_t slot_off; string target; } A64PendingReloc;
+typedef struct {
+    uint32_t slot_off;
+    string target;
+    string owner;
+    int64_t addend;
+} A64PendingReloc;
 typedef struct {
     uint32_t base_off;
     A64PendingReloc **pend;
     size_t *pend_cap;
     size_t *n_pend;
+    string owner;
+    int64_t addend;
 } A64RelocCtx;
+
+static int a64_global_fail_reports;
+
+static void a64_report_global(string name, const char *why) {
+    if (a64_global_fail_reports == 80) {
+        fprintf(stderr, "llvm->aarch64: further unsupported module-level globals omitted\n");
+    }
+    if (a64_global_fail_reports >= 80) {
+        a64_global_fail_reports++;
+        return;
+    }
+    a64_global_fail_reports++;
+    fprintf(stderr, "llvm->aarch64: unsupported module-level global '%.*s': %s\n",
+            name.str ? (int)name.size : 0, name.str ? name.str : "",
+            why ? why : "unknown");
+}
+
+static const char *a64_attr_kind_name(MLIR_AttrKind k) {
+    switch (k) {
+    case MLIR_ATTR_KIND_INTEGER: return "integer";
+    case MLIR_ATTR_KIND_FLOAT:   return "float";
+    case MLIR_ATTR_KIND_STRING:  return "string";
+    case MLIR_ATTR_KIND_BOOL:    return "bool";
+    case MLIR_ATTR_KIND_ARRAY:   return "array";
+    case MLIR_ATTR_KIND_DICT:    return "dictionary";
+    case MLIR_ATTR_KIND_TYPE:    return "type";
+    default:                     return "other";
+    }
+}
+
+// First few ops of a global's initializer region, for the diagnostic.
+static void a64_region_ops(MLIR_Context *ctx, MLIR_OpHandle op, char *buf, size_t cap) {
+    if (cap == 0) return;
+    buf[0] = 0;
+    if (MLIR_GetOpNumRegions(ctx, op) == 0 ||
+        MLIR_GetRegionNumBlocks(ctx, MLIR_GetOpRegion(ctx, op, 0)) == 0) {
+        snprintf(buf, cap, "no region");
+        return;
+    }
+    MLIR_BlockHandle blk = MLIR_GetRegionBlock(ctx, MLIR_GetOpRegion(ctx, op, 0), 0);
+    size_t nb = MLIR_GetBlockNumOps(ctx, blk);
+    size_t lim = nb < 6 ? nb : 6;
+    size_t used = 0;
+    for (size_t i = 0; i < lim; i++) {
+        string n = MLIR_GetOpTypeName(ctx, MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, i)));
+        int wr = snprintf(buf + used, cap - used, "%s%.*s",
+                          i ? " " : "", (int)n.size, n.str ? n.str : "");
+        if (wr < 0 || (size_t)wr >= cap - used) { buf[cap - 1] = 0; return; }
+        used += (size_t)wr;
+    }
+    if (nb > lim) snprintf(buf + used, cap - used, " ...(%zu ops)", nb);
+}
 
 static void a64_on_global_reloc(void *ud, unsigned rel_off, string target) {
     A64RelocCtx *rc = (A64RelocCtx *)ud;
@@ -2212,7 +2277,35 @@ static void a64_on_global_reloc(void *ud, unsigned rel_off, string target) {
     }
     (*rc->pend)[*rc->n_pend].slot_off = rc->base_off + rel_off;
     (*rc->pend)[*rc->n_pend].target = target;
+    (*rc->pend)[*rc->n_pend].owner = rc->owner;
+    (*rc->pend)[*rc->n_pend].addend = rc->addend;
     (*rc->n_pend)++;
+}
+
+// True when `name` is a function this module will emit (a body, or a
+// setjmp/longjmp declaration replaced by a synthesized function).
+static bool a64_sym_eq(string a, string b) {
+    if (a.size && a.str && a.str[0] == '@') { a.str++; a.size--; }
+    if (b.size && b.str && b.str[0] == '@') { b.str++; b.size--; }
+    return a.size == b.size && (a.size == 0 || memcmp(a.str, b.str, a.size) == 0);
+}
+
+static bool a64_module_defines_func(MLIR_Context *ctx, MLIR_BlockHandle mb, string name) {
+    size_t no = MLIR_GetBlockNumOps(ctx, mb);
+    for (size_t i = 0; i < no; i++) {
+        MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
+        if (MLIR_GetOpType(ctx, op) != OP_TYPE_LLVM_FUNC) continue;
+        MLIR_AttributeHandle sa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_SYM_NAME);
+        if (sa == MLIR_INVALID_HANDLE) continue;
+        string sym = MLIR_GetAttributeString(ctx, sa);
+        if (sym.size && sym.str && sym.str[0] == '@') { sym.str++; sym.size--; }
+        if (!a64_sym_eq(sym, name)) continue;
+        if (func_has_body(ctx, op)) return true;
+        // Declared, then synthesized below when the declaration is seen.
+        if (sym.size == 14 && memcmp(sym.str, "__tinyc_setjmp", 14) == 0) return true;
+        if (sym.size == 15 && memcmp(sym.str, "__tinyc_longjmp", 15) == 0) return true;
+    }
+    return false;
 }
 
 static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
@@ -2235,6 +2328,8 @@ static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
 
     uint8_t *blob = NULL;
     uint32_t blen = 0, bcap = 0;
+    bool failed = false;
+    a64_global_fail_reports = 0;
 
     for (size_t i = 0; i < nops; i++) {
         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
@@ -2242,14 +2337,27 @@ static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
 
         MLIR_AttributeHandle na = MLIR_GetOpAttr(ctx, op, MLIR_KEY_SYM_NAME);
         MLIR_AttributeHandle ta = MLIR_GetOpAttr(ctx, op, MLIR_KEY_GLOBAL_TYPE);
+        string name = (string){0};
+        if (na != MLIR_INVALID_HANDLE) name = MLIR_GetAttributeString(ctx, na);
         if (na == MLIR_INVALID_HANDLE || ta == MLIR_INVALID_HANDLE) {
-            free(blob); free(pend); return false;
+            a64_report_global(name, na == MLIR_INVALID_HANDLE
+                              ? "missing sym_name" : "missing global_type");
+            failed = true;
+            continue;
         }
-        string name = MLIR_GetAttributeString(ctx, na);
-        unsigned sz = a64_type_size(ctx, MLIR_GetAttributeTypeValue(ctx, ta));
+        MLIR_TypeHandle gty = MLIR_GetAttributeTypeValue(ctx, ta);
+        unsigned sz = a64_type_size(ctx, gty);
         // An empty struct (GNU C) still gets one byte, as an object of its own.
-        if (sz == 0 && llvm_type_is_empty(ctx, MLIR_GetAttributeTypeValue(ctx, ta), 8)) sz = 1;
-        if (sz == 0) { free(blob); free(pend); return false; }
+        if (sz == 0 && llvm_type_is_empty(ctx, gty, 8)) sz = 1;
+        if (sz == 0) {
+            string ts = MLIR_GetTypeString(ctx, gty);
+            int tn = ts.size > 96 ? 96 : (int)ts.size;
+            char why[160];
+            snprintf(why, sizeof why, "zero-size type '%.*s'", tn, ts.str ? ts.str : "");
+            a64_report_global(name, why);
+            failed = true;
+            continue;
+        }
 
         uint32_t off = (blen + 7u) & ~7u;
         uint32_t need = off + sz;
@@ -2263,6 +2371,7 @@ static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
         memset(blob + blen, 0, off - blen);   // alignment padding
         memset(blob + off, 0, sz);
 
+        bool skip = false;
         MLIR_AttributeHandle va = MLIR_GetOpAttr(ctx, op, MLIR_KEY_VALUE);
         if (va != MLIR_INVALID_HANDLE) {
             MLIR_AttrKind vk = MLIR_GetAttributeKind(ctx, va);
@@ -2281,16 +2390,33 @@ static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
                 if (sz == 4) { float f = (float)d; uint32_t b32;
                                memcpy(&b32, &f, 4); bits = b32; }
                 else if (sz == 8) { memcpy(&bits, &d, 8); }
-                else { free(blob); free(pend); return false; }
-                for (unsigned b = 0; b < sz && b < 8; b++)
-                    blob[off + b] = (uint8_t)(bits >> (8 * b));
+                else {
+                    char why[64];
+                    snprintf(why, sizeof why, "float value for a %u-byte global", sz);
+                    a64_report_global(name, why);
+                    skip = true;
+                }
+                if (!skip) {
+                    for (unsigned b = 0; b < sz && b < 8; b++)
+                        blob[off + b] = (uint8_t)(bits >> (8 * b));
+                }
             } else {
-                free(blob); free(pend); return false;
+                string as = MLIR_GetAttributeAsString(ctx, va);
+                int an = as.size > 48 ? 48 : (int)as.size;
+                char why[128];
+                if (an > 0)
+                    snprintf(why, sizeof why, "unsupported value attribute kind %s '%.*s'",
+                             a64_attr_kind_name(vk), an, as.str);
+                else
+                    snprintf(why, sizeof why, "unsupported value attribute kind %s",
+                             a64_attr_kind_name(vk));
+                a64_report_global(name, why);
+                skip = true;
             }
         } else {
             size_t save_pend = n_pend;
-            A64RelocCtx rc = { off, &pend, &pend_cap, &n_pend };
-            if (llvm_global_init_bytes_relocs(ctx, op, MLIR_GetAttributeTypeValue(ctx, ta), 8,
+            A64RelocCtx rc = { off, &pend, &pend_cap, &n_pend, name };
+            if (llvm_global_init_bytes_relocs(ctx, op, gty, 8,
                                               blob + off, sz, a64_on_global_reloc, &rc)) {
                 // Constant aggregate initializer (llvm.insertvalue chain, with optional ptr relocs).
             } else {
@@ -2301,32 +2427,84 @@ static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
                     MLIR_BlockHandle blk = MLIR_GetRegionBlock(ctx, MLIR_GetOpRegion(ctx, op, 0), 0);
                     size_t nb = MLIR_GetBlockNumOps(ctx, blk);
                     string target = (string){0};
+                    int64_t addend = 0;
                     bool only_trivial = true;
+                    bool addr_ok = true;
                     for (size_t bi = 0; bi < nb; bi++) {
                         MLIR_OpHandle bop = MLIR_GetBlockOp(ctx, blk, bi);
                         MLIR_OpType opn_ty = MLIR_GetOpType(ctx, bop);
                         if (opn_ty == OP_TYPE_LLVM_MLIR_ADDRESSOF) {
                             MLIR_AttributeHandle ga =
                                 MLIR_GetOpAttr(ctx, bop, MLIR_KEY_GLOBAL_NAME);
-                            if (ga == MLIR_INVALID_HANDLE) { free(blob); free(pend); return false; }
+                            if (ga == MLIR_INVALID_HANDLE)
+                                ga = MLIR_GetOpAttr(ctx, bop, MLIR_KEY_VALUE);
+                            if (ga == MLIR_INVALID_HANDLE) {
+                                a64_report_global(name, "addressof missing global name");
+                                addr_ok = false;
+                                break;
+                            }
                             string ts = MLIR_GetAttributeAsString(ctx, ga);
                             if (ts.size && ts.str[0] == '@') { ts.str++; ts.size--; }
                             target = ts;
+                        } else if (opn_ty == OP_TYPE_LLVM_GEP) {
+                            // `T *p = &arr[i]` / `arr + i`: one constant index,
+                            // scaled by the GEP element size (i8 => byte offset).
+                            MLIR_AttributeHandle ia =
+                                MLIR_GetOpAttr(ctx, bop, MLIR_KEY_RAW_CONSTANT_INDICES);
+                            int64_t idx[4];
+                            size_t ni = ia != MLIR_INVALID_HANDLE
+                                ? llvm_position_indices(ctx, ia, idx, 4) : 0;
+                            unsigned esz = 1;
+                            MLIR_AttributeHandle eta =
+                                MLIR_GetOpAttr(ctx, bop, MLIR_KEY_ELEM_TYPE);
+                            if (eta != MLIR_INVALID_HANDLE) {
+                                unsigned s = a64_type_size(ctx, MLIR_GetAttributeTypeValue(ctx, eta));
+                                if (s) esz = s;
+                            }
+                            if (ni == 1 && MLIR_GetOpNumOperands(ctx, bop) == 1)
+                                addend += idx[0] * (int64_t)esz;
+                            else
+                                only_trivial = false;
                         } else if (opn_ty != OP_TYPE_LLVM_MLIR_ZERO &&
                                    opn_ty != OP_TYPE_LLVM_MLIR_UNDEF &&
+                                   opn_ty != OP_TYPE_LLVM_MLIR_POISON &&
                                    opn_ty != OP_TYPE_LLVM_RETURN) {
                             only_trivial = false;
                         }
                     }
-                    if (target.str) {
-                        if (sz < 8) { free(blob); free(pend); return false; }
-                        a64_on_global_reloc(&rc, 0, target);
+                    if (!addr_ok) {
+                        skip = true;
+                    } else if (target.str && !only_trivial) {
+                        char ops[160];
+                        a64_region_ops(ctx, op, ops, sizeof ops);
+                        char why[240];
+                        snprintf(why, sizeof why,
+                                 "non-trivial pointer initializer (ops: %s)", ops);
+                        a64_report_global(name, why);
+                        skip = true;
+                    } else if (target.str) {
+                        if (sz < 8) {
+                            a64_report_global(name, "pointer global is smaller than 8 bytes");
+                            skip = true;
+                        } else {
+                            rc.addend = addend;
+                            a64_on_global_reloc(&rc, 0, target);
+                        }
                     } else if (!only_trivial) {
-                        free(blob); free(pend); return false;
+                        char ops[160];
+                        a64_region_ops(ctx, op, ops, sizeof ops);
+                        const char *hr = llvm_global_init_fail_reason();
+                        char why[420];
+                        snprintf(why, sizeof why, "non-trivial initializer region (%s; ops: %s)",
+                                 hr ? hr : "unrecognized", ops);
+                        a64_report_global(name, why);
+                        skip = true;
                     }
+                    // else: zero / undef / poison only, or no region at all.
                 }
             }
         }
+        if (skip) { failed = true; continue; }
         blen = need;
 
         gm->e[gm->n].name = name;
@@ -2336,22 +2514,93 @@ static bool collect_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
     }
 
     // Resolve pending pointer relocs now that every global has an offset.
+    // Group unresolved targets by the global that owns them so one table of
+    // function pointers is one diagnostic, not one line per slot.
     PtrReloc *relocs = n_pend ? (PtrReloc *)calloc(n_pend, sizeof(PtrReloc))
                               : NULL;
+    string bad_owner = (string){0};
+    string bad_first = (string){0};
+    int bad_n = 0;
+    size_t n_ok = 0;
     for (size_t k = 0; k < n_pend; k++) {
         uint32_t toff = 0;
-        if (!gmap_get(gm, pend[k].target, &toff)) {
-            free(blob); free(pend); free(relocs); return false;
+        bool is_data = gmap_get(gm, pend[k].target, &toff);
+        bool is_func = !is_data && a64_module_defines_func(ctx, mb, pend[k].target);
+        if (!is_data && !is_func) {
+            bool same = bad_n > 0 && bad_owner.size == pend[k].owner.size &&
+                        (bad_owner.size == 0 ||
+                         memcmp(bad_owner.str, pend[k].owner.str, bad_owner.size) == 0);
+            if (!same) {
+                if (bad_n > 0) {
+                    char why[256];
+                    if (bad_n == 1)
+                        snprintf(why, sizeof why, "unresolved reloc target '%.*s'",
+                                 (int)bad_first.size, bad_first.str ? bad_first.str : "");
+                    else
+                        snprintf(why, sizeof why,
+                                 "unresolved reloc target '%.*s' and %d more",
+                                 (int)bad_first.size, bad_first.str ? bad_first.str : "",
+                                 bad_n - 1);
+                    a64_report_global(bad_owner, why);
+                    failed = true;
+                }
+                bad_owner = pend[k].owner;
+                bad_first = pend[k].target;
+                bad_n = 1;
+            } else {
+                bad_n++;
+            }
+            continue;
         }
-        relocs[k].slot_off   = pend[k].slot_off;
-        relocs[k].target_off = toff;
+        if (is_data) {
+            int64_t abs_off = (int64_t)toff + pend[k].addend;
+            if (abs_off < 0) {
+                char why[192];
+                snprintf(why, sizeof why, "reloc addend for '%.*s' is before the target",
+                         (int)pend[k].target.size, pend[k].target.str ? pend[k].target.str : "");
+                a64_report_global(pend[k].owner, why);
+                failed = true;
+                continue;
+            }
+            relocs[n_ok].target_off = (uint32_t)abs_off;
+            relocs[n_ok].fn_target = (string){0};
+        } else {
+            if (pend[k].addend < 0) {
+                char why[192];
+                snprintf(why, sizeof why, "negative reloc addend for function '%.*s'",
+                         (int)pend[k].target.size, pend[k].target.str ? pend[k].target.str : "");
+                a64_report_global(pend[k].owner, why);
+                failed = true;
+                continue;
+            }
+            relocs[n_ok].fn_target = pend[k].target;
+            relocs[n_ok].target_off = (uint32_t)pend[k].addend;
+        }
+        relocs[n_ok].slot_off = pend[k].slot_off;
+        n_ok++;
+    }
+    if (bad_n > 0) {
+        char why[256];
+        if (bad_n == 1)
+            snprintf(why, sizeof why, "unresolved reloc target '%.*s'",
+                     (int)bad_first.size, bad_first.str ? bad_first.str : "");
+        else
+            snprintf(why, sizeof why, "unresolved reloc target '%.*s' and %d more",
+                     (int)bad_first.size, bad_first.str ? bad_first.str : "",
+                     bad_n - 1);
+        a64_report_global(bad_owner, why);
+        failed = true;
     }
     free(pend);
+    if (failed) {
+        free(blob); free(relocs);
+        return false;
+    }
 
     *blob_out = blob;
     *blob_len_out = blen;
     *relocs_out = relocs;
-    *n_relocs_out = n_pend;
+    *n_relocs_out = n_ok;
     return true;
 }
 
@@ -3634,11 +3883,19 @@ static MLIR_OpHandle synth_start(MLIR_Context *ctx, string main_name,
         emit_epilogue(ctx, blk, 16);
     }
 
-    // For each pointer global, compute target address (PC-relative) and the
-    // slot address (PC-relative), then store target into the slot.
+    // For each pointer slot, compute the target address (PC-relative) and the
+    // slot address, then store the target. A function target is that symbol
+    // plus target_off bytes (the Mach-O encoder resolves the symbol). A data
+    // target is linmem_template plus target_off, with any getelementptr
+    // addend already folded in.
     for (size_t k = 0; k < n_relocs; k++) {
-        emit_adrp_data(ctx, blk, 9, tgt, relocs[k].target_off);
-        emit_add_data_lo(ctx, blk, 9, 9, tgt, relocs[k].target_off);
+        if (relocs[k].fn_target.size > 0) {
+            emit_adrp_data(ctx, blk, 9, relocs[k].fn_target, relocs[k].target_off);
+            emit_add_data_lo(ctx, blk, 9, 9, relocs[k].fn_target, relocs[k].target_off);
+        } else {
+            emit_adrp_data(ctx, blk, 9, tgt, relocs[k].target_off);
+            emit_add_data_lo(ctx, blk, 9, 9, tgt, relocs[k].target_off);
+        }
         emit_adrp_data(ctx, blk, 10, tgt, relocs[k].slot_off);
         emit_add_data_lo(ctx, blk, 10, 10, tgt, relocs[k].slot_off);
         emit_str_x(ctx, blk, 9, 10, 0);
@@ -3820,7 +4077,6 @@ MLIR_OpHandle mlir_llvm_to_aarch64(MLIR_Context *ctx,
     size_t    n_grelocs = 0;
     if (!collect_globals(ctx, mb, &gm, &gblob, &gblob_len,
                          &grelocs, &n_grelocs)) {
-        fprintf(stderr, "llvm->aarch64: unsupported module-level global\n");
         free(gm.e); free(gblob); free(grelocs);
         return MLIR_INVALID_HANDLE;
     }
@@ -3927,7 +4183,6 @@ LlvmSelState *mlir_llvm_sel_begin(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
 
     if (!collect_globals(ctx, mb, &st->gm, &st->gblob, &st->gblob_len,
                          &st->grelocs, &st->n_grelocs)) {
-        fprintf(stderr, "llvm->aarch64: unsupported module-level global\n");
         free(st->gm.e); free(st->gblob); free(st->grelocs); free(st);
         return NULL;
     }
