@@ -110,10 +110,7 @@ typedef struct FuncSig {
     size_t         n_flat_in;
     MLIR_TypeHandle *flat_out_tys;   // 0 if void/sret, 1 otherwise
     size_t         n_flat_out;
-    MLIR_TypeHandle fn_ty;           // FunctionType (non-variadic) or
-                                     // LLVMFunctionType (variadic).
-    MLIR_TypeHandle llvm_fn_ty;      // LLVMFunctionType — only set for
-                                     // variadic; used as `var_callee_type`.
+    MLIR_TypeHandle llvm_fn_ty;      // LLVMFunctionType for llvm.func / var_callee_type.
     bool           cursor_va;        // variadic function DEFINED in this TU:
                                      // lowered with tinyC's portable 8-byte
                                      // cursor va_list (hidden trailing ptr
@@ -625,7 +622,7 @@ static void emit_return_op(E *e, MLIR_ValueHandle *ops, size_t n_ops) {
         emit_op(e, OP_TYPE_LLVM_RETURN,
                 NULL, 0, NULL, 0, ops, n_ops, NULL, 0, NULL, 0);
     } else {
-        emit_op(e, OP_TYPE_FUNC_RETURN,
+        emit_op(e, OP_TYPE_LLVM_RETURN,
                 NULL, 0, NULL, 0, ops, n_ops, NULL, 0, NULL, 0);
     }
 }
@@ -634,7 +631,7 @@ static void emit_branch(E *e, MLIR_BlockHandle target) {
     if (e->terminated || e->err_count > 0) return;
     MLIR_Builder b = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
     b.loc = eloc(e, 0);
-    MLIR_BuildBr(&b, OP_TYPE_CF_BR, target, NULL, 0);
+    MLIR_BuildBr(&b, OP_TYPE_LLVM_BR, target, NULL, 0);
     e->terminated = true;
 }
 
@@ -643,7 +640,7 @@ static void emit_cond_branch(E *e, MLIR_ValueHandle cond,
     if (e->terminated || e->err_count > 0) return;
     MLIR_Builder b = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
     b.loc = eloc(e, 0);
-    MLIR_BuildCondBr(&b, OP_TYPE_CF_COND_BR, cond, true_b, NULL, 0, false_b, NULL, 0);
+    MLIR_BuildCondBr(&b, OP_TYPE_LLVM_COND_BR, cond, true_b, NULL, 0, false_b, NULL, 0);
     e->terminated = true;
 }
 
@@ -677,10 +674,10 @@ static MLIR_ValueHandle emit_const_i32(E *e, int64_t v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        r = MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->i32, MLIR_KEY_VALUE, a);
+        r = MLIR_BuildNullaryAttr(&bd, OP_TYPE_LLVM_MLIR_CONSTANT, e->i32, MLIR_KEY_VALUE, a);
     } else {
         MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
-        r = emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->i32, NULL, 0, &val, 1);
+        r = emit_op1(e, OP_TYPE_LLVM_MLIR_CONSTANT, e->i32, NULL, 0, &val, 1);
     }
     fact_put(e, r, FACT_CONST, 0, false, (int64_t)(int32_t)v);
     return r;
@@ -691,10 +688,10 @@ static MLIR_ValueHandle emit_const_f32(E *e, double v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->f32, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_LLVM_MLIR_CONSTANT, e->f32, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
-    return emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->f32, NULL, 0, &val, 1);
+    return emit_op1(e, OP_TYPE_LLVM_MLIR_CONSTANT, e->f32, NULL, 0, &val, 1);
 }
 
 static MLIR_ValueHandle emit_const_f64(E *e, double v) {
@@ -702,10 +699,10 @@ static MLIR_ValueHandle emit_const_f64(E *e, double v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->f64, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_LLVM_MLIR_CONSTANT, e->f64, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
-    return emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->f64, NULL, 0, &val, 1);
+    return emit_op1(e, OP_TYPE_LLVM_MLIR_CONSTANT, e->f64, NULL, 0, &val, 1);
 }
 
 static MLIR_ValueHandle emit_unary(E *e, MLIR_OpType type,
@@ -721,12 +718,12 @@ static MLIR_ValueHandle emit_unary(E *e, MLIR_OpType type,
 
 // arith.extf : f32 -> f64
 static MLIR_ValueHandle emit_fpext_f32_to_f64(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_EXTF, e->f64, v);
+    return emit_unary(e, OP_TYPE_LLVM_FPEXT, e->f64, v);
 }
 
 // arith.truncf : f64 -> f32
 static MLIR_ValueHandle emit_fptrunc_f64_to_f32(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_TRUNCF, e->f32, v);
+    return emit_unary(e, OP_TYPE_LLVM_FPTRUNC, e->f32, v);
 }
 
 static MLIR_ValueHandle emit_const_i64(E *e, int64_t v) {
@@ -743,10 +740,10 @@ static MLIR_ValueHandle emit_const_i64(E *e, int64_t v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->i64, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_LLVM_MLIR_CONSTANT, e->i64, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
-    return emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->i64, NULL, 0, &val, 1);
+    return emit_op1(e, OP_TYPE_LLVM_MLIR_CONSTANT, e->i64, NULL, 0, &val, 1);
 }
 
 static MLIR_ValueHandle emit_binop(E *e, MLIR_OpType type,
@@ -783,13 +780,13 @@ static MLIR_ValueHandle emit_narrow_i32(E *e, MLIR_ValueHandle v, int bits,
         return v;
     MLIR_ValueHandle r;
     if (is_unsigned) {
-        r = emit_binop(e, OP_TYPE_ARITH_ANDI, e->i32,
+        r = emit_binop(e, OP_TYPE_LLVM_AND, e->i32,
                        v, emit_const_i32(e, (1 << bits) - 1));
     } else {
         MLIR_ValueHandle sh = emit_const_i32(e, 32 - bits);
-        MLIR_ValueHandle hi = emit_binop(e, OP_TYPE_ARITH_SHLI,
+        MLIR_ValueHandle hi = emit_binop(e, OP_TYPE_LLVM_SHL,
                                          e->i32, v, sh);
-        r = emit_binop(e, OP_TYPE_ARITH_SHRSI, e->i32, hi, sh);
+        r = emit_binop(e, OP_TYPE_LLVM_ASHR, e->i32, hi, sh);
     }
     fact_put(e, r, FACT_RANGE, bits, is_unsigned, 0);
     return r;
@@ -802,11 +799,11 @@ static MLIR_ValueHandle emit_cmpi(E *e, int64_t predicate,
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildBinaryAttr(&bd, OP_TYPE_ARITH_CMPI, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
+        return MLIR_BuildBinaryAttr(&bd, OP_TYPE_LLVM_ICMP, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
     }
     MLIR_ValueHandle ops[2] = { a, b };
     MLIR_NamedAttr pred = MLIR_Named(MLIR_KEY_PREDICATE, pa);
-    return emit_op1(e, OP_TYPE_ARITH_CMPI, e->i1, ops, 2, &pred, 1);
+    return emit_op1(e, OP_TYPE_LLVM_ICMP, e->i1, ops, 2, &pred, 1);
 }
 
 static MLIR_ValueHandle emit_cmpf(E *e, int64_t predicate,
@@ -816,11 +813,11 @@ static MLIR_ValueHandle emit_cmpf(E *e, int64_t predicate,
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildBinaryAttr(&bd, OP_TYPE_ARITH_CMPF, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
+        return MLIR_BuildBinaryAttr(&bd, OP_TYPE_LLVM_FCMP, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
     }
     MLIR_ValueHandle ops[2] = { a, b };
     MLIR_NamedAttr pred = MLIR_Named(MLIR_KEY_PREDICATE, pa);
-    return emit_op1(e, OP_TYPE_ARITH_CMPF, e->i1, ops, 2, &pred, 1);
+    return emit_op1(e, OP_TYPE_LLVM_FCMP, e->i1, ops, 2, &pred, 1);
 }
 
 static MLIR_ValueHandle emit_icmp_ptr(E *e, int64_t predicate,
@@ -842,12 +839,12 @@ static MLIR_ValueHandle emit_null_ptr(E *e) {
 }
 
 static MLIR_ValueHandle emit_extsi_i32_to_i64(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_EXTSI, e->i64, v);
+    return emit_unary(e, OP_TYPE_LLVM_SEXT, e->i64, v);
 }
 
 // Zero-extend i32 -> i64 (arith.extui), used to widen unsigned operands.
 static MLIR_ValueHandle emit_extui_i32_to_i64(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_EXTUI, e->i64, v);
+    return emit_unary(e, OP_TYPE_LLVM_ZEXT, e->i64, v);
 }
 
 // Reinterpret a pointer as an i64 (llvm.ptrtoint). Used to pass pointer
@@ -869,23 +866,23 @@ static MLIR_ValueHandle emit_fneg(E *e, MLIR_TypeHandle ft, MLIR_ValueHandle v) 
 
 // Sign-extend i8 / i16 -> i32 (arith.extsi).
 static MLIR_ValueHandle emit_extsi_to_i32(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_EXTSI, e->i32, v);
+    return emit_unary(e, OP_TYPE_LLVM_SEXT, e->i32, v);
 }
 
 // Zero-extend i8 / i16 -> i32 (arith.extui), used to widen loads of
 // `unsigned char` / `unsigned short` / bool storage.
 static MLIR_ValueHandle emit_extui_to_i32(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_EXTUI, e->i32, v);
+    return emit_unary(e, OP_TYPE_LLVM_ZEXT, e->i32, v);
 }
 
 // Truncate i64 -> i32 (arith.trunci).
 static MLIR_ValueHandle emit_trunci_i64_to_i32(E *e, MLIR_ValueHandle v) {
-    return emit_unary(e, OP_TYPE_ARITH_TRUNCI, e->i32, v);
+    return emit_unary(e, OP_TYPE_LLVM_TRUNC, e->i32, v);
 }
 
 // Truncate any integer to the narrower integer type `ty` (arith.trunci).
 static MLIR_ValueHandle emit_trunci_to(E *e, MLIR_ValueHandle v, MLIR_TypeHandle ty) {
-    return emit_unary(e, OP_TYPE_ARITH_TRUNCI, ty, v);
+    return emit_unary(e, OP_TYPE_LLVM_TRUNC, ty, v);
 }
 
 // arith.constant <v> : `ty` (i8 / i16) — narrow stores of constants, e.g.
@@ -896,10 +893,10 @@ static MLIR_ValueHandle emit_const_narrow(E *e, int64_t v, MLIR_TypeHandle ty) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, ty, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_LLVM_MLIR_CONSTANT, ty, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
-    return emit_op1(e, OP_TYPE_ARITH_CONSTANT, ty, NULL, 0, &val, 1);
+    return emit_op1(e, OP_TYPE_LLVM_MLIR_CONSTANT, ty, NULL, 0, &val, 1);
 }
 
 // A zero of the storage type `ty` (integer, float or pointer).
@@ -1240,14 +1237,14 @@ static MLIR_ValueHandle emit_gep(E *e,
 static MLIR_ValueHandle emit_select(E *e, MLIR_TypeHandle rt, MLIR_ValueHandle c,
                                     MLIR_ValueHandle t, MLIR_ValueHandle f) {
     MLIR_ValueHandle ops[3] = { c, t, f };
-    return emit_op1(e, OP_TYPE_ARITH_SELECT, rt, ops, 3, NULL, 0);
+    return emit_op1(e, OP_TYPE_LLVM_SELECT, rt, ops, 3, NULL, 0);
 }
 
 // arith.sitofp / arith.uitofp : iN -> f32/f64, at the integer's own
 // width (i32 or i64). `is_unsigned` is the source integer's signedness.
 static MLIR_ValueHandle emit_itofp(E *e, MLIR_ValueHandle iv, MLIR_TypeHandle ft,
                                    bool is_unsigned) {
-    return emit_op1(e, is_unsigned ? OP_TYPE_ARITH_UITOFP : OP_TYPE_ARITH_SITOFP,
+    return emit_op1(e, is_unsigned ? OP_TYPE_LLVM_UITOFP : OP_TYPE_LLVM_SITOFP,
                     ft, &iv, 1, NULL, 0);
 }
 
@@ -1255,7 +1252,7 @@ static MLIR_ValueHandle emit_itofp(E *e, MLIR_ValueHandle iv, MLIR_TypeHandle ft
 // `is_unsigned` is the target integer's signedness.
 static MLIR_ValueHandle emit_fptoi(E *e, MLIR_ValueHandle fv, MLIR_TypeHandle it,
                                    bool is_unsigned) {
-    return emit_op1(e, is_unsigned ? OP_TYPE_ARITH_FPTOUI : OP_TYPE_ARITH_FPTOSI,
+    return emit_op1(e, is_unsigned ? OP_TYPE_LLVM_FPTOUI : OP_TYPE_LLVM_FPTOSI,
                     it, &fv, 1, NULL, 0);
 }
 
@@ -1306,14 +1303,14 @@ static bool value_is_zero_const(E *e, MLIR_ValueHandle v) {
         MLIR_OpHandle op = MLIR_GetValueDefiningOp(e->ctx, v);
         if (op == MLIR_INVALID_HANDLE) return false;
         MLIR_OpType ty = MLIR_GetOpType(e->ctx, op);
-        if (ty == OP_TYPE_ARITH_CONSTANT) {
+        if (ty == OP_TYPE_LLVM_MLIR_CONSTANT) {
             MLIR_AttributeHandle a = MLIR_GetOpAttr(e->ctx, op, MLIR_KEY_VALUE);
             return a != MLIR_INVALID_HANDLE &&
                    MLIR_GetAttributeKind(e->ctx, a) == MLIR_ATTR_KIND_INTEGER &&
                    MLIR_GetAttributeInteger(e->ctx, a) == 0;
         }
-        if (ty != OP_TYPE_ARITH_EXTSI && ty != OP_TYPE_ARITH_EXTUI &&
-            ty != OP_TYPE_ARITH_TRUNCI)
+        if (ty != OP_TYPE_LLVM_SEXT && ty != OP_TYPE_LLVM_ZEXT &&
+            ty != OP_TYPE_LLVM_TRUNC)
             return false;
         v = MLIR_GetOpOperand(e->ctx, op, 0);
     }
@@ -1697,13 +1694,13 @@ static EVal load_lvalue(E *e, LVal lv) {
             if (lv.bit_offset > 0) {
                 MLIR_ValueHandle sh = is64 ? emit_const_i64(e, lv.bit_offset)
                                            : emit_const_i32(e, lv.bit_offset);
-                v = emit_binop(e, OP_TYPE_ARITH_SHRUI, vty, v, sh);
+                v = emit_binop(e, OP_TYPE_LLVM_LSHR, vty, v, sh);
             }
             if (lv.bit_width < ubits) {
                 uint64_t mask = (1ULL << lv.bit_width) - 1ULL;
                 MLIR_ValueHandle mv = is64 ? emit_const_i64(e, (int64_t)mask)
                                            : emit_const_i32(e, (int64_t)mask);
-                v = emit_binop(e, OP_TYPE_ARITH_ANDI, vty, v, mv);
+                v = emit_binop(e, OP_TYPE_LLVM_AND, vty, v, mv);
             }
         } else {
             int shl = ubits - lv.bit_offset - lv.bit_width;
@@ -1711,12 +1708,12 @@ static EVal load_lvalue(E *e, LVal lv) {
             if (shl > 0) {
                 MLIR_ValueHandle sl = is64 ? emit_const_i64(e, shl)
                                            : emit_const_i32(e, shl);
-                v = emit_binop(e, OP_TYPE_ARITH_SHLI, vty, v, sl);
+                v = emit_binop(e, OP_TYPE_LLVM_SHL, vty, v, sl);
             }
             if (shr > 0) {
                 MLIR_ValueHandle sr = is64 ? emit_const_i64(e, shr)
                                            : emit_const_i32(e, shr);
-                v = emit_binop(e, OP_TYPE_ARITH_SHRSI, vty, v, sr);
+                v = emit_binop(e, OP_TYPE_LLVM_ASHR, vty, v, sr);
             }
         }
         r.val = v;
@@ -1776,18 +1773,18 @@ static void store_lvalue(E *e, LVal lv, MLIR_ValueHandle v) {
         uint64_t shifted_mask = field_mask << lv.bit_offset;
         MLIR_ValueHandle keep_mask = is64 ? emit_const_i64(e, (int64_t)(~shifted_mask))
                                           : emit_const_i32(e, (int64_t)(int32_t)(~shifted_mask));
-        MLIR_ValueHandle cleared = emit_binop(e, OP_TYPE_ARITH_ANDI, vty, old, keep_mask);
+        MLIR_ValueHandle cleared = emit_binop(e, OP_TYPE_LLVM_AND, vty, old, keep_mask);
         MLIR_ValueHandle fmask = is64 ? emit_const_i64(e, (int64_t)field_mask)
                                       : emit_const_i32(e, (int64_t)(int32_t)field_mask);
-        MLIR_ValueHandle masked = emit_binop(e, OP_TYPE_ARITH_ANDI, vty, v, fmask);
+        MLIR_ValueHandle masked = emit_binop(e, OP_TYPE_LLVM_AND, vty, v, fmask);
         if (lv.bit_offset > 0) {
             MLIR_ValueHandle sh = is64 ? emit_const_i64(e, lv.bit_offset)
                                        : emit_const_i32(e, lv.bit_offset);
-            masked = emit_binop(e, OP_TYPE_ARITH_SHLI, vty, masked, sh);
+            masked = emit_binop(e, OP_TYPE_LLVM_SHL, vty, masked, sh);
         }
-        MLIR_ValueHandle merged = emit_binop(e, OP_TYPE_ARITH_ORI, vty, cleared, masked);
+        MLIR_ValueHandle merged = emit_binop(e, OP_TYPE_LLVM_OR, vty, cleared, masked);
         if (narrow) {
-            merged = emit_unary(e, OP_TYPE_ARITH_TRUNCI, lv.elem_ty, merged);
+            merged = emit_unary(e, OP_TYPE_LLVM_TRUNC, lv.elem_ty, merged);
         }
         emit_store_v(e, merged, p);
         return;
@@ -3070,17 +3067,17 @@ static void emit_flat_call(E *e, Scope *sc, FuncSig *sig, VecExprPtr args,
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
         if (op_off == 0) {
-            rs[0] = MLIR_BuildNullaryAttr(&bd, OP_TYPE_FUNC_CALL, rts[0],
+            rs[0] = MLIR_BuildNullaryAttr(&bd, OP_TYPE_LLVM_CALL, rts[0],
                                           MLIR_KEY_CALLEE, sig->callee_attr);
         } else if (op_off == 1) {
-            rs[0] = MLIR_BuildUnaryAttr(&bd, OP_TYPE_FUNC_CALL, rts[0], ops[0],
+            rs[0] = MLIR_BuildUnaryAttr(&bd, OP_TYPE_LLVM_CALL, rts[0], ops[0],
                                         MLIR_KEY_CALLEE, sig->callee_attr);
         } else {
-            rs[0] = MLIR_BuildBinaryAttr(&bd, OP_TYPE_FUNC_CALL, rts[0], ops[0], ops[1],
+            rs[0] = MLIR_BuildBinaryAttr(&bd, OP_TYPE_LLVM_CALL, rts[0], ops[0], ops[1],
                                          MLIR_KEY_CALLEE, sig->callee_attr);
         }
     } else {
-        emit_op(e, OP_TYPE_FUNC_CALL,
+        emit_op(e, OP_TYPE_LLVM_CALL,
                 rts, n_out, rs, n_out, ops, op_off, &callee_attr, 1, NULL, 0);
     }
     if (out_results) {
@@ -3982,33 +3979,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     }
                     FuncSig *fsig = find_sig(e, ex->name);
                     if (fsig) {
-                        // Build the function MLIR type for func.constant
-                        // using the flat (sret/void-aware) signature so it
-                        // matches the actual func.func definition.
-                        MLIR_TypeHandle f_ty = MLIR_CreateTypeFunction(e->ctx,
-                            fsig->flat_in_tys, fsig->n_flat_in,
-                            fsig->flat_out_tys, fsig->n_flat_out);
-                        // %fn = func.constant @sym : (T...) -> R
-                        MLIR_ValueHandle fn_v = MLIR_INVALID_HANDLE;
-                        MLIR_TypeHandle *frts = arena_new_array(e->arena,
-                            MLIR_TypeHandle, 1); frts[0] = f_ty;
-                        MLIR_ValueHandle *frs = &fn_v;
-                        MLIR_NamedAttr va = MLIR_Named(MLIR_KEY_VALUE, MLIR_CreateAttributeSymbolRef(
-                            e->ctx, fsig->name));
-                        MLIR_NamedAttr *fas = arena_new_array(e->arena,
-                            MLIR_NamedAttr, 1); fas[0] = va;
-                        emit_op(e, OP_TYPE_FUNC_CONSTANT,
-                                frts, 1, frs, 1, NULL, 0, fas, 1, NULL, 0);
-                        // Cast (T...) -> R into !llvm.ptr for uniform storage.
-                        MLIR_ValueHandle ptr_v = MLIR_INVALID_HANDLE;
-                        MLIR_TypeHandle *crts = arena_new_array(e->arena,
-                            MLIR_TypeHandle, 1); crts[0] = e->ptr;
-                        MLIR_ValueHandle *crs = &ptr_v;
-                        MLIR_ValueHandle *cops = arena_new_array(e->arena,
-                            MLIR_ValueHandle, 1); cops[0] = fn_v;
-                        emit_op(e, OP_TYPE_UNREALIZED_CONVERSION_CAST,
-                                crts, 1, crs, 1, cops, 1, NULL, 0, NULL, 0);
-                        r.val = ptr_v;
+                        r.val = emit_addressof(e, fsig->name, e->ptr);
                         r.is_ptr = true;
                         Type *fnty = arena_new(e->arena, Type);
                         *fnty = (Type){0};
@@ -4698,7 +4669,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 MLIR_TypeHandle ity = old.is_i64 ? e->i64 : e->i32;
                 MLIR_ValueHandle one_v = old.is_i64 ? emit_const_i64(e, 1)
                                                     : emit_const_i32(e, 1);
-                MLIR_OpType opty = sub ? OP_TYPE_ARITH_SUBI : OP_TYPE_ARITH_ADDI;
+                MLIR_OpType opty = sub ? OP_TYPE_LLVM_SUB : OP_TYPE_LLVM_ADD;
                 MLIR_ValueHandle stepped = emit_binop(e, opty, ity,
                                                        old.val, one_v);
                 MLIR_ValueHandle stored = coerce_eval_to(e,
@@ -4768,7 +4739,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 } else {
                     MLIR_ValueHandle z = a.is_i64 ? emit_const_i64(e, 0) : emit_const_i32(e, 0);
                     MLIR_TypeHandle ity = a.is_i64 ? e->i64 : e->i32;
-                    r.val = emit_binop(e, OP_TYPE_ARITH_SUBI, ity, z, a.val);
+                    r.val = emit_binop(e, OP_TYPE_LLVM_SUB, ity, z, a.val);
                     r.is_i64 = a.is_i64;
                     r.is_unsigned = a.is_unsigned;
                 }
@@ -4782,14 +4753,14 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 }
                 if (a.is_i64) {
                     MLIR_ValueHandle ones = emit_const_i64(e, -1);
-                    r.val = emit_binop(e, OP_TYPE_ARITH_XORI,
+                    r.val = emit_binop(e, OP_TYPE_LLVM_XOR,
                                        e->i64, a.val, ones);
                     r.is_i64 = true;
                     r.is_unsigned = a.is_unsigned;
                     return r;
                 }
                 MLIR_ValueHandle ones = emit_const_i32(e, -1);
-                r.val = emit_binop(e, OP_TYPE_ARITH_XORI,
+                r.val = emit_binop(e, OP_TYPE_LLVM_XOR,
                                    e->i32, a.val, ones);
                 r.is_unsigned = a.is_unsigned;
                 return r;
@@ -4810,81 +4781,38 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 EVal a = emit_expr(e, sc, ex->lhs);
                 if (e->err_count > 0) return r;
                 MLIR_ValueHandle ab = emit_to_bool_i1(e, a);
-                if (!e->target_wasm32) {
-                    MLIR_BlockHandle rhs_b = new_cfg_block(e);
-                    MLIR_BlockHandle merge_b = new_cfg_block(e);
-                    MLIR_ValueHandle res = MLIR_AddBlockArgument(e->ctx, merge_b, e->i32, e->loc);
-                    MLIR_ValueHandle short_val = emit_const_i32(e, ex->op == OP_AND ? 0 : 1);
-                    if (!e->terminated && e->err_count == 0) {
-                        MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
-                        bd.loc = e->loc;
-                        if (ex->op == OP_AND) {
-                            MLIR_BuildCondBr(&bd, OP_TYPE_CF_COND_BR, ab,
-                                             rhs_b, NULL, 0,
-                                             merge_b, &short_val, 1);
-                        } else {
-                            MLIR_BuildCondBr(&bd, OP_TYPE_CF_COND_BR, ab,
-                                             merge_b, &short_val, 1,
-                                             rhs_b, NULL, 0);
-                        }
-                        e->terminated = true;
+                MLIR_BlockHandle rhs_b = new_cfg_block(e);
+                MLIR_BlockHandle merge_b = new_cfg_block(e);
+                MLIR_ValueHandle res = MLIR_AddBlockArgument(e->ctx, merge_b, e->i32, e->loc);
+                MLIR_ValueHandle short_val = emit_const_i32(e, ex->op == OP_AND ? 0 : 1);
+                if (!e->terminated && e->err_count == 0) {
+                    MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
+                    bd.loc = e->loc;
+                    if (ex->op == OP_AND) {
+                        MLIR_BuildCondBr(&bd, OP_TYPE_LLVM_COND_BR, ab,
+                                         rhs_b, NULL, 0,
+                                         merge_b, &short_val, 1);
+                    } else {
+                        MLIR_BuildCondBr(&bd, OP_TYPE_LLVM_COND_BR, ab,
+                                         merge_b, &short_val, 1,
+                                         rhs_b, NULL, 0);
                     }
-                    e->cur_block = rhs_b;
-                    e->terminated = false;
-                    EVal b = emit_expr(e, sc, ex->rhs);
-                    if (e->err_count > 0) return r;
-                    MLIR_ValueHandle bv = bool_to_i32(e, emit_to_bool_i1(e, b));
-                    if (!e->terminated && e->err_count == 0) {
-                        MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
-                        bd.loc = e->loc;
-                        MLIR_BuildBr(&bd, OP_TYPE_CF_BR, merge_b, &bv, 1);
-                        e->terminated = true;
-                    }
-                    e->cur_block = merge_b;
-                    e->terminated = false;
-                    r.val = res;
-                    return r;
+                    e->terminated = true;
                 }
-                MLIR_RegionHandle then_r = MLIR_CreateRegion(e->ctx);
-                MLIR_BlockHandle then_b = MLIR_CreateBlock(e->ctx);
-                MLIR_AppendRegionBlock(e->ctx, then_r, then_b);
-                MLIR_RegionHandle else_r = MLIR_CreateRegion(e->ctx);
-                MLIR_BlockHandle else_b = MLIR_CreateBlock(e->ctx);
-                MLIR_AppendRegionBlock(e->ctx, else_r, else_b);
-
-                MLIR_ValueHandle if_res = MLIR_INVALID_HANDLE;
-                MLIR_TypeHandle rts[1] = { e->i32 };
-                MLIR_ValueHandle ops[1] = { ab };
-                MLIR_RegionHandle regs[2] = { then_r, else_r };
-                emit_op(e, OP_TYPE_SCF_IF,
-                        rts, 1, &if_res, 1, ops, 1, NULL, 0, regs, 2);
-
-                MLIR_BlockHandle saved = e->cur_block;
-                bool saved_term = e->terminated;
-
-                e->cur_block = then_b; e->terminated = false;
-                MLIR_ValueHandle then_val;
-                if (ex->op == OP_AND) {
-                    EVal b = emit_expr(e, sc, ex->rhs);
-                    then_val = bool_to_i32(e, emit_to_bool_i1(e, b));
-                } else {
-                    then_val = emit_const_i32(e, 1);
+                e->cur_block = rhs_b;
+                e->terminated = false;
+                EVal b = emit_expr(e, sc, ex->rhs);
+                if (e->err_count > 0) return r;
+                MLIR_ValueHandle bv = bool_to_i32(e, emit_to_bool_i1(e, b));
+                if (!e->terminated && e->err_count == 0) {
+                    MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
+                    bd.loc = e->loc;
+                    MLIR_BuildBr(&bd, OP_TYPE_LLVM_BR, merge_b, &bv, 1);
+                    e->terminated = true;
                 }
-                emit_op(e, OP_TYPE_SCF_YIELD,
-                        NULL, 0, NULL, 0, &then_val, 1, NULL, 0, NULL, 0);
-
-                e->cur_block = else_b; e->terminated = false;
-                MLIR_ValueHandle else_val;
-                if (ex->op == OP_AND) {
-                    else_val = emit_const_i32(e, 0);
-                } else {
-                    EVal b = emit_expr(e, sc, ex->rhs);
-                    else_val = bool_to_i32(e, emit_to_bool_i1(e, b));
-                }
-                emit_op(e, OP_TYPE_SCF_YIELD,
-                        NULL, 0, NULL, 0, &else_val, 1, NULL, 0, NULL, 0);
-                e->cur_block = saved; e->terminated = saved_term;
-                r.val = if_res;
+                e->cur_block = merge_b;
+                e->terminated = false;
+                r.val = res;
                 return r;
             }
             EVal a = emit_expr(e, sc, ex->lhs);
@@ -4943,7 +4871,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 if (elem == MLIR_INVALID_HANDLE) elem = e->i32;
                 // Negate the index at its own width (`p - n` with a 64-bit n).
                 MLIR_ValueHandle zero = b.is_i64 ? emit_const_i64(e, 0) : emit_const_i32(e, 0);
-                MLIR_ValueHandle neg = emit_binop(e, OP_TYPE_ARITH_SUBI,
+                MLIR_ValueHandle neg = emit_binop(e, OP_TYPE_LLVM_SUB,
                                                   b.is_i64 ? e->i64 : e->i32, zero, b.val);
                 int32_t path[1] = { LLVM_GEP_DYN };
                 MLIR_ValueHandle dyn[1] = { neg };
@@ -4962,14 +4890,14 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 // ptrtoint both, then (ai - bi) / sizeof(elem).
                 MLIR_ValueHandle ai = emit_ptrtoint_i64(e, a.val);
                 MLIR_ValueHandle bi = emit_ptrtoint_i64(e, b.val);
-                MLIR_ValueHandle diff = emit_binop(e, OP_TYPE_ARITH_SUBI, e->i64, ai, bi);
+                MLIR_ValueHandle diff = emit_binop(e, OP_TYPE_LLVM_SUB, e->i64, ai, bi);
                 // One side may carry no element type (an untagged pointer
                 // value); the other side then decides.
                 bool a_known = a.ptr_elem != MLIR_INVALID_HANDLE || a.sdef;
                 int64_t es = a_known ? ptr_elem_size(e, a.ptr_elem, a.sdef)
                                      : ptr_elem_size(e, b.ptr_elem, b.sdef);
                 MLIR_ValueHandle szc = emit_const_i64(e, es);
-                MLIR_ValueHandle q = emit_binop(e, OP_TYPE_ARITH_DIVSI, e->i64, diff, szc);
+                MLIR_ValueHandle q = emit_binop(e, OP_TYPE_LLVM_SDIV, e->i64, diff, szc);
                 // The result is a ptrdiff_t (`long`): i64, or i32 on wasm32.
                 r.is_i64 = !e->target_wasm32;
                 r.val = r.is_i64 ? q : emit_trunci_i64_to_i32(e, q);
@@ -4995,21 +4923,21 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
             MLIR_TypeHandle fty = flt64 ? e->f64 : e->f32;
             switch (ex->op) {
                 case OP_ADD:
-                    r.val = flt ? emit_binop(e, OP_TYPE_ARITH_ADDF, fty, a.val, b.val)
-                                : emit_binop(e, OP_TYPE_ARITH_ADDI, ity, a.val, b.val);
+                    r.val = flt ? emit_binop(e, OP_TYPE_LLVM_FADD, fty, a.val, b.val)
+                                : emit_binop(e, OP_TYPE_LLVM_ADD, ity, a.val, b.val);
                     r.is_float = flt; r.is_f64 = flt && flt64; r.is_i64 = i64m && !flt; r.is_unsigned = unsgn && !flt; return r;
                 case OP_SUB:
-                    r.val = flt ? emit_binop(e, OP_TYPE_ARITH_SUBF, fty, a.val, b.val)
-                                : emit_binop(e, OP_TYPE_ARITH_SUBI, ity, a.val, b.val);
+                    r.val = flt ? emit_binop(e, OP_TYPE_LLVM_FSUB, fty, a.val, b.val)
+                                : emit_binop(e, OP_TYPE_LLVM_SUB, ity, a.val, b.val);
                     r.is_float = flt; r.is_f64 = flt && flt64; r.is_i64 = i64m && !flt; r.is_unsigned = unsgn && !flt; return r;
                 case OP_MUL:
-                    r.val = flt ? emit_binop(e, OP_TYPE_ARITH_MULF, fty, a.val, b.val)
-                                : emit_binop(e, OP_TYPE_ARITH_MULI, ity, a.val, b.val);
+                    r.val = flt ? emit_binop(e, OP_TYPE_LLVM_FMUL, fty, a.val, b.val)
+                                : emit_binop(e, OP_TYPE_LLVM_MUL, ity, a.val, b.val);
                     r.is_float = flt; r.is_f64 = flt && flt64; r.is_i64 = i64m && !flt; r.is_unsigned = unsgn && !flt; return r;
                 case OP_DIV:
-                    r.val = flt ? emit_binop(e, OP_TYPE_ARITH_DIVF, fty, a.val, b.val)
-                                : (unsgn ? emit_binop(e, OP_TYPE_ARITH_DIVUI, ity, a.val, b.val)
-                                         : emit_binop(e, OP_TYPE_ARITH_DIVSI, ity, a.val, b.val));
+                    r.val = flt ? emit_binop(e, OP_TYPE_LLVM_FDIV, fty, a.val, b.val)
+                                : (unsgn ? emit_binop(e, OP_TYPE_LLVM_UDIV, ity, a.val, b.val)
+                                         : emit_binop(e, OP_TYPE_LLVM_SDIV, ity, a.val, b.val));
                     r.is_float = flt; r.is_f64 = flt && flt64; r.is_i64 = i64m && !flt; r.is_unsigned = unsgn && !flt; return r;
                 case OP_MOD:
                     if (flt) {
@@ -5017,8 +4945,8 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                         r.val = emit_const_f32(e, 0.0); r.is_float = true; return r;
                     }
                     r.val = unsgn
-                        ? emit_binop(e, OP_TYPE_ARITH_REMUI, ity, a.val, b.val)
-                        : emit_binop(e, OP_TYPE_ARITH_REMSI, ity, a.val, b.val);
+                        ? emit_binop(e, OP_TYPE_LLVM_UREM, ity, a.val, b.val)
+                        : emit_binop(e, OP_TYPE_LLVM_SREM, ity, a.val, b.val);
                     r.is_i64 = i64m; r.is_unsigned = unsgn; return r;
                 case OP_LT: case OP_LE: case OP_GT: case OP_GE:
                 case OP_EQ: case OP_NE: {
@@ -5030,7 +4958,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 }
                 case OP_BAND:
                     if (flt) { EMIT_ERR(e, "& not supported on floats"); r.val = emit_const_i32(e, 0); return r; }
-                    r.val = emit_binop(e, OP_TYPE_ARITH_ANDI, ity, a.val, b.val);
+                    r.val = emit_binop(e, OP_TYPE_LLVM_AND, ity, a.val, b.val);
                     if (!i64m) {
                         // `x & 0xFF`: the result fits the mask's width.
                         int64_t m = -1;
@@ -5045,21 +4973,21 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     r.is_i64 = i64m; r.is_unsigned = unsgn; return r;
                 case OP_BOR:
                     if (flt) { EMIT_ERR(e, "| not supported on floats"); r.val = emit_const_i32(e, 0); return r; }
-                    r.val = emit_binop(e, OP_TYPE_ARITH_ORI, ity, a.val, b.val);
+                    r.val = emit_binop(e, OP_TYPE_LLVM_OR, ity, a.val, b.val);
                     r.is_i64 = i64m; r.is_unsigned = unsgn; return r;
                 case OP_BXOR:
                     if (flt) { EMIT_ERR(e, "^ not supported on floats"); r.val = emit_const_i32(e, 0); return r; }
-                    r.val = emit_binop(e, OP_TYPE_ARITH_XORI, ity, a.val, b.val);
+                    r.val = emit_binop(e, OP_TYPE_LLVM_XOR, ity, a.val, b.val);
                     r.is_i64 = i64m; r.is_unsigned = unsgn; return r;
                 case OP_SHL:
                     if (flt) { EMIT_ERR(e, "<< not supported on floats"); r.val = emit_const_i32(e, 0); return r; }
-                    r.val = emit_binop(e, OP_TYPE_ARITH_SHLI, ity, a.val, b.val);
+                    r.val = emit_binop(e, OP_TYPE_LLVM_SHL, ity, a.val, b.val);
                     r.is_i64 = i64m; r.is_unsigned = unsgn; return r;
                 case OP_SHR:
                     if (flt) { EMIT_ERR(e, ">> not supported on floats"); r.val = emit_const_i32(e, 0); return r; }
                     r.val = unsgn
-                        ? emit_binop(e, OP_TYPE_ARITH_SHRUI, ity, a.val, b.val)
-                        : emit_binop(e, OP_TYPE_ARITH_SHRSI, ity, a.val, b.val);
+                        ? emit_binop(e, OP_TYPE_LLVM_LSHR, ity, a.val, b.val)
+                        : emit_binop(e, OP_TYPE_LLVM_ASHR, ity, a.val, b.val);
                     r.is_i64 = i64m; r.is_unsigned = unsgn; return r;
                 default: break;
             }
@@ -5211,7 +5139,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     MLIR_Named(MLIR_KEY_CALLEE,
                                MLIR_CreateAttributeSymbolRef(e->ctx, str_lit("__tinyc_setjmp")))
                 };
-                emit_op(e, OP_TYPE_FUNC_CALL, rts, 1, &res, 1, ops, 1, as, 1, NULL, 0);
+                emit_op(e, OP_TYPE_LLVM_CALL, rts, 1, &res, 1, ops, 1, as, 1, NULL, 0);
                 r.val = res; return r;
             }
             if (callee_c0 == '_' && str_eq(ex->name, str_lit("__builtin_longjmp"))) {
@@ -5230,7 +5158,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     MLIR_Named(MLIR_KEY_CALLEE,
                                MLIR_CreateAttributeSymbolRef(e->ctx, str_lit("__tinyc_longjmp")))
                 };
-                emit_op(e, OP_TYPE_FUNC_CALL, NULL, 0, NULL, 0, ops, 2, as, 1, NULL, 0);
+                emit_op(e, OP_TYPE_LLVM_CALL, NULL, 0, NULL, 0, ops, 2, as, 1, NULL, 0);
                 r.val = emit_const_i32(e, 0); return r;
             }
             if (callee_c0 == '_' && str_eq(ex->name, str_lit("__builtin_syscall6"))) {
@@ -5251,7 +5179,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 MLIR_NamedAttr ca = MLIR_Named(MLIR_KEY_CALLEE, MLIR_CreateAttributeSymbolRef(
                     e->ctx, str_lit("__tinyc_syscall6")));
                 MLIR_NamedAttr *as = arena_new_array(e->arena, MLIR_NamedAttr, 1); as[0] = ca;
-                emit_op(e, OP_TYPE_FUNC_CALL,
+                emit_op(e, OP_TYPE_LLVM_CALL,
                         rts, 1, rs, 1, ops, 7, as, 1, NULL, 0);
                 r.val = res; r.is_i64 = true; return r;
             }
@@ -5339,38 +5267,10 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     ret_st_ty = find_struct_type(e, ret_sd);
                     sret_buf = emit_alloca(e, ret_st_ty);
                 }
-                // Build the function MLIR type that func.call_indirect needs.
-                size_t np = (size_t)fnty->fnptr_nparams;
-                size_t n_in_tys = np + (ret_is_struct ? 1 : 0);
-                MLIR_TypeHandle *in_tys = arena_new_array(e->arena, MLIR_TypeHandle,
-                                                           n_in_tys ? n_in_tys : 1);
-                size_t in_off = 0;
-                if (ret_is_struct) in_tys[in_off++] = e->ptr;
-                for (size_t i = 0; i < np; i++) {
-                    if (fnty->fnptr_params[i].kind == TY_STRUCT ||
-                        fnty->fnptr_params[i].kind == TY_PTR_STRUCT)
-                        in_tys[in_off++] = e->ptr;
-                    else
-                        in_tys[in_off++] = scalar_mlir_type(e, fnty->fnptr_params[i].kind);
-                }
                 MLIR_TypeHandle rty = ret_is_struct
                     ? e->i32 /* unused */
                     : scalar_mlir_type(e, fnty->fnptr_ret->kind);
-                size_t n_out_tys = (ret_is_struct || ret_is_void) ? 0 : 1;
-                MLIR_TypeHandle *out_tys = n_out_tys ? &rty : NULL;
-                MLIR_TypeHandle f_ty = MLIR_CreateTypeFunction(e->ctx,
-                    in_tys, n_in_tys, out_tys, n_out_tys);
-                // Cast !llvm.ptr -> function type so func.call_indirect's
-                // verifier is happy. The reconcile-unrealized-casts pass
-                // eliminates this after func-to-llvm lowering.
-                MLIR_ValueHandle callee_v = MLIR_INVALID_HANDLE;
-                MLIR_TypeHandle *crts = arena_new_array(e->arena, MLIR_TypeHandle, 1);
-                crts[0] = f_ty;
-                MLIR_ValueHandle *crs = &callee_v;
-                MLIR_ValueHandle *cops = arena_new_array(e->arena, MLIR_ValueHandle, 1);
-                cops[0] = callee_ptr;
-                emit_op(e, OP_TYPE_UNREALIZED_CONVERSION_CAST,
-                        crts, 1, crs, 1, cops, 1, NULL, 0, NULL, 0);
+                MLIR_ValueHandle callee_v = callee_ptr;
 
                 size_t n_ops = 1 + na + (ret_is_struct ? 1 : 0);
                 MLIR_ValueHandle *ops = arena_new_array(e->arena, MLIR_ValueHandle,
@@ -5417,8 +5317,22 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 if (n_rts) {
                     rts[0] = rty;
                 }
-                emit_op(e, OP_TYPE_FUNC_CALL_INDIRECT,
-                        rts, n_rts, rs, n_rts, ops, n_ops, NULL, 0, NULL, 0);
+                if (e->err_count == 0) {
+                    size_t n_call_args = n_ops - 1;
+                    MLIR_TypeHandle *arg_tys = n_call_args
+                        ? arena_new_array(e->arena, MLIR_TypeHandle, n_call_args)
+                        : NULL;
+                    for (size_t i = 0; i < n_call_args; i++) {
+                        arg_tys[i] = MLIR_GetValueType(e->ctx, ops[i + 1]);
+                    }
+                    MLIR_TypeHandle llvm_ret = n_rts ? rty : MLIR_CreateTypeLLVMVoid(e->ctx);
+                    MLIR_TypeHandle llvmft = MLIR_CreateTypeLLVMFunction(
+                        e->ctx, llvm_ret, arg_tys, n_call_args, false);
+                    MLIR_NamedAttr vct = MLIR_Named(MLIR_KEY_VAR_CALLEE_TYPE,
+                        MLIR_CreateAttributeType(e->ctx, llvmft));
+                    emit_op(e, OP_TYPE_LLVM_CALL,
+                            rts, n_rts, rs, n_rts, ops, n_ops, &vct, 1, NULL, 0);
+                }
                 if (ret_is_struct) {
                     r.val = sret_buf;
                     r.is_ptr = true;
@@ -7018,16 +6932,36 @@ static void ensure_sig_resolved(E *e, FuncSig *sig) {
         sig->n_flat_out = 0;
     }
     bool real_variadic = sig->is_variadic && !sig->cursor_va;
-    if (real_variadic) {
-        MLIR_TypeHandle ret_ty = (sig->n_flat_out == 1)
-            ? sig->flat_out_tys[0]
-            : MLIR_CreateTypeLLVMVoid(e->ctx);
-        sig->llvm_fn_ty = MLIR_CreateTypeLLVMFunction(e->ctx,
-            ret_ty, sig->flat_in_tys, sig->n_flat_in, /*is_var_arg=*/true);
-    } else {
-        sig->fn_ty = MLIR_CreateTypeFunction(e->ctx,
-            sig->flat_in_tys, sig->n_flat_in, sig->flat_out_tys, sig->n_flat_out);
+    MLIR_TypeHandle ret_ty = (sig->n_flat_out == 1)
+        ? sig->flat_out_tys[0]
+        : MLIR_CreateTypeLLVMVoid(e->ctx);
+    sig->llvm_fn_ty = MLIR_CreateTypeLLVMFunction(e->ctx,
+        ret_ty, sig->flat_in_tys, sig->n_flat_in, /*is_var_arg=*/real_variadic);
+}
+
+// Synthesize the LLVM `passthrough` attribute from wasm import/export
+// annotations so upstream MLIR's `translateModuleToLLVMIR` emits the
+// corresponding LLVM IR function attribute strings directly.
+static MLIR_AttributeHandle make_wasm_passthrough_attr(
+        MLIR_Context *ctx, string imp_module, string imp_name, string exp_name) {
+    MLIR_AttributeHandle pt_elems[3];
+    size_t n_pt = 0;
+    string keys[3] = {
+        str_lit("wasm-import-module"),
+        str_lit("wasm-import-name"),
+        str_lit("wasm-export-name"),
+    };
+    string vals[3] = { imp_module, imp_name, exp_name };
+    for (size_t i = 0; i < 3; i++) {
+        if (vals[i].size == 0) continue;
+        MLIR_AttributeHandle pair[2] = {
+            MLIR_CreateAttributeString(ctx, keys[i]),
+            MLIR_CreateAttributeString(ctx, vals[i]),
+        };
+        pt_elems[n_pt++] = MLIR_CreateAttributeArray(ctx, pair, 2);
     }
+    if (n_pt == 0) return MLIR_INVALID_HANDLE;
+    return MLIR_CreateAttributeArray(ctx, pt_elems, n_pt);
 }
 
 static void build_signatures(E *e) {
@@ -7339,22 +7273,13 @@ static MLIR_OpHandle tinyc_emit_func(E *e, Func *f) {
     e->cur_va_args = saved_va_args;
 
     MLIR_NamedAttr sym_name = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(e->ctx, f->name));
-    // Variadic functions are emitted as `llvm.func` with an LLVMFunctionType
-    // attribute (which carries the var_arg flag); non-variadic ones stay as
-    // `func.func` with a regular FunctionType. cursor_va functions are a
-    // defined variadic lowered with a hidden ptr param — they are NOT real
-    // LLVM varargs, so they emit as a plain `func.func`. Static functions add
-    // an `llvm.linkage = #llvm.linkage<internal>` attribute that propagates to
-    // LLVM IR through convert-func-to-llvm.
-    bool real_variadic = sig->is_variadic && !sig->cursor_va;
-    MLIR_TypeHandle ft = real_variadic ? sig->llvm_fn_ty : sig->fn_ty;
-    MLIR_NamedAttr fn_ty_attr = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(e->ctx, ft));
-    // Up to 4 attrs: sym_name, function_type, llvm.linkage, wasm.export_name.
-    MLIR_NamedAttr attrs[4];
+    MLIR_NamedAttr fn_ty_attr = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(e->ctx, sig->llvm_fn_ty));
+    // Up to 5 attrs: sym_name, function_type, llvm.linkage, wasm.export_name, passthrough.
+    MLIR_NamedAttr attrs[5];
     attrs[0] = sym_name; attrs[1] = fn_ty_attr;
     int n_attrs = 2;
     if (f->is_static) {
-        attrs[n_attrs++] = MLIR_Named(MLIR_KEY_LLVM_LINKAGE, MLIR_CreateAttributeLLVMLinkageInternal(e->ctx));
+        attrs[n_attrs++] = MLIR_Named(MLIR_KEY_LINKAGE, MLIR_CreateAttributeLLVMLinkageInternal(e->ctx));
     }
     // `__attribute__((__export_name__("foo")))` on a function definition
     // re-exports the function under a different wasm export name (used
@@ -7362,10 +7287,14 @@ static MLIR_OpHandle tinyc_emit_func(E *e, Func *f) {
     if (f->wasm_export_name.size > 0) {
         attrs[n_attrs++] = MLIR_Named(MLIR_KEY_WASM_EXPORT_NAME, MLIR_CreateAttributeString(e->ctx,
                                                       f->wasm_export_name));
+        MLIR_AttributeHandle pt = make_wasm_passthrough_attr(
+            e->ctx, (string){0}, (string){0}, f->wasm_export_name);
+        if (pt != MLIR_INVALID_HANDLE)
+            attrs[n_attrs++] = MLIR_Named(MLIR_KEY_PASSTHROUGH, pt);
     }
     MLIR_RegionHandle regs[1] = { body_r };
     MLIR_OpSpec fn_spec = {0};
-    fn_spec.type = real_variadic ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
+    fn_spec.type = OP_TYPE_LLVM_FUNC;
     fn_spec.attrs = attrs;
     fn_spec.n_attrs = (uint32_t)n_attrs;
     fn_spec.regions = regs;
@@ -9010,17 +8939,18 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
         // step can't resolve.
         if (!sig->is_used) continue;
         MLIR_NamedAttr a0 = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, fwd->name));
-        bool decl_real_variadic = sig->is_variadic && !sig->cursor_va;
-        MLIR_TypeHandle ft = decl_real_variadic ? sig->llvm_fn_ty : sig->fn_ty;
-        MLIR_NamedAttr a1 = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, ft));
+        MLIR_NamedAttr a1 = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, sig->llvm_fn_ty));
         MLIR_NamedAttr a2 = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         // Forward the `__attribute__((__import_module__("...")))` /
         // `__import_name__("...")` annotations onto the MLIR func op
         // so the wasm binary emitter can place this import into the
         // requested module (e.g. WASI's `wasi_snapshot_preview1`).
+        MLIR_AttributeHandle pt = make_wasm_passthrough_attr(
+            ctx, fwd->wasm_import_module, fwd->wasm_import_name, (string){0});
         size_t n_xtra = 0;
         if (fwd->wasm_import_module.size > 0) n_xtra++;
         if (fwd->wasm_import_name.size > 0) n_xtra++;
+        if (pt != MLIR_INVALID_HANDLE) n_xtra++;
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3 + n_xtra);
         attrs[0] = a0; attrs[1] = a1; attrs[2] = a2;
         size_t na = 3;
@@ -9032,8 +8962,11 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
             attrs[na++] = MLIR_Named(MLIR_KEY_WASM_IMPORT_NAME, MLIR_CreateAttributeString(ctx,
                                                     fwd->wasm_import_name));
         }
+        if (pt != MLIR_INVALID_HANDLE) {
+            attrs[na++] = MLIR_Named(MLIR_KEY_PASSTHROUGH, pt);
+        }
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = decl_real_variadic ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
+        decl_spec.type = OP_TYPE_LLVM_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = (uint32_t)na;
         decl_spec.n_regions = 1;
@@ -9048,15 +8981,14 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
     if (e.need_syscall6_stub) {
         MLIR_TypeHandle *ins = arena_new_array(arena, MLIR_TypeHandle, 7);
         for (size_t k = 0; k < 7; k++) ins[k] = e.i64;
-        MLIR_TypeHandle *outs = arena_new_array(arena, MLIR_TypeHandle, 1); outs[0] = e.i64;
-        MLIR_TypeHandle fty = MLIR_CreateTypeFunction(ctx, ins, 7, outs, 1);
+        MLIR_TypeHandle fty = MLIR_CreateTypeLLVMFunction(ctx, e.i64, ins, 7, false);
         MLIR_NamedAttr a0 = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, str_lit("__tinyc_syscall6")));
         MLIR_NamedAttr a1 = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty));
         MLIR_NamedAttr a2 = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3);
         attrs[0] = a0; attrs[1] = a1; attrs[2] = a2;
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = OP_TYPE_FUNC_FUNC;
+        decl_spec.type = OP_TYPE_LLVM_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = 3;
         decl_spec.n_regions = 1;
@@ -9067,14 +8999,13 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
 
     if (e.need_setjmp_stub) {
         MLIR_TypeHandle *ins = arena_new_array(arena, MLIR_TypeHandle, 1); ins[0] = e.ptr;
-        MLIR_TypeHandle *outs = arena_new_array(arena, MLIR_TypeHandle, 1); outs[0] = e.i32;
-        MLIR_TypeHandle fty = MLIR_CreateTypeFunction(ctx, ins, 1, outs, 1);
+        MLIR_TypeHandle fty = MLIR_CreateTypeLLVMFunction(ctx, e.i32, ins, 1, false);
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3);
         attrs[0] = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, str_lit("__tinyc_setjmp")));
         attrs[1] = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty));
         attrs[2] = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = OP_TYPE_FUNC_FUNC;
+        decl_spec.type = OP_TYPE_LLVM_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = 3;
         decl_spec.n_regions = 1;
@@ -9084,13 +9015,13 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
     if (e.need_longjmp_stub) {
         MLIR_TypeHandle *ins = arena_new_array(arena, MLIR_TypeHandle, 2);
         ins[0] = e.ptr; ins[1] = e.i32;
-        MLIR_TypeHandle fty = MLIR_CreateTypeFunction(ctx, ins, 2, NULL, 0);
+        MLIR_TypeHandle fty = MLIR_CreateTypeLLVMFunction(ctx, MLIR_CreateTypeLLVMVoid(ctx), ins, 2, false);
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3);
         attrs[0] = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, str_lit("__tinyc_longjmp")));
         attrs[1] = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty));
         attrs[2] = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = OP_TYPE_FUNC_FUNC;
+        decl_spec.type = OP_TYPE_LLVM_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = 3;
         decl_spec.n_regions = 1;

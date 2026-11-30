@@ -2483,9 +2483,11 @@ static bool lower_function(MLIR_Context *ctx, Arena *arena, ModCtx *mod,
         // `static`s with the same name in different TUs collide at
         // link time.
         bool internal = false;
-        MLIR_AttributeHandle linka = find_attr(ctx, fn, MLIR_KEY_LLVM_LINKAGE);
+        MLIR_AttributeHandle linka = find_attr(ctx, fn, MLIR_KEY_LINKAGE);
+        if (linka == MLIR_INVALID_HANDLE)
+            linka = find_attr(ctx, fn, MLIR_KEY_LLVM_LINKAGE);
         if (linka != MLIR_INVALID_HANDLE) {
-            string ls = MLIR_GetAttributeString(ctx, linka);
+            string ls = MLIR_GetAttributeAsString(ctx, linka);
             const char *want = "#llvm.linkage<internal>";
             size_t wantn = strlen(want);
             if (ls.size == wantn && memcmp(ls.str, want, wantn) == 0) {

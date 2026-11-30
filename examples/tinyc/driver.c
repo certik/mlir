@@ -1852,17 +1852,23 @@ static int tinyc_main(void) {
     ts_add(TS_MEM2REG, t_m2r);
 
     if (emit_lowered || emit_llvm || emit_wasm || emit_wasmssa || emit_wasmstack || emit_wat || emit_macho || emit_aarch64 || emit_elf || emit_x64 || emit_x64_mlir) {
-        // One lowering for every backend: the result is LLVM dialect only,
-        // with control flow as a flat llvm.br / llvm.cond_br CFG. The wasm
-        // backend rebuilds structured control flow from it internally.
-        uint64_t t_lo = ts_now();
-        if (!lower_fn(ctx, module)) {
-            arena_destroy(arena);
-            MLIR_DestroyContext(ctx);
-            arena_destroy(boot_arena);
-            return 1;
+        // tinyc_emit_module emits LLVM-dialect ops directly (flat llvm.br /
+        // llvm.cond_br CFG), so no arith/cf/func -> llvm lowering pass is
+        // needed on the native pipeline. On the upstream pipeline, run
+        // MLIR_LowerToLLVMDialectUpstream to erase unreachable blocks and
+        // rewrite unregistered wasm memory intrinsics for LLVM IR translation.
+#ifdef TINYC_HAS_UPSTREAM
+        if (use_upstream) {
+            uint64_t t_lo = ts_now();
+            if (!lower_fn(ctx, module)) {
+                arena_destroy(arena);
+                MLIR_DestroyContext(ctx);
+                arena_destroy(boot_arena);
+                return 1;
+            }
+            ts_add(TS_LOWER, t_lo);
         }
-        ts_add(TS_LOWER, t_lo);
+#endif
         bool run_native_opts = opt_level >= 1 &&
 #ifdef TINYC_HAS_UPSTREAM
             !use_upstream;

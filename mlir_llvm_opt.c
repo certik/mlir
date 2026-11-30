@@ -979,6 +979,14 @@ static bool inl_find_fast_ret_arm(MLIR_Context *ctx, MLIR_RegionHandle reg,
     return false;
 }
 
+static bool opt_fn_has_internal_linkage(MLIR_Context *ctx, MLIR_OpHandle fn) {
+    MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, fn, MLIR_KEY_LINKAGE);
+    if (a == MLIR_INVALID_HANDLE) a = MLIR_GetOpAttr(ctx, fn, MLIR_KEY_LLVM_LINKAGE);
+    if (a == MLIR_INVALID_HANDLE) return false;
+    string s = MLIR_GetAttributeAsString(ctx, a);
+    return s.size >= 23 && memcmp(s.str, "#llvm.linkage<internal>", 23) == 0;
+}
+
 static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *out) {
     memset(out, 0, sizeof(*out));
     if (MLIR_GetOpType(ctx, fn) != OP_TYPE_LLVM_FUNC) return false;
@@ -1139,7 +1147,7 @@ static bool inl_check_candidate(MLIR_Context *ctx, MLIR_OpHandle fn, InlCand *ou
             if (has_loop) is_fast_ret = true;
         } else if (nb > 20 || total_ops > 150) {
             if (!has_loop && nb <= 20 && total_ops <= 240 &&
-                MLIR_GetOpAttr(ctx, fn, MLIR_KEY_LLVM_LINKAGE) != MLIR_INVALID_HANDLE) {
+                opt_fn_has_internal_linkage(ctx, fn)) {
                 only_few_calls = true;
             } else if (can_partial) {
                 out->name = name; out->fn = fn; out->n_ops = total_ops; out->n_blocks = nb;
@@ -1980,11 +1988,10 @@ static bool outline_cold_func(MLIR_Context *ctx, MLIR_BlockHandle mb,
         }
         opt_vmap_free(&vmap);
 
-        string link_s = { "#llvm.linkage<internal>", 23 };
         MLIR_NamedAttr fn_attrs[3] = {
             MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, cname)),
             MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty)),
-            MLIR_Named(MLIR_KEY_LLVM_LINKAGE, MLIR_CreateAttributeString(ctx, link_s)),
+            MLIR_Named(MLIR_KEY_LINKAGE, MLIR_CreateAttributeLLVMLinkageInternal(ctx)),
         };
         MLIR_OpSpec fsp; memset(&fsp, 0, sizeof(fsp));
         fsp.type = OP_TYPE_LLVM_FUNC;
@@ -2305,7 +2312,7 @@ void mlir_llvm_inline(MLIR_Context *ctx, MLIR_OpHandle module) {
                         bool few_internal = (!is_large_caller && round >= 2 &&
                                              found->has_loop && caller_has_loop &&
                                              found->n_ops <= 110 && call_cnt[found - cands] <= 2u &&
-                                             MLIR_GetOpAttr(ctx, found->fn, MLIR_KEY_LLVM_LINKAGE) != MLIR_INVALID_HANDLE);
+                                             opt_fn_has_internal_linkage(ctx, found->fn));
                         if (!passes_fnptr && !few_internal) continue;
                     }
                     if (inl_inline_call(ctx, creg, bk, i, op, found->fn)) {
@@ -7474,7 +7481,7 @@ void mlir_llvm_ipcp(MLIR_Context *ctx, MLIR_OpHandle module) {
         MLIR_OpType ot = MLIR_GetOpType(ctx, op);
         if (ot != OP_TYPE_LLVM_FUNC && ot != OP_TYPE_FUNC_FUNC) continue;
         if (MLIR_GetOpNumRegions(ctx, op) == 0) continue;
-        if (MLIR_GetOpAttr(ctx, op, MLIR_KEY_LLVM_LINKAGE) == MLIR_INVALID_HANDLE) continue;
+        if (!opt_fn_has_internal_linkage(ctx, op)) continue;
         n_fns++;
     }
     if (n_fns == 0) return;
@@ -7492,7 +7499,7 @@ void mlir_llvm_ipcp(MLIR_Context *ctx, MLIR_OpHandle module) {
         MLIR_OpType ot = MLIR_GetOpType(ctx, op);
         if (ot != OP_TYPE_LLVM_FUNC && ot != OP_TYPE_FUNC_FUNC) continue;
         if (MLIR_GetOpNumRegions(ctx, op) == 0) continue;
-        if (MLIR_GetOpAttr(ctx, op, MLIR_KEY_LLVM_LINKAGE) == MLIR_INVALID_HANDLE) continue;
+        if (!opt_fn_has_internal_linkage(ctx, op)) continue;
         MLIR_RegionHandle r = MLIR_GetOpRegion(ctx, op, 0);
         if (MLIR_GetRegionNumBlocks(ctx, r) == 0) continue;
         string nm = opt_strip_at(opt_attr_str(ctx, op, MLIR_KEY_SYM_NAME));

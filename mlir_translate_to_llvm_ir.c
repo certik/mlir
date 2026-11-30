@@ -1012,6 +1012,17 @@ static void emit_function(MLIR_Context *ctx, Buf *out, MLIR_OpHandle fn, int att
         string v = MLIR_GetAttributeString(ctx, visa);
         if (name_eq(v, "private")) is_private = true;
     }
+    if (!is_private) {
+        MLIR_AttributeHandle linka = find_attr(ctx, fn, MLIR_KEY_LINKAGE);
+        if (linka == MLIR_INVALID_HANDLE)
+            linka = find_attr(ctx, fn, MLIR_KEY_LLVM_LINKAGE);
+        if (linka != MLIR_INVALID_HANDLE) {
+            string ls = MLIR_GetAttributeAsString(ctx, linka);
+            if (name_starts_with(ls, "#llvm.linkage<internal>") ||
+                name_starts_with(ls, "#llvm.linkage<private>"))
+                is_private = true;
+        }
+    }
     MLIR_AttributeHandle syma = find_attr(ctx, fn, MLIR_KEY_SYM_NAME);
     if (syma != MLIR_INVALID_HANDLE) sym = MLIR_GetAttributeString(ctx, syma);
     MLIR_AttributeHandle ftya = find_attr(ctx, fn, MLIR_KEY_FUNCTION_TYPE);
