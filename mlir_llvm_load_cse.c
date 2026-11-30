@@ -267,7 +267,7 @@ static void cfg_rpo(Cfg *c) {
     for (size_t i = 0; i < npo; i++) c->rpo[i] = po[npo - 1 - i];
     free(vis); free(stk); free(it); free(po);
 }
-static size_t cfg_intersect(Cfg *c, size_t a, size_t b) {
+static size_t lcse_cfg_intersect(Cfg *c, size_t a, size_t b) {
     while (a != b) {
         while (c->po_num[a] < c->po_num[b]) a = c->idom[a];
         while (c->po_num[b] < c->po_num[a]) b = c->idom[b];
@@ -290,7 +290,7 @@ static void cfg_doms(Cfg *c) {
             for (size_t e = c->pred_off[b]; e < c->pred_off[b + 1]; e++) {
                 size_t p = c->pred[e];
                 if (c->po_num[p] == SIZE_MAX || c->idom[p] == SIZE_MAX) continue;
-                newidom = (newidom == SIZE_MAX) ? p : cfg_intersect(c, p, newidom);
+                newidom = (newidom == SIZE_MAX) ? p : lcse_cfg_intersect(c, p, newidom);
             }
             if (newidom != SIZE_MAX && c->idom[b] != newidom) { c->idom[b] = newidom; changed = true; }
         }

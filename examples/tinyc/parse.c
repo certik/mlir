@@ -1363,7 +1363,7 @@ static bool parse_base_type(P *p, TypeKind *out) {
 
 static Stmt *parse_stmt(P *p);
 
-static void parse_block(P *p, VecStmtPtr *out) {
+static void tinyc_parse_block(P *p, VecStmtPtr *out) {
     // Support both brace blocks `{ ... }` and unbraced single statements
     // (used everywhere in real C as the body of `if`, `else`, `while`,
     // `for`). The single-statement form only allows ONE statement.
@@ -1993,7 +1993,7 @@ static Stmt *parse_stmt(P *p) {
     }
     if (t.kind == TC_TK_LBRACE) {
         Stmt *s = new_stmt(p, ST_BLOCK, t.line);
-        parse_block(p, &s->body);
+        tinyc_parse_block(p, &s->body);
         return s;
     }
     if (t.kind == TC_TK_KW_GOTO) {
@@ -2046,13 +2046,13 @@ static Stmt *parse_stmt(P *p) {
         expect(p, TC_TK_LPAREN, str_lit("expected '('"));
         s->expr = parse_expr(p);
         expect(p, TC_TK_RPAREN, str_lit("expected ')'"));
-        parse_block(p, &s->body);
+        tinyc_parse_block(p, &s->body);
         if (accept(p, TC_TK_KW_ELSE)) {
             s->has_else = true;
             s->extra = arena_new(p->arena, StmtExtra);
             *s->extra = (StmtExtra){0};
             VecStmtPtr_reserve(p->arena, &s->extra->else_body, 4);
-            parse_block(p, &s->extra->else_body);
+            tinyc_parse_block(p, &s->extra->else_body);
         }
         return s;
     }
@@ -2062,13 +2062,13 @@ static Stmt *parse_stmt(P *p) {
         expect(p, TC_TK_LPAREN, str_lit("expected '('"));
         s->expr = parse_expr(p);
         expect(p, TC_TK_RPAREN, str_lit("expected ')'"));
-        parse_block(p, &s->body);
+        tinyc_parse_block(p, &s->body);
         return s;
     }
     if (t.kind == TC_TK_KW_DO) {
         p->i++;
         Stmt *s = new_stmt(p, ST_DO_WHILE, t.line);
-        parse_block(p, &s->body);
+        tinyc_parse_block(p, &s->body);
         expect(p, TC_TK_KW_WHILE, str_lit("expected 'while' after do-block"));
         expect(p, TC_TK_LPAREN, str_lit("expected '('"));
         s->expr = parse_expr(p);
@@ -2114,7 +2114,7 @@ static Stmt *parse_stmt(P *p) {
             }
         }
         expect(p, TC_TK_RPAREN, str_lit("expected ')'"));
-        parse_block(p, &s->body);
+        tinyc_parse_block(p, &s->body);
         return s;
     }
     if (t.kind == TC_TK_KW_CASE || t.kind == TC_TK_KW_DEFAULT) {
@@ -2830,7 +2830,7 @@ static Func *parse_func(P *p) {
     Func *saved_func_ptr = p->cur_func;
     p->cur_func_name = f->name;
     p->cur_func = f;
-    parse_block(p, &f->body);
+    tinyc_parse_block(p, &f->body);
     p->cur_func_name = saved_func;
     p->cur_func = saved_func_ptr;
     return f;
