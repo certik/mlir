@@ -6073,6 +6073,9 @@ static void x64_encode_block(FnCtx *F, MLIR_BlockHandle blk, size_t n_labels) {
     memset(g_lbl_seen, 0, need);
     memset(g_lbl_loop, 0, need);
     size_t n_ops = MLIR_GetBlockNumOps(ctx, blk);
+    // Pre-reserve machine code buffer once per function to avoid repeated reallocs.
+    if (F->f && F->f->code.cap < F->f->code.len + n_ops * 6u + 64u)
+        buf_grow(&F->f->code, n_ops * 6u + 64u);
     // At -O1/-O2, identify backward-branch target labels (loop headers) for 16-byte alignment,
     // and detect 1-op top-tested loop headers (`label H ; cmp/test ; jcc EXIT ; label BODY`)
     // for bottom-test loop rotation at backward `jmp H`.
@@ -9766,7 +9769,7 @@ static bool parse_trivial_ptr_global_init(MLIR_Context *ctx, MLIR_OpHandle op, s
     return true;
 }
 
-static bool x64_module_has_func_str(MLIR_Context *ctx, MLIR_BlockHandle mb, string name);
+static bool x64_is_func_op(MLIR_Context *ctx, MLIR_OpHandle op);
 
 static void resolve_pending_ptr_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
                                         GMap *gm, PendingPtrReloc *pend, size_t n_pend,
@@ -9775,15 +9778,45 @@ static void resolve_pending_ptr_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
     *n_relocs_out = 0;
     if (!n_pend || !g_x64_ok) return;
 
+    // Lazily build an O(1) hash set of module function names only if a pending
+    // pointer reloc misses `gm` (avoids O(n_pend * n_module_ops) linear scans).
+    SymSet fn_syms = {0};
+    bool fn_syms_built = false;
+
     X64PtrReloc *relocs = (X64PtrReloc *)calloc(n_pend, sizeof(X64PtrReloc));
     for (size_t k = 0; k < n_pend; k++) {
         uint32_t base_off = 0;
         if (gmap_get(gm, pend[k].target, &base_off)) {
             relocs[k].target_off = (uint32_t)((int64_t)base_off + pend[k].addend);
             relocs[k].slot_off = pend[k].slot_off;
-        } else if (pend[k].addend == 0 && x64_module_has_func_str(ctx, mb, pend[k].target)) {
-            relocs[k].fn_target = pend[k].target;
-            relocs[k].slot_off = pend[k].slot_off;
+        } else if (pend[k].addend == 0) {
+            if (!fn_syms_built) {
+                fn_syms_built = true;
+                size_t no = MLIR_GetBlockNumOps(ctx, mb);
+                for (size_t i = 0; i < no; i++) {
+                    MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
+                    if (x64_is_func_op(ctx, op))
+                        sym_add(&fn_syms, strip_at(attr_str(ctx, op, MLIR_KEY_SYM_NAME)));
+                }
+            }
+            bool is_fn = false;
+            if (fn_syms.hcap) {
+                size_t mask = fn_syms.hcap - 1;
+                size_t slot = x64_str_hash(pend[k].target.str, pend[k].target.size) & mask;
+                while (fn_syms.ht[slot]) {
+                    if (str_eq(fn_syms.n[fn_syms.ht[slot] - 1], pend[k].target)) { is_fn = true; break; }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            if (is_fn) {
+                relocs[k].fn_target = pend[k].target;
+                relocs[k].slot_off = pend[k].slot_off;
+            } else {
+                fprintf(stderr, "x64: pointer global target '%.*s' not found\n",
+                        (int)pend[k].target.size, pend[k].target.str);
+                g_x64_ok = false;
+                break;
+            }
         } else {
             fprintf(stderr, "x64: pointer global target '%.*s' not found\n",
                     (int)pend[k].target.size, pend[k].target.str);
@@ -9791,6 +9824,7 @@ static void resolve_pending_ptr_globals(MLIR_Context *ctx, MLIR_BlockHandle mb,
             break;
         }
     }
+    sym_free(&fn_syms);
     if (g_x64_ok) {
         *relocs_out = relocs;
         *n_relocs_out = n_pend;
@@ -10012,28 +10046,11 @@ static bool x64_synth_wasm_global(FnCtx *F, string gn, uint32_t *out_off) {
     return true;
 }
 
-// Late-register a module global into the data blob (used when collect missed it).
+// Late-register a module global into the data blob (used only for wasm-lifted
+// synthetic globals; x64_init_data_section already registered all module globals).
 static bool x64_ensure_global_in_gmap(FnCtx *F, string gn, uint32_t *out_off) {
     if (gmap_get(F->gm, gn, out_off)) return true;
-    if (F->module_mb == MLIR_INVALID_HANDLE || !F->data_buf) return false;
-    size_t no = MLIR_GetBlockNumOps(F->ctx, F->module_mb);
-    for (size_t i = 0; i < no; i++) {
-        MLIR_OpHandle op = MLIR_GetBlockOp(F->ctx, F->module_mb, i);
-        if (!x64_is_global_op(F->ctx, op)) continue;
-        if (!str_eq(x64_global_sym_name(F->ctx, op), gn)) continue;
-        size_t pend_cap = 0, n_pend = 0;
-        PendingPtrReloc *pend = NULL;
-        x64_register_global_op(F->ctx, op, F->gm, F->data_buf,
-                               &pend, &pend_cap, &n_pend);
-        if (n_pend > 0) {
-            fprintf(stderr,
-                    "x64: late global '%.*s' needs runtime init (re-run x64_init_data_section)\n",
-                    (int)gn.size, gn.str);
-            g_x64_ok = false;
-        }
-        free(pend);
-        return gmap_get(F->gm, gn, out_off);
-    }
+    if (!F->wasm_lifted) return false;
     return x64_synth_wasm_global(F, gn, out_off);
 }
 
@@ -10378,33 +10395,25 @@ bool mlir_llvm_to_elf(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
             }
         }
     }
+    if (g_x64_times) g_x64_times->setup_ns += x64_clock() - t_setup;
+
+    // Emit reachable defined functions via on-the-fly BFS: each emitted
+    // function's text relocations discover newly reachable callees / address-
+    // taken functions without a separate full-IR pre-scan.
+    g_x64_abs64_jtabs = true;
+    bool saw_entry = false;
     while (qh < qt) {
-        MLIR_OpHandle fn = defs[workq[qh++]].fn;
-        MLIR_RegionHandle r = MLIR_GetOpRegion(ctx, fn, 0);
-        size_t nbk = MLIR_GetRegionNumBlocks(ctx, r);
-        for (size_t b = 0; b < nbk; b++) {
-            MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, r, b);
-            size_t nop = MLIR_GetBlockNumOps(ctx, bk);
-            for (size_t o = 0; o < nop; o++) {
-                MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, o);
-                MLIR_OpType ot = MLIR_GetOpType(ctx, op);
-                string target = {0};
-                if (ot == OP_TYPE_LLVM_CALL || ot == OP_TYPE_FUNC_CALL) {
-                    target = strip_at(attr_str(ctx, op, MLIR_KEY_CALLEE));
-                    if (!target.size) target = strip_at(attr_str(ctx, op, MLIR_KEY_CALLEE_NAME));
-                    if (!target.size) continue;
-                    if (wasm_lifted && x64_is_wasm_data_sym(target)) continue;
-                } else if (ot == OP_TYPE_LLVM_MLIR_ADDRESSOF) {
-                    MLIR_AttributeHandle ga = MLIR_GetOpAttr(ctx, op, MLIR_KEY_GLOBAL_NAME);
-                    if (ga == MLIR_INVALID_HANDLE) ga = MLIR_GetOpAttr(ctx, op, MLIR_KEY_VALUE);
-                    target = strip_at(ga ? MLIR_GetAttributeString(ctx, ga) : (string){0});
-                    if (!target.size) continue;
-                    uint32_t dummy;
-                    if (wasm_lifted && x64_is_wasm_data_sym(target)) continue;
-                    if (gmap_get(&gm, target, &dummy)) continue;
-                } else {
-                    continue;
-                }
+        size_t di = workq[qh++];
+        if (str_eqz(defs[di].name, entry_cstr)) saw_entry = true;
+        size_t prev_nf = m.n_funcs;
+        emit_func(ctx, defs[di].fn, &m, &refs);
+        if (m.n_funcs > prev_nf) {
+            ObjFunc *ef = &m.funcs[m.n_funcs - 1];
+            for (size_t ri = 0; ri < ef->n_relocs; ri++) {
+                ObjReloc *rl = &ef->relocs[ri];
+                if (rl->to_data || rl->is_abs64 || !rl->sym) continue;
+                size_t slen = rl->sym_len ? rl->sym_len : strlen(rl->sym);
+                string target = { rl->sym, slen };
                 size_t k = x64_str_hash(target.str, target.size) & def_hmask;
                 while (def_ht[k]) {
                     size_t idx = def_ht[k] - 1;
@@ -10419,17 +10428,6 @@ bool mlir_llvm_to_elf(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
                 }
             }
         }
-    }
-
-    if (g_x64_times) g_x64_times->setup_ns += x64_clock() - t_setup;
-
-    // emit reachable defined functions in module order
-    g_x64_abs64_jtabs = true;
-    bool saw_entry = false;
-    for (size_t i = 0; i < n_defs; i++) {
-        if (!defs[i].visited) continue;
-        if (str_eqz(defs[i].name, entry_cstr)) saw_entry = true;
-        emit_func(ctx, defs[i].fn, &m, &refs);
     }
 
     if (!saw_entry) {
