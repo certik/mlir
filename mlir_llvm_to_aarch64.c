@@ -1962,7 +1962,7 @@ static void lower_op(LowerCtx *L, MLIR_OpHandle op) {
             else if (operand_const_any(L, lhs, &cv, &c64)) { got = 1; other = rhs; }
             unsigned N = 0, immr = 0, imms = 0;
             uint64_t uimm = sf ? (uint64_t)cv : (uint64_t)(uint32_t)cv;
-            if (got && !getenv("TINYC_NO_LOGIMM") &&
+            if (got && !getenv("TINYC_NO_LOGIMM") && !getenv("TINYC_NO_LOGISEL") &&
                 a64_logic_imm(uimm, sf, &N, &immr, &imms)) {
                 uint8_t rn = use_val(L, other, 9);
                 if (!L->ok) return;
@@ -3919,6 +3919,31 @@ static void peephole_logic(MLIR_Context *ctx, MLIR_BlockHandle blk) {
             !a64_attr_i(ctx, sel, MLIR_KEY_RM, &srm)) continue;
         if (srn == rd || srm == rd) continue;
         if (sc != 0 && sc != 1) continue;
+        // The 0/1 cset result must die at this compare, and no later
+        // instruction in this block may still be reading the cmp2 flags.
+        // Those flags are "cset != 0", not the original compare.
+        int cset_live = 0;
+        for (size_t u = j + 2; u < n; u++) {
+            MLIR_OpHandle later = MLIR_GetBlockOp(ctx, blk, u);
+            MLIR_OpType lt = MLIR_GetOpType(ctx, later);
+            if (lt == OP_TYPE_AARCH64_CMP_IMM || lt == OP_TYPE_AARCH64_CMP_REG) {
+                int32_t lrn = -1;
+                if (a64_attr_i(ctx, later, MLIR_KEY_RN, &lrn) && lrn == rd)
+                    cset_live = 1;
+                break;                       // this compare replaces NZCV
+            }
+            if (lt == OP_TYPE_AARCH64_CSEL || lt == OP_TYPE_AARCH64_CSET ||
+                lt == OP_TYPE_AARCH64_B_COND || lt == OP_TYPE_AARCH64_BL ||
+                lt == OP_TYPE_AARCH64_BLR) {
+                cset_live = 1;               // still reading the cmp2 flags, or a call
+                break;
+            }
+            if (lt != OP_TYPE_AARCH64_B && !a64_logic_gap_ok(ctx, later, rd)) {
+                cset_live = 1;
+                break;
+            }
+        }
+        if (cset_live) continue;
         int newc = (sc == 1) ? cond : (cond ^ 1);
         uint64_t sv = (uint64_t)MLIR_GetOpInlineI64(ctx, sel);
         sv = (sv & ~((uint64_t)63u << 24)) | ((uint64_t)(newc & 63) << 24);
@@ -3932,6 +3957,8 @@ static void peephole_logic(MLIR_Context *ctx, MLIR_BlockHandle blk) {
 
     // `and rd, rn, #m; cmp rd, #0` -> `tst rn, #m` when rd dies at the compare.
     // The CRC bit test is this, with shifts between the and and the csel.
+    // EQ/NE only: ANDS clears C, while CMP rn,#0 sets C.
+    if (getenv("TINYC_NO_TST") != NULL) return;
     n = MLIR_GetBlockNumOps(ctx, blk);
     MLIR_OpHandle *toss = (MLIR_OpHandle *)malloc((n ? n : 1) * sizeof(MLIR_OpHandle));
     size_t nt = 0;
@@ -3967,9 +3994,15 @@ static void peephole_logic(MLIR_Context *ctx, MLIR_BlockHandle blk) {
             if (rn != rd && !a64_logic_gap_ok(ctx, u, rn)) { flags_ok = 0; break; }
         }
         if (!flags_ok || user >= n) continue;
-        MLIR_OpType ut = MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, blk, user));
+        MLIR_OpHandle uop = MLIR_GetBlockOp(ctx, blk, user);
+        MLIR_OpType ut = MLIR_GetOpType(ctx, uop);
         if (ut != OP_TYPE_AARCH64_CSEL && ut != OP_TYPE_AARCH64_CSET &&
             ut != OP_TYPE_AARCH64_B_COND) continue;
+        // ANDS sets C=0. CMP rn,#0 sets C=1. EQ and NE read only Z, so they
+        // match. HI/HS/LO/LS and the signed conditions that consult C do not.
+        int32_t ucond = -1;
+        if (!a64_attr_i(ctx, uop, MLIR_KEY_COND, &ucond)) continue;
+        if (ucond != 0 && ucond != 1) continue;
         // rd must be dead after the compare. Unknown ops are treated as reads.
         int live = 0;
         for (size_t u = j + 1; u < n; u++) {
