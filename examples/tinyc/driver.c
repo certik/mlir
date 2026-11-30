@@ -1823,6 +1823,17 @@ static int tinyc_main(void) {
     // sources). Too low costs doublings, too high wastes heap; the backend
     // caps the reservation, so a large input cannot exhaust its heap.
     MLIR_SetContextExpectedOps(ctx, target_wasm32 ? total_toks * 3 : total_toks * 2 / 3);
+    bool skip_m2r_x64 = (emit_x64 || emit_x64_mlir || emit_elf) &&
+                        opt_level == 0 &&
+                        !getenv("TINYC_X64_GLOBAL_RA") &&
+                        !getenv("TINYC_FORCE_MEM2REG");
+    bool direct_llvm = skip_m2r_x64 && !target_wasm32 &&
+#ifdef TINYC_HAS_UPSTREAM
+                       !use_upstream;
+#else
+                       true;
+#endif
+    prog->direct_llvm = direct_llvm;
     uint64_t t_em = ts_now();
     MLIR_OpHandle module = tinyc_emit_module(ctx, prog);
     ts_add(TS_EMIT, t_em);
@@ -1844,10 +1855,6 @@ static int tinyc_main(void) {
     // to SSA in emit.c, so skipping mem2reg matches clang -O0 and avoids
     // redundant SSA construction + edge-copy overhead.
     uint64_t t_m2r = ts_now();
-    bool skip_m2r_x64 = (emit_x64 || emit_x64_mlir || emit_elf) &&
-                        opt_level == 0 &&
-                        !getenv("TINYC_X64_GLOBAL_RA") &&
-                        !getenv("TINYC_FORCE_MEM2REG");
     if (!skip_m2r_x64 && !getenv("TINYC_NO_MEM2REG"))
         mlir_llvm_mem2reg_ex(ctx, module, true);
     ts_add(TS_MEM2REG, t_m2r);
@@ -1856,14 +1863,18 @@ static int tinyc_main(void) {
         // One lowering for every backend: the result is LLVM dialect only,
         // with control flow as a flat llvm.br / llvm.cond_br CFG. The wasm
         // backend rebuilds structured control flow from it internally.
-        uint64_t t_lo = ts_now();
-        if (!lower_fn(ctx, module)) {
-            arena_destroy(arena);
-            MLIR_DestroyContext(ctx);
-            arena_destroy(boot_arena);
-            return 1;
+        // When `direct_llvm` is active, tinyc_emit_module already emitted
+        // LLVM-dialect ops directly, so this pass is skipped.
+        if (!direct_llvm) {
+            uint64_t t_lo = ts_now();
+            if (!lower_fn(ctx, module)) {
+                arena_destroy(arena);
+                MLIR_DestroyContext(ctx);
+                arena_destroy(boot_arena);
+                return 1;
+            }
+            ts_add(TS_LOWER, t_lo);
         }
-        ts_add(TS_LOWER, t_lo);
         bool run_native_opts = opt_level >= 1 &&
 #ifdef TINYC_HAS_UPSTREAM
             !use_upstream;

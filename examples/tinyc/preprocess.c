@@ -106,6 +106,7 @@ typedef struct {
 
 typedef struct PathNode {
     string path;          // canonical-ish path (as read; we don't normalize)
+    string guard;         // empty for #pragma once; else #ifndef guard macro name
     struct PathNode *next;
 } PathNode;
 
@@ -114,7 +115,7 @@ typedef struct {
     MacroSlot *mtab;             // macro_cap slots, a power of two
     size_t    macro_cap;
     size_t    macro_used;        // occupied slots
-    uint64_t  macro_filter[64];  // 4096-bit L1 filter on (c0, c_last, len) to skip macro_find_slot
+    uint64_t  macro_filter[256]; // 16384-bit L1 filter to skip macro_find_slot on large TUs
     string   *include_dirs;
     size_t    n_include_dirs;
     PathNode *pragma_once;       // files that emitted `#pragma once`
@@ -659,8 +660,9 @@ static bool pp_str_eq(string a, string b) {
 
 static inline uint32_t pp_macro_filter_idx(string s) {
     uint32_t c0 = (uint32_t)(unsigned char)s.str[0];
+    uint32_t c1 = (uint32_t)(unsigned char)s.str[s.size > 1 ? 1 : 0];
     uint32_t cl = (uint32_t)(unsigned char)s.str[s.size - 1];
-    return (c0 * 131u + cl * 31u + (uint32_t)s.size * 7u) & 4095u;
+    return (c0 * 131u + c1 * 53u + cl * 31u + (uint32_t)s.size * 7u) & 16383u;
 }
 
 static inline bool pp_macro_maybe(const PP *pp, string s) {
@@ -2012,26 +2014,48 @@ static string parent_dir(Arena *arena, string path) {
 }
 
 static bool pragma_once_seen(PP *pp, string path) {
-    for (PathNode *n = pp->pragma_once; n; n = n->next)
-        if (n->path.size == path.size && memcmp(n->path.str, path.str, path.size) == 0) return true;
+    for (PathNode *n = pp->pragma_once; n; n = n->next) {
+        if (n->path.size == path.size && memcmp(n->path.str, path.str, path.size) == 0) {
+            if (n->guard.size == 0 || macro_lookup(pp, n->guard) != NULL) return true;
+        }
+    }
     return false;
 }
 static void pragma_once_add(PP *pp, string path) {
     PathNode *n = arena_new(pp->arena, PathNode);
     n->path = s_dup(pp->arena, path);
+    n->guard = (string){0};
+    n->next = pp->pragma_once;
+    pp->pragma_once = n;
+}
+static void include_guard_add(PP *pp, string path, string guard) {
+    for (PathNode *n = pp->pragma_once; n; n = n->next) {
+        if (n->path.size == path.size && memcmp(n->path.str, path.str, path.size) == 0)
+            return;
+    }
+    PathNode *n = arena_new(pp->arena, PathNode);
+    n->path = s_dup(pp->arena, path);
+    n->guard = s_dup(pp->arena, guard);
     n->next = pp->pragma_once;
     pp->pragma_once = n;
 }
 static bool pragma_once_angle_seen(PP *pp, string name) {
-    for (PathNode *n = pp->pragma_once_angle; n; n = n->next)
-        if (n->path.size == name.size && memcmp(n->path.str, name.str, name.size) == 0) return true;
+    for (PathNode *n = pp->pragma_once_angle; n; n = n->next) {
+        if (n->path.size == name.size && memcmp(n->path.str, name.str, name.size) == 0) {
+            if (n->guard.size == 0 || macro_lookup(pp, n->guard) != NULL) return true;
+        }
+    }
     return false;
 }
-static void pragma_once_angle_add(PP *pp, string name) {
+static void pragma_once_angle_add_guard(PP *pp, string name, string guard) {
     PathNode *n = arena_new(pp->arena, PathNode);
     n->path = s_dup(pp->arena, name);
+    n->guard = guard.size ? s_dup(pp->arena, guard) : (string){0};
     n->next = pp->pragma_once_angle;
     pp->pragma_once_angle = n;
+}
+static void pragma_once_angle_add(PP *pp, string name) {
+    pragma_once_angle_add_guard(pp, name, (string){0});
 }
 
 static bool is_abs_path(string p) {
@@ -2329,12 +2353,26 @@ static void process_directive_line(PP *pp, PPTok *toks, size_t j, size_t end,
         }
         if (already_seen) return;
         PathNode *po_before = pp->pragma_once;
-        if (pp->tok_out) process_file_lex(pp, resolved, inc_src);
-        else process_file(pp, resolved, inc_src);
+        if (pp->tok_out) {
+            if (inc_src.size > 65536) {
+                size_t est = pp->tok_out->size + inc_src.size / 6 + 1024;
+                if (est > pp->tok_out->max) {
+                    size_t actual = 0;
+                    TcTok *nd = (TcTok *)buddy_alloc(est * sizeof(TcTok), &actual);
+                    if (pp->tok_out->size) memcpy(nd, pp->tok_out->data, pp->tok_out->size * sizeof(TcTok));
+                    if (pp->tok_out->data) buddy_free(pp->tok_out->data);
+                    pp->tok_out->data = nd;
+                    pp->tok_out->max = actual / sizeof(TcTok);
+                }
+            }
+            process_file_lex(pp, resolved, inc_src);
+        } else {
+            process_file(pp, resolved, inc_src);
+        }
         if (angle && pp->pragma_once != po_before &&
             pp->pragma_once->path.size == resolved.size &&
             memcmp(pp->pragma_once->path.str, resolved.str, resolved.size) == 0) {
-            pragma_once_angle_add(pp, name);
+            pragma_once_angle_add_guard(pp, name, pp->pragma_once->guard);
         }
         if (!pp->tok_out) emit_line_directive_if_needed(pp, file_id, end_line);
         return;
@@ -2479,6 +2517,9 @@ static void process_file_lex(PP *pp, string path, string src) {
     int line = 1;
     bool at_line_start = true;
     bool active = true;
+    // Standard include-guard detector: 0=start, 1=inside outer #ifndef, 2=after matching #endif, 3=disqualified.
+    int guard_state = 0;
+    string guard_name = {0};
 
     VecCondFrame conds;
     CondFrame conds_stk[16];
@@ -2516,6 +2557,7 @@ static void process_file_lex(PP *pp, string path, string src) {
             continue;
         }
         if (ct & PP_CT_ALPHA) {
+            if (guard_state == 0 || guard_state == 2) guard_state = 3;
             size_t j = i + 1;
             while (j < sz && (g_pp_ctype[(unsigned char)s[j]] & PP_CT_ALNUM)) j++;
             string ident = {(char *)(s + i), j - i};
@@ -2752,6 +2794,7 @@ static void process_file_lex(PP *pp, string path, string src) {
             continue;
         }
         if (ct & PP_CT_PUNCT1) {
+            if (guard_state == 0 || guard_state == 2) guard_state = 3;
             LEX_ENSURE();
             TcTok *dst = &vd[vsz++];
             dst->kind = g_pp_punct1[(unsigned char)c];
@@ -2818,10 +2861,24 @@ static void process_file_lex(PP *pp, string path, string src) {
             while (end < line_toks.size &&
                    line_toks.data[end].kind != PP_NEWLINE &&
                    line_toks.data[end].kind != PP_END) end++;
+            if (guard_state == 0 && conds.size == 0) {
+                if (end >= 3 && line_toks.data[1].kind == PP_IDENT &&
+                    line_toks.data[1].text.size == 6 &&
+                    memcmp(line_toks.data[1].text.str, "ifndef", 6) == 0 &&
+                    line_toks.data[2].kind == PP_IDENT && end == 3) {
+                    guard_name = line_toks.data[2].text;
+                    guard_state = 1;
+                } else {
+                    guard_state = 3;
+                }
+            } else if (guard_state == 2) {
+                guard_state = 3;
+            }
             v->size = vsz;
             process_directive_line(pp, line_toks.data, 1, end,
                                    dir_start_line, line,
                                    canonical, file_id, &conds, &active);
+            if (guard_state == 1 && conds.size == 0) guard_state = 2;
             vd = v->data; vsz = v->size; vmax = v->max;
             i = k;
             if (i < sz && s[i] == '\n') { i++; line++; }
@@ -2837,32 +2894,45 @@ static void process_file_lex(PP *pp, string path, string src) {
                     if (dp < sz && (s[dp] == 'i' || s[dp] == 'e')) break;
                 }
                 while (i < sz) {
-                    char ch = s[i];
-                    if (ch == '\n') { i++; line++; break; }
-                    if (ch == '/' && i + 1 < sz) {
-                        if (s[i + 1] == '/') {
-                            const char *nl = (const char *)memchr(s + i + 2, '\n', sz - (i + 2));
-                            if (nl) { i = (size_t)(nl - s) + 1; line++; }
-                            else { i = sz; }
-                            break;
-                        }
-                        if (s[i + 1] == '*') {
-                            i += 2;
-                            while (i + 1 < sz && !(s[i] == '*' && s[i + 1] == '/')) {
-                                if (s[i] == '\n') line++;
-                                i++;
-                            }
-                            i = (i + 1 < sz) ? i + 2 : sz;
-                            continue;
-                        }
+                    const char *nl = (const char *)memchr(s + i, '\n', sz - i);
+                    size_t line_end = nl ? (size_t)(nl - s) : sz;
+                    const char *sl = (const char *)memchr(s + i, '/', line_end - i);
+                    if (!sl) {
+                        if (nl) { i = line_end + 1; line++; }
+                        else    { i = sz; }
+                        break;
                     }
-                    i++;
+                    size_t sp = (size_t)(sl - s);
+                    if (sp + 1 < sz && s[sp + 1] == '/') {
+                        if (nl) { i = line_end + 1; line++; }
+                        else    { i = sz; }
+                        break;
+                    }
+                    if (sp + 1 < sz && s[sp + 1] == '*') {
+                        size_t cstart = sp + 2;
+                        size_t p = cstart;
+                        while (p + 1 < sz) {
+                            const char *star = (const char *)memchr(s + p, '*', sz - p - 1);
+                            if (!star) { p = sz; break; }
+                            size_t stp = (size_t)(star - s);
+                            if (s[stp + 1] == '/') { p = stp + 2; break; }
+                            p = stp + 1;
+                        }
+                        if (p > sz) p = sz;
+                        int nl_cnt = 0;
+                        for (size_t q = cstart; q < p; q++) nl_cnt += (s[q] == '\n');
+                        line += nl_cnt;
+                        i = p;
+                        continue;
+                    }
+                    i = sp + 1;
                 }
             }
             continue;
         }
 
         if (ct & PP_CT_DIGIT) {
+            if (guard_state == 0 || guard_state == 2) guard_state = 3;
             // Fast path: 1..9 digit decimal integer without suffix/dot/hex.
             size_t j = i + 1;
             int64_t val = c - '0';
@@ -2908,12 +2978,20 @@ static void process_file_lex(PP *pp, string path, string src) {
                 continue;
             }
             if (s[i + 1] == '*') {
-                i += 2;
-                while (i + 1 < sz && !(s[i] == '*' && s[i + 1] == '/')) {
-                    if (s[i] == '\n') line++;
-                    i++;
+                size_t cstart = i + 2;
+                size_t p = cstart;
+                while (p + 1 < sz) {
+                    const char *star = (const char *)memchr(s + p, '*', sz - p - 1);
+                    if (!star) { p = sz; break; }
+                    size_t sp = (size_t)(star - s);
+                    if (s[sp + 1] == '/') { p = sp + 2; break; }
+                    p = sp + 1;
                 }
-                i = (i + 1 < sz) ? i + 2 : sz;
+                if (p > sz) p = sz;
+                int nl_cnt = 0;
+                for (size_t q = cstart; q < p; q++) nl_cnt += (s[q] == '\n');
+                line += nl_cnt;
+                i = p;
                 continue;
             }
         }
@@ -3078,6 +3156,8 @@ static void process_file_lex(PP *pp, string path, string src) {
     v->size = vsz;
     if (conds.size > 0) {
         pp_error(pp, canonical, conds.data[conds.size - 1].line, s_lit("unterminated #if"));
+    } else if (guard_state == 2 && guard_name.size > 0 && macro_lookup(pp, guard_name) != NULL) {
+        include_guard_add(pp, canonical, guard_name);
     }
 }
 

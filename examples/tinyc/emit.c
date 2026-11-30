@@ -248,6 +248,7 @@ typedef struct {
     size_t           n_mutated, cap_mutated;
     uint64_t         mutated_bloom;
     bool             has_goto;
+    bool             direct_llvm;
     struct LValS    *compound_lv;
     // What is known about the most recently emitted i32 values (see
     // fact_put): lets emit_narrow_i32 / bool conversion fold constants and
@@ -556,6 +557,47 @@ static MLIR_BlockHandle new_cfg_block(E *e) {
     return b;
 }
 
+static inline MLIR_OpType emit_ty(const E *e, MLIR_OpType t) {
+    if (!e->direct_llvm) return t;
+    switch (t) {
+    case OP_TYPE_ARITH_CONSTANT: return OP_TYPE_LLVM_MLIR_CONSTANT;
+    case OP_TYPE_ARITH_ADDI:     return OP_TYPE_LLVM_ADD;
+    case OP_TYPE_ARITH_SUBI:     return OP_TYPE_LLVM_SUB;
+    case OP_TYPE_ARITH_MULI:     return OP_TYPE_LLVM_MUL;
+    case OP_TYPE_ARITH_DIVSI:    return OP_TYPE_LLVM_SDIV;
+    case OP_TYPE_ARITH_DIVUI:    return OP_TYPE_LLVM_UDIV;
+    case OP_TYPE_ARITH_REMSI:    return OP_TYPE_LLVM_SREM;
+    case OP_TYPE_ARITH_REMUI:    return OP_TYPE_LLVM_UREM;
+    case OP_TYPE_ARITH_ANDI:     return OP_TYPE_LLVM_AND;
+    case OP_TYPE_ARITH_ORI:      return OP_TYPE_LLVM_OR;
+    case OP_TYPE_ARITH_XORI:     return OP_TYPE_LLVM_XOR;
+    case OP_TYPE_ARITH_SHLI:     return OP_TYPE_LLVM_SHL;
+    case OP_TYPE_ARITH_SHRSI:    return OP_TYPE_LLVM_ASHR;
+    case OP_TYPE_ARITH_SHRUI:    return OP_TYPE_LLVM_LSHR;
+    case OP_TYPE_ARITH_ADDF:     return OP_TYPE_LLVM_FADD;
+    case OP_TYPE_ARITH_SUBF:     return OP_TYPE_LLVM_FSUB;
+    case OP_TYPE_ARITH_MULF:     return OP_TYPE_LLVM_FMUL;
+    case OP_TYPE_ARITH_DIVF:     return OP_TYPE_LLVM_FDIV;
+    case OP_TYPE_ARITH_CMPI:     return OP_TYPE_LLVM_ICMP;
+    case OP_TYPE_ARITH_CMPF:     return OP_TYPE_LLVM_FCMP;
+    case OP_TYPE_ARITH_SELECT:   return OP_TYPE_LLVM_SELECT;
+    case OP_TYPE_ARITH_EXTSI:    return OP_TYPE_LLVM_SEXT;
+    case OP_TYPE_ARITH_EXTUI:    return OP_TYPE_LLVM_ZEXT;
+    case OP_TYPE_ARITH_TRUNCI:   return OP_TYPE_LLVM_TRUNC;
+    case OP_TYPE_ARITH_EXTF:     return OP_TYPE_LLVM_FPEXT;
+    case OP_TYPE_ARITH_TRUNCF:   return OP_TYPE_LLVM_FPTRUNC;
+    case OP_TYPE_ARITH_SITOFP:   return OP_TYPE_LLVM_SITOFP;
+    case OP_TYPE_ARITH_UITOFP:   return OP_TYPE_LLVM_UITOFP;
+    case OP_TYPE_ARITH_FPTOSI:   return OP_TYPE_LLVM_FPTOSI;
+    case OP_TYPE_ARITH_FPTOUI:   return OP_TYPE_LLVM_FPTOUI;
+    case OP_TYPE_CF_BR:          return OP_TYPE_LLVM_BR;
+    case OP_TYPE_CF_COND_BR:     return OP_TYPE_LLVM_COND_BR;
+    case OP_TYPE_FUNC_CALL:      return OP_TYPE_LLVM_CALL;
+    case OP_TYPE_FUNC_RETURN:    return OP_TYPE_LLVM_RETURN;
+    default: return t;
+    }
+}
+
 static MLIR_OpHandle emit_op(E *e,
                              MLIR_OpType type,
                              MLIR_TypeHandle *result_types, size_t n_result_types,
@@ -570,7 +612,7 @@ static MLIR_OpHandle emit_op(E *e,
         return MLIR_INVALID_HANDLE;
     }
     MLIR_OpSpec spec = {0};
-    spec.type = type;
+    spec.type = emit_ty(e, type);
     spec.operands = operands;
     spec.n_operands = (uint32_t)n_operands;
     spec.result_types = result_types;
@@ -598,7 +640,7 @@ static MLIR_ValueHandle emit_op1(E *e, MLIR_OpType type, MLIR_TypeHandle rt,
                                  const MLIR_NamedAttr *attrs, uint32_t n_attrs) {
     if (e->err_count > 0) return MLIR_INVALID_HANDLE;
     MLIR_OpSpec spec = {0};
-    spec.type = type;
+    spec.type = emit_ty(e, type);
     spec.operands = operands;
     spec.n_operands = n_operands;
     spec.result_types = &rt;
@@ -634,7 +676,7 @@ static void emit_branch(E *e, MLIR_BlockHandle target) {
     if (e->terminated || e->err_count > 0) return;
     MLIR_Builder b = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
     b.loc = eloc(e, 0);
-    MLIR_BuildBr(&b, OP_TYPE_CF_BR, target, NULL, 0);
+    MLIR_BuildBr(&b, e->direct_llvm ? OP_TYPE_LLVM_BR : OP_TYPE_CF_BR, target, NULL, 0);
     e->terminated = true;
 }
 
@@ -643,7 +685,7 @@ static void emit_cond_branch(E *e, MLIR_ValueHandle cond,
     if (e->terminated || e->err_count > 0) return;
     MLIR_Builder b = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
     b.loc = eloc(e, 0);
-    MLIR_BuildCondBr(&b, OP_TYPE_CF_COND_BR, cond, true_b, NULL, 0, false_b, NULL, 0);
+    MLIR_BuildCondBr(&b, e->direct_llvm ? OP_TYPE_LLVM_COND_BR : OP_TYPE_CF_COND_BR, cond, true_b, NULL, 0, false_b, NULL, 0);
     e->terminated = true;
 }
 
@@ -677,7 +719,7 @@ static MLIR_ValueHandle emit_const_i32(E *e, int64_t v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        r = MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->i32, MLIR_KEY_VALUE, a);
+        r = MLIR_BuildNullaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_MLIR_CONSTANT : OP_TYPE_ARITH_CONSTANT, e->i32, MLIR_KEY_VALUE, a);
     } else {
         MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
         r = emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->i32, NULL, 0, &val, 1);
@@ -691,7 +733,7 @@ static MLIR_ValueHandle emit_const_f32(E *e, double v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->f32, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_MLIR_CONSTANT : OP_TYPE_ARITH_CONSTANT, e->f32, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
     return emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->f32, NULL, 0, &val, 1);
@@ -702,7 +744,7 @@ static MLIR_ValueHandle emit_const_f64(E *e, double v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->f64, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_MLIR_CONSTANT : OP_TYPE_ARITH_CONSTANT, e->f64, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
     return emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->f64, NULL, 0, &val, 1);
@@ -714,7 +756,7 @@ static MLIR_ValueHandle emit_unary(E *e, MLIR_OpType type,
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = eloc(e, 0);
-        return MLIR_BuildUnary(&bd, type, rt, v);
+        return MLIR_BuildUnary(&bd, emit_ty(e, type), rt, v);
     }
     return emit_op1(e, type, rt, &v, 1, NULL, 0);
 }
@@ -743,7 +785,7 @@ static MLIR_ValueHandle emit_const_i64(E *e, int64_t v) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, e->i64, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_MLIR_CONSTANT : OP_TYPE_ARITH_CONSTANT, e->i64, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
     return emit_op1(e, OP_TYPE_ARITH_CONSTANT, e->i64, NULL, 0, &val, 1);
@@ -756,7 +798,7 @@ static MLIR_ValueHandle emit_binop(E *e, MLIR_OpType type,
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = eloc(e, 0);
-        return MLIR_BuildBinary(&bd, type, rt, a, b);
+        return MLIR_BuildBinary(&bd, emit_ty(e, type), rt, a, b);
     }
     MLIR_ValueHandle ops[2] = { a, b };
     return emit_op1(e, type, rt, ops, 2, NULL, 0);
@@ -802,7 +844,7 @@ static MLIR_ValueHandle emit_cmpi(E *e, int64_t predicate,
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildBinaryAttr(&bd, OP_TYPE_ARITH_CMPI, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
+        return MLIR_BuildBinaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_ICMP : OP_TYPE_ARITH_CMPI, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
     }
     MLIR_ValueHandle ops[2] = { a, b };
     MLIR_NamedAttr pred = MLIR_Named(MLIR_KEY_PREDICATE, pa);
@@ -816,7 +858,7 @@ static MLIR_ValueHandle emit_cmpf(E *e, int64_t predicate,
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildBinaryAttr(&bd, OP_TYPE_ARITH_CMPF, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
+        return MLIR_BuildBinaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_FCMP : OP_TYPE_ARITH_CMPF, e->i1, a, b, MLIR_KEY_PREDICATE, pa);
     }
     MLIR_ValueHandle ops[2] = { a, b };
     MLIR_NamedAttr pred = MLIR_Named(MLIR_KEY_PREDICATE, pa);
@@ -896,7 +938,7 @@ static MLIR_ValueHandle emit_const_narrow(E *e, int64_t v, MLIR_TypeHandle ty) {
     if (e->cur_block) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
-        return MLIR_BuildNullaryAttr(&bd, OP_TYPE_ARITH_CONSTANT, ty, MLIR_KEY_VALUE, a);
+        return MLIR_BuildNullaryAttr(&bd, e->direct_llvm ? OP_TYPE_LLVM_MLIR_CONSTANT : OP_TYPE_ARITH_CONSTANT, ty, MLIR_KEY_VALUE, a);
     }
     MLIR_NamedAttr val = MLIR_Named(MLIR_KEY_VALUE, a);
     return emit_op1(e, OP_TYPE_ARITH_CONSTANT, ty, NULL, 0, &val, 1);
@@ -1306,14 +1348,16 @@ static bool value_is_zero_const(E *e, MLIR_ValueHandle v) {
         MLIR_OpHandle op = MLIR_GetValueDefiningOp(e->ctx, v);
         if (op == MLIR_INVALID_HANDLE) return false;
         MLIR_OpType ty = MLIR_GetOpType(e->ctx, op);
-        if (ty == OP_TYPE_ARITH_CONSTANT) {
+        if (ty == OP_TYPE_ARITH_CONSTANT || ty == OP_TYPE_LLVM_MLIR_CONSTANT) {
             MLIR_AttributeHandle a = MLIR_GetOpAttr(e->ctx, op, MLIR_KEY_VALUE);
             return a != MLIR_INVALID_HANDLE &&
                    MLIR_GetAttributeKind(e->ctx, a) == MLIR_ATTR_KIND_INTEGER &&
                    MLIR_GetAttributeInteger(e->ctx, a) == 0;
         }
         if (ty != OP_TYPE_ARITH_EXTSI && ty != OP_TYPE_ARITH_EXTUI &&
-            ty != OP_TYPE_ARITH_TRUNCI)
+            ty != OP_TYPE_ARITH_TRUNCI &&
+            ty != OP_TYPE_LLVM_SEXT && ty != OP_TYPE_LLVM_ZEXT &&
+            ty != OP_TYPE_LLVM_TRUNC)
             return false;
         v = MLIR_GetOpOperand(e->ctx, op, 0);
     }
@@ -3069,14 +3113,15 @@ static void emit_flat_call(E *e, Scope *sc, FuncSig *sig, VecExprPtr args,
     } else if (e->cur_block && n_out == 1 && op_off <= 2) {
         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
         bd.loc = e->loc;
+        MLIR_OpType cty = e->direct_llvm ? OP_TYPE_LLVM_CALL : OP_TYPE_FUNC_CALL;
         if (op_off == 0) {
-            rs[0] = MLIR_BuildNullaryAttr(&bd, OP_TYPE_FUNC_CALL, rts[0],
+            rs[0] = MLIR_BuildNullaryAttr(&bd, cty, rts[0],
                                           MLIR_KEY_CALLEE, sig->callee_attr);
         } else if (op_off == 1) {
-            rs[0] = MLIR_BuildUnaryAttr(&bd, OP_TYPE_FUNC_CALL, rts[0], ops[0],
+            rs[0] = MLIR_BuildUnaryAttr(&bd, cty, rts[0], ops[0],
                                         MLIR_KEY_CALLEE, sig->callee_attr);
         } else {
-            rs[0] = MLIR_BuildBinaryAttr(&bd, OP_TYPE_FUNC_CALL, rts[0], ops[0], ops[1],
+            rs[0] = MLIR_BuildBinaryAttr(&bd, cty, rts[0], ops[0], ops[1],
                                          MLIR_KEY_CALLEE, sig->callee_attr);
         }
     } else {
@@ -3982,32 +4027,36 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     }
                     FuncSig *fsig = find_sig(e, ex->name);
                     if (fsig) {
-                        // Build the function MLIR type for func.constant
-                        // using the flat (sret/void-aware) signature so it
-                        // matches the actual func.func definition.
-                        MLIR_TypeHandle f_ty = MLIR_CreateTypeFunction(e->ctx,
-                            fsig->flat_in_tys, fsig->n_flat_in,
-                            fsig->flat_out_tys, fsig->n_flat_out);
-                        // %fn = func.constant @sym : (T...) -> R
-                        MLIR_ValueHandle fn_v = MLIR_INVALID_HANDLE;
-                        MLIR_TypeHandle *frts = arena_new_array(e->arena,
-                            MLIR_TypeHandle, 1); frts[0] = f_ty;
-                        MLIR_ValueHandle *frs = &fn_v;
-                        MLIR_NamedAttr va = MLIR_Named(MLIR_KEY_VALUE, MLIR_CreateAttributeSymbolRef(
-                            e->ctx, fsig->name));
-                        MLIR_NamedAttr *fas = arena_new_array(e->arena,
-                            MLIR_NamedAttr, 1); fas[0] = va;
-                        emit_op(e, OP_TYPE_FUNC_CONSTANT,
-                                frts, 1, frs, 1, NULL, 0, fas, 1, NULL, 0);
-                        // Cast (T...) -> R into !llvm.ptr for uniform storage.
                         MLIR_ValueHandle ptr_v = MLIR_INVALID_HANDLE;
-                        MLIR_TypeHandle *crts = arena_new_array(e->arena,
-                            MLIR_TypeHandle, 1); crts[0] = e->ptr;
-                        MLIR_ValueHandle *crs = &ptr_v;
-                        MLIR_ValueHandle *cops = arena_new_array(e->arena,
-                            MLIR_ValueHandle, 1); cops[0] = fn_v;
-                        emit_op(e, OP_TYPE_UNREALIZED_CONVERSION_CAST,
-                                crts, 1, crs, 1, cops, 1, NULL, 0, NULL, 0);
+                        if (e->direct_llvm) {
+                            ptr_v = emit_addressof(e, fsig->name, e->ptr);
+                        } else {
+                            // Build the function MLIR type for func.constant
+                            // using the flat (sret/void-aware) signature so it
+                            // matches the actual func.func definition.
+                            MLIR_TypeHandle f_ty = MLIR_CreateTypeFunction(e->ctx,
+                                fsig->flat_in_tys, fsig->n_flat_in,
+                                fsig->flat_out_tys, fsig->n_flat_out);
+                            // %fn = func.constant @sym : (T...) -> R
+                            MLIR_ValueHandle fn_v = MLIR_INVALID_HANDLE;
+                            MLIR_TypeHandle *frts = arena_new_array(e->arena,
+                                MLIR_TypeHandle, 1); frts[0] = f_ty;
+                            MLIR_ValueHandle *frs = &fn_v;
+                            MLIR_NamedAttr va = MLIR_Named(MLIR_KEY_VALUE, MLIR_CreateAttributeSymbolRef(
+                                e->ctx, fsig->name));
+                            MLIR_NamedAttr *fas = arena_new_array(e->arena,
+                                MLIR_NamedAttr, 1); fas[0] = va;
+                            emit_op(e, OP_TYPE_FUNC_CONSTANT,
+                                    frts, 1, frs, 1, NULL, 0, fas, 1, NULL, 0);
+                            // Cast (T...) -> R into !llvm.ptr for uniform storage.
+                            MLIR_TypeHandle *crts = arena_new_array(e->arena,
+                                MLIR_TypeHandle, 1); crts[0] = e->ptr;
+                            MLIR_ValueHandle *crs = &ptr_v;
+                            MLIR_ValueHandle *cops = arena_new_array(e->arena,
+                                MLIR_ValueHandle, 1); cops[0] = fn_v;
+                            emit_op(e, OP_TYPE_UNREALIZED_CONVERSION_CAST,
+                                    crts, 1, crs, 1, cops, 1, NULL, 0, NULL, 0);
+                        }
                         r.val = ptr_v;
                         r.is_ptr = true;
                         Type *fnty = arena_new(e->arena, Type);
@@ -4818,12 +4867,13 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     if (!e->terminated && e->err_count == 0) {
                         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
                         bd.loc = e->loc;
+                        MLIR_OpType cbr_ty = e->direct_llvm ? OP_TYPE_LLVM_COND_BR : OP_TYPE_CF_COND_BR;
                         if (ex->op == OP_AND) {
-                            MLIR_BuildCondBr(&bd, OP_TYPE_CF_COND_BR, ab,
+                            MLIR_BuildCondBr(&bd, cbr_ty, ab,
                                              rhs_b, NULL, 0,
                                              merge_b, &short_val, 1);
                         } else {
-                            MLIR_BuildCondBr(&bd, OP_TYPE_CF_COND_BR, ab,
+                            MLIR_BuildCondBr(&bd, cbr_ty, ab,
                                              merge_b, &short_val, 1,
                                              rhs_b, NULL, 0);
                         }
@@ -4837,7 +4887,7 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     if (!e->terminated && e->err_count == 0) {
                         MLIR_Builder bd = MLIR_BuilderAtEnd(e->ctx, e->cur_block);
                         bd.loc = e->loc;
-                        MLIR_BuildBr(&bd, OP_TYPE_CF_BR, merge_b, &bv, 1);
+                        MLIR_BuildBr(&bd, e->direct_llvm ? OP_TYPE_LLVM_BR : OP_TYPE_CF_BR, merge_b, &bv, 1);
                         e->terminated = true;
                     }
                     e->cur_block = merge_b;
@@ -5358,19 +5408,22 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                     : scalar_mlir_type(e, fnty->fnptr_ret->kind);
                 size_t n_out_tys = (ret_is_struct || ret_is_void) ? 0 : 1;
                 MLIR_TypeHandle *out_tys = n_out_tys ? &rty : NULL;
-                MLIR_TypeHandle f_ty = MLIR_CreateTypeFunction(e->ctx,
-                    in_tys, n_in_tys, out_tys, n_out_tys);
-                // Cast !llvm.ptr -> function type so func.call_indirect's
-                // verifier is happy. The reconcile-unrealized-casts pass
-                // eliminates this after func-to-llvm lowering.
-                MLIR_ValueHandle callee_v = MLIR_INVALID_HANDLE;
-                MLIR_TypeHandle *crts = arena_new_array(e->arena, MLIR_TypeHandle, 1);
-                crts[0] = f_ty;
-                MLIR_ValueHandle *crs = &callee_v;
-                MLIR_ValueHandle *cops = arena_new_array(e->arena, MLIR_ValueHandle, 1);
-                cops[0] = callee_ptr;
-                emit_op(e, OP_TYPE_UNREALIZED_CONVERSION_CAST,
-                        crts, 1, crs, 1, cops, 1, NULL, 0, NULL, 0);
+                MLIR_ValueHandle callee_v = callee_ptr;
+                if (!e->direct_llvm) {
+                    MLIR_TypeHandle f_ty = MLIR_CreateTypeFunction(e->ctx,
+                        in_tys, n_in_tys, out_tys, n_out_tys);
+                    // Cast !llvm.ptr -> function type so func.call_indirect's
+                    // verifier is happy. The reconcile-unrealized-casts pass
+                    // eliminates this after func-to-llvm lowering.
+                    callee_v = MLIR_INVALID_HANDLE;
+                    MLIR_TypeHandle *crts = arena_new_array(e->arena, MLIR_TypeHandle, 1);
+                    crts[0] = f_ty;
+                    MLIR_ValueHandle *crs = &callee_v;
+                    MLIR_ValueHandle *cops = arena_new_array(e->arena, MLIR_ValueHandle, 1);
+                    cops[0] = callee_ptr;
+                    emit_op(e, OP_TYPE_UNREALIZED_CONVERSION_CAST,
+                            crts, 1, crs, 1, cops, 1, NULL, 0, NULL, 0);
+                }
 
                 size_t n_ops = 1 + na + (ret_is_struct ? 1 : 0);
                 MLIR_ValueHandle *ops = arena_new_array(e->arena, MLIR_ValueHandle,
@@ -5417,8 +5470,18 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 if (n_rts) {
                     rts[0] = rty;
                 }
-                emit_op(e, OP_TYPE_FUNC_CALL_INDIRECT,
-                        rts, n_rts, rs, n_rts, ops, n_ops, NULL, 0, NULL, 0);
+                if (e->direct_llvm) {
+                    MLIR_TypeHandle llvm_ret = n_rts ? rty : MLIR_CreateTypeLLVMVoid(e->ctx);
+                    MLIR_TypeHandle llvmft = MLIR_CreateTypeLLVMFunction(
+                        e->ctx, llvm_ret, in_tys, n_in_tys, false);
+                    MLIR_NamedAttr vct = MLIR_Named(MLIR_KEY_VAR_CALLEE_TYPE,
+                        MLIR_CreateAttributeType(e->ctx, llvmft));
+                    emit_op(e, OP_TYPE_LLVM_CALL,
+                            rts, n_rts, rs, n_rts, ops, n_ops, &vct, 1, NULL, 0);
+                } else {
+                    emit_op(e, OP_TYPE_FUNC_CALL_INDIRECT,
+                            rts, n_rts, rs, n_rts, ops, n_ops, NULL, 0, NULL, 0);
+                }
                 if (ret_is_struct) {
                     r.val = sret_buf;
                     r.is_ptr = true;
@@ -5960,7 +6023,7 @@ static void emit_stmt(E *e, Scope *sc, Stmt *st) {
             // name to that global; do not allocate a stack slot and do
             // not re-emit the initializer (the Global captures it).
             if (st->extra && st->extra->decl_static_global_sym.size > 0) {
-                resolve_array_len(e, sc, st->decl_type);
+                if (st->decl_type->array_len_expr) resolve_array_len(e, sc, st->decl_type);
                 sy->type.array_len = st->decl_type->array_len;
                 sy->is_global = true;
                 sy->global_sym = st->extra->decl_static_global_sym;
@@ -5975,7 +6038,7 @@ static void emit_stmt(E *e, Scope *sc, Stmt *st) {
             infer_unsized_array_len(e, st);
             // Constant-expression array length, e.g. `T arr[sizeof(x)/sizeof(x[0])]`.
             // Fold against the current scope so sizeof of in-scope locals works.
-            resolve_array_len(e, sc, st->decl_type);
+            if (st->decl_type->array_len_expr) resolve_array_len(e, sc, st->decl_type);
             sy->type.array_len = st->decl_type->array_len;
 
             // C semantics: an identifier's scope begins immediately after its
@@ -7018,12 +7081,12 @@ static void ensure_sig_resolved(E *e, FuncSig *sig) {
         sig->n_flat_out = 0;
     }
     bool real_variadic = sig->is_variadic && !sig->cursor_va;
-    if (real_variadic) {
+    if (real_variadic || e->direct_llvm) {
         MLIR_TypeHandle ret_ty = (sig->n_flat_out == 1)
             ? sig->flat_out_tys[0]
             : MLIR_CreateTypeLLVMVoid(e->ctx);
         sig->llvm_fn_ty = MLIR_CreateTypeLLVMFunction(e->ctx,
-            ret_ty, sig->flat_in_tys, sig->n_flat_in, /*is_var_arg=*/true);
+            ret_ty, sig->flat_in_tys, sig->n_flat_in, /*is_var_arg=*/real_variadic);
     } else {
         sig->fn_ty = MLIR_CreateTypeFunction(e->ctx,
             sig->flat_in_tys, sig->n_flat_in, sig->flat_out_tys, sig->n_flat_out);
@@ -7089,33 +7152,52 @@ static bool is_mutated(E *e, string name) {
 
 // Record every `&name` and assignment target `name = ...` in `ex` / `st`.
 static void collect_addr_taken_expr(E *e, Expr *ex) {
-    if (!ex) return;
-    uint8_t k = ex->kind;
-    if (k == EX_INT || k == EX_VAR || k == EX_STR || k == EX_FLOAT || k == EX_NULL) return;
-    if (k == EX_ADDR && ex->lhs && ex->lhs->kind == EX_VAR) {
-        string an = ex->lhs->name;
-        if (an.size > 0) {
-            uint32_t bit = ((uint32_t)(unsigned char)an.str[0] * 31u + (uint32_t)an.size) & 63u;
-            e->addr_taken_bloom |= (1ull << bit);
+    while (ex) {
+        uint8_t k = ex->kind;
+        if (k == EX_INT || k == EX_VAR || k == EX_STR || k == EX_FLOAT || k == EX_NULL) return;
+        if (k == EX_ADDR && ex->lhs && ex->lhs->kind == EX_VAR) {
+            string an = ex->lhs->name;
+            if (an.size > 0) {
+                uint32_t bit = ((uint32_t)(unsigned char)an.str[0] * 31u + (uint32_t)an.size) & 63u;
+                e->addr_taken_bloom |= (1ull << bit);
+            }
+            if (e->n_addr_taken == e->cap_addr_taken) {
+                size_t cap = e->cap_addr_taken ? e->cap_addr_taken * 2 : 8;
+                string *na = arena_new_array(e->arena, string, cap);
+                for (size_t i = 0; i < e->n_addr_taken; i++) na[i] = e->addr_taken[i];
+                e->addr_taken = na;
+                e->cap_addr_taken = cap;
+            }
+            e->addr_taken[e->n_addr_taken++] = an;
+            record_mutated(e, an);
+            return;
         }
-        if (e->n_addr_taken == e->cap_addr_taken) {
-            size_t cap = e->cap_addr_taken ? e->cap_addr_taken * 2 : 8;
-            string *na = arena_new_array(e->arena, string, cap);
-            for (size_t i = 0; i < e->n_addr_taken; i++) na[i] = e->addr_taken[i];
-            e->addr_taken = na;
-            e->cap_addr_taken = cap;
+        if (k == EX_ASSIGN && ex->lvalue && ex->lvalue->kind == EX_VAR) {
+            record_mutated(e, ex->lvalue->name);
         }
-        e->addr_taken[e->n_addr_taken++] = ex->lhs->name;
-        record_mutated(e, ex->lhs->name);
-    } else if (k == EX_ASSIGN && ex->lvalue && ex->lvalue->kind == EX_VAR) {
-        record_mutated(e, ex->lvalue->name);
-    }
-    if (ex->lhs) collect_addr_taken_expr(e, ex->lhs);
-    if (ex->rhs) collect_addr_taken_expr(e, ex->rhs);
-    if (ex->lvalue) collect_addr_taken_expr(e, ex->lvalue);
-    if (ex->extra) {
-        for (size_t i = 0; i < ex->extra->args.size; i++)
-            collect_addr_taken_expr(e, ex->extra->args.data[i]);
+        if (ex->extra) {
+            size_t na = ex->extra->args.size;
+            Expr **ad = ex->extra->args.data;
+            for (size_t i = 0; i < na; i++) {
+                Expr *a = ad[i];
+                if (a && a->kind != EX_INT && a->kind != EX_VAR && a->kind != EX_STR && a->kind != EX_FLOAT && a->kind != EX_NULL)
+                    collect_addr_taken_expr(e, a);
+            }
+        }
+        Expr *l = ex->lhs, *r = ex->rhs, *lv = ex->lvalue;
+        if (lv && (lv->kind == EX_INT || lv->kind == EX_VAR || lv->kind == EX_STR || lv->kind == EX_FLOAT || lv->kind == EX_NULL)) lv = NULL;
+        if (r && (r->kind == EX_INT || r->kind == EX_VAR || r->kind == EX_STR || r->kind == EX_FLOAT || r->kind == EX_NULL)) r = NULL;
+        if (l && (l->kind == EX_INT || l->kind == EX_VAR || l->kind == EX_STR || l->kind == EX_FLOAT || l->kind == EX_NULL)) l = NULL;
+        if (lv) {
+            if (r) collect_addr_taken_expr(e, r);
+            if (l) collect_addr_taken_expr(e, l);
+            ex = lv;
+        } else if (r) {
+            if (l) collect_addr_taken_expr(e, l);
+            ex = r;
+        } else {
+            ex = l;
+        }
     }
 }
 
@@ -7213,14 +7295,25 @@ static MLIR_OpHandle emit_func(E *e, Func *f) {
     e->terminated = false;
     e->next_ssa = 0;
     e->labels = NULL;
-    // Single pre-pass: collect ST_LABEL blocks, &name addr-taken vars, and
-    // mutated vars in one AST walk.
-    e->n_addr_taken = 0;
-    e->addr_taken_bloom = 0;
-    e->n_mutated = 0;
-    e->mutated_bloom = 0;
-    e->has_goto = false;
-    collect_addr_taken(e, f->body);
+    // Metadata (addr_taken, mutated, labels, has_goto) was collected during
+    // parsing while AST nodes were hot in L1 — no second AST walk needed.
+    e->addr_taken = f->addr_taken;
+    e->n_addr_taken = f->n_addr_taken;
+    e->cap_addr_taken = f->cap_addr_taken;
+    e->addr_taken_bloom = f->addr_taken_bloom;
+    e->mutated = f->mutated;
+    e->n_mutated = f->n_mutated;
+    e->cap_mutated = f->cap_mutated;
+    e->mutated_bloom = f->mutated_bloom;
+    e->has_goto = f->has_goto;
+    for (size_t i = 0; i < f->n_labels; i++) {
+        struct LabelBlock *lb = arena_new(e->arena, struct LabelBlock);
+        lb->name = f->labels[i];
+        lb->block = MLIR_CreateBlock(e->ctx);
+        MLIR_AppendRegionBlock(e->ctx, e->func_region, lb->block);
+        lb->next = e->labels;
+        e->labels = lb;
+    }
 
     size_t arg_off = 0;
     if (sig->sret) {
@@ -7316,8 +7409,8 @@ static MLIR_OpHandle emit_func(E *e, Func *f) {
     // LLVM varargs, so they emit as a plain `func.func`. Static functions add
     // an `llvm.linkage = #llvm.linkage<internal>` attribute that propagates to
     // LLVM IR through convert-func-to-llvm.
-    bool real_variadic = sig->is_variadic && !sig->cursor_va;
-    MLIR_TypeHandle ft = real_variadic ? sig->llvm_fn_ty : sig->fn_ty;
+    bool use_llvm_func = (sig->is_variadic && !sig->cursor_va) || e->direct_llvm;
+    MLIR_TypeHandle ft = use_llvm_func ? sig->llvm_fn_ty : sig->fn_ty;
     MLIR_NamedAttr fn_ty_attr = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(e->ctx, ft));
     // Up to 4 attrs: sym_name, function_type, llvm.linkage, wasm.export_name.
     MLIR_NamedAttr attrs[4];
@@ -7335,7 +7428,7 @@ static MLIR_OpHandle emit_func(E *e, Func *f) {
     }
     MLIR_RegionHandle regs[1] = { body_r };
     MLIR_OpSpec fn_spec = {0};
-    fn_spec.type = real_variadic ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
+    fn_spec.type = use_llvm_func ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
     fn_spec.attrs = attrs;
     fn_spec.n_attrs = (uint32_t)n_attrs;
     fn_spec.regions = regs;
@@ -7702,10 +7795,13 @@ static int64_t type_size(E *e, Type t) {
     if (t.kind == TY_STRUCT) {
         StructDef *sd = find_struct(e, t.struct_name);
         if (!sd) return 0;
+        if (sd->size_cached) return sd->cached_size;
         if (sd->is_union) {
             MLIR_TypeHandle elem; int64_t es, c;
             union_blob_layout(e, sd, &elem, &es, &c);
-            return es * c;
+            sd->cached_size = es * c;
+            sd->size_cached = true;
+            return sd->cached_size;
         }
         struct_compute_layout(sd);
         int64_t off = 0, max_align = 1;
@@ -7721,20 +7817,20 @@ static int64_t type_size(E *e, Type t) {
             off += fs;
         }
         if (max_align > 0) off = (off + max_align - 1) / max_align * max_align;
+        sd->cached_size = off;
+        sd->size_cached = true;
         return off;
     }
     if (t.kind == TY_ARRAY_STRUCT) {
-        // Inline the TY_STRUCT branch by name rather than recursing
-        // with a Type-by-value parameter — passing a Type with
-        // `kind == TY_STRUCT` re-into `type_size` (which itself takes
-        // `Type` by value) hit a clang -Os miscompile on wasm32-wasi
-        // that returned 0 for the array's element size.
         StructDef *sd = find_struct(e, t.struct_name);
         if (!sd) return 0;
+        if (sd->size_cached) return sd->cached_size * t.array_len;
         if (sd->is_union) {
             MLIR_TypeHandle elem; int64_t es, c;
             union_blob_layout(e, sd, &elem, &es, &c);
-            return es * c * t.array_len;
+            sd->cached_size = es * c;
+            sd->size_cached = true;
+            return sd->cached_size * t.array_len;
         }
         struct_compute_layout(sd);
         int64_t off = 0, max_align = 1;
@@ -7749,6 +7845,8 @@ static int64_t type_size(E *e, Type t) {
             off += fs;
         }
         if (max_align > 0) off = (off + max_align - 1) / max_align * max_align;
+        sd->cached_size = off;
+        sd->size_cached = true;
         return off * t.array_len;
     }
     return 0;
@@ -7770,11 +7868,14 @@ static int64_t type_align(E *e, Type t) {
     if (t.kind == TY_STRUCT) {
         StructDef *sd = find_struct(e, t.struct_name);
         if (!sd) return 1;
+        if (sd->align_cached) return sd->cached_align;
         int64_t a = 1;
         for (size_t i = 0; i < sd->fields.size; i++) {
             int64_t fa = type_align(e, sd->fields.data[i].type);
             if (fa > a) a = fa;
         }
+        sd->cached_align = a;
+        sd->align_cached = true;
         return a;
     }
     if (t.kind == TY_ARRAY_STRUCT) {
@@ -8698,6 +8799,7 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
     e.terminated = false;
     e.loops = NULL;
     e.program = program;
+    e.direct_llvm = program->direct_llvm && !program->target_wasm32;
     e.cur_sig = NULL;
     e.cur_sret_ptr = MLIR_INVALID_HANDLE;
 
@@ -8972,8 +9074,8 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
         // step can't resolve.
         if (!sig->is_used) continue;
         MLIR_NamedAttr a0 = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, fwd->name));
-        bool decl_real_variadic = sig->is_variadic && !sig->cursor_va;
-        MLIR_TypeHandle ft = decl_real_variadic ? sig->llvm_fn_ty : sig->fn_ty;
+        bool decl_use_llvm = (sig->is_variadic && !sig->cursor_va) || e.direct_llvm;
+        MLIR_TypeHandle ft = decl_use_llvm ? sig->llvm_fn_ty : sig->fn_ty;
         MLIR_NamedAttr a1 = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, ft));
         MLIR_NamedAttr a2 = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         // Forward the `__attribute__((__import_module__("...")))` /
@@ -8995,7 +9097,7 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
                                                     fwd->wasm_import_name));
         }
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = decl_real_variadic ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
+        decl_spec.type = decl_use_llvm ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = (uint32_t)na;
         decl_spec.n_regions = 1;
@@ -9011,14 +9113,16 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
         MLIR_TypeHandle *ins = arena_new_array(arena, MLIR_TypeHandle, 7);
         for (size_t k = 0; k < 7; k++) ins[k] = e.i64;
         MLIR_TypeHandle *outs = arena_new_array(arena, MLIR_TypeHandle, 1); outs[0] = e.i64;
-        MLIR_TypeHandle fty = MLIR_CreateTypeFunction(ctx, ins, 7, outs, 1);
+        MLIR_TypeHandle fty = e.direct_llvm
+            ? MLIR_CreateTypeLLVMFunction(ctx, e.i64, ins, 7, false)
+            : MLIR_CreateTypeFunction(ctx, ins, 7, outs, 1);
         MLIR_NamedAttr a0 = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, str_lit("__tinyc_syscall6")));
         MLIR_NamedAttr a1 = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty));
         MLIR_NamedAttr a2 = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3);
         attrs[0] = a0; attrs[1] = a1; attrs[2] = a2;
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = OP_TYPE_FUNC_FUNC;
+        decl_spec.type = e.direct_llvm ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = 3;
         decl_spec.n_regions = 1;
@@ -9030,13 +9134,15 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
     if (e.need_setjmp_stub) {
         MLIR_TypeHandle *ins = arena_new_array(arena, MLIR_TypeHandle, 1); ins[0] = e.ptr;
         MLIR_TypeHandle *outs = arena_new_array(arena, MLIR_TypeHandle, 1); outs[0] = e.i32;
-        MLIR_TypeHandle fty = MLIR_CreateTypeFunction(ctx, ins, 1, outs, 1);
+        MLIR_TypeHandle fty = e.direct_llvm
+            ? MLIR_CreateTypeLLVMFunction(ctx, e.i32, ins, 1, false)
+            : MLIR_CreateTypeFunction(ctx, ins, 1, outs, 1);
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3);
         attrs[0] = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, str_lit("__tinyc_setjmp")));
         attrs[1] = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty));
         attrs[2] = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = OP_TYPE_FUNC_FUNC;
+        decl_spec.type = e.direct_llvm ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = 3;
         decl_spec.n_regions = 1;
@@ -9046,13 +9152,15 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
     if (e.need_longjmp_stub) {
         MLIR_TypeHandle *ins = arena_new_array(arena, MLIR_TypeHandle, 2);
         ins[0] = e.ptr; ins[1] = e.i32;
-        MLIR_TypeHandle fty = MLIR_CreateTypeFunction(ctx, ins, 2, NULL, 0);
+        MLIR_TypeHandle fty = e.direct_llvm
+            ? MLIR_CreateTypeLLVMFunction(ctx, MLIR_CreateTypeLLVMVoid(ctx), ins, 2, false)
+            : MLIR_CreateTypeFunction(ctx, ins, 2, NULL, 0);
         MLIR_NamedAttr *attrs = arena_new_array(arena, MLIR_NamedAttr, 3);
         attrs[0] = MLIR_Named(MLIR_KEY_SYM_NAME, MLIR_CreateAttributeString(ctx, str_lit("__tinyc_longjmp")));
         attrs[1] = MLIR_Named(MLIR_KEY_FUNCTION_TYPE, MLIR_CreateAttributeType(ctx, fty));
         attrs[2] = MLIR_Named(MLIR_KEY_SYM_VISIBILITY, MLIR_CreateAttributeString(ctx, str_lit("private")));
         MLIR_OpSpec decl_spec = {0};
-        decl_spec.type = OP_TYPE_FUNC_FUNC;
+        decl_spec.type = e.direct_llvm ? OP_TYPE_LLVM_FUNC : OP_TYPE_FUNC_FUNC;
         decl_spec.attrs = attrs;
         decl_spec.n_attrs = 3;
         decl_spec.n_regions = 1;
