@@ -200,7 +200,7 @@ static bool lower_func_return(LowerState *st, MLIR_OpHandle op,
 // Lower a `func.func` to an `llvm.func`, taking ownership of its body
 // region so block args, ops, and edges are preserved verbatim.
 static bool lower_func_func(LowerState *st, MLIR_OpHandle op,
-                            MLIR_BlockHandle parent, size_t pos) {
+                            MLIR_BlockHandle parent, size_t pos, bool append_only) {
     // Pull the body region off (may be empty for declarations).
     size_t nr = MLIR_GetOpNumRegions(st->ctx, op);
     MLIR_RegionHandle body = (nr > 0)
@@ -300,7 +300,8 @@ static bool lower_func_func(LowerState *st, MLIR_OpHandle op,
         st->ctx, OP_TYPE_LLVM_FUNC,
         attrs_buf, n_attrs, NULL, 0, NULL, 0,
         &body, 1, loc);
-    MLIR_InsertBlockOpAtIndex(st->ctx, parent, nop, pos);
+    if (append_only) MLIR_AppendBlockOp(st->ctx, parent, nop);
+    else MLIR_InsertBlockOpAtIndex(st->ctx, parent, nop, pos);
     return true;
 }
 
@@ -592,11 +593,11 @@ static int lower_rename_fast(LowerState *st, MLIR_OpHandle op,
 }
 
 // Returns one of LowerResult values. See enum docs above.
-static int try_lower_op(LowerState *st, MLIR_OpHandle op,
+static int try_lower_op(LowerState *st, MLIR_OpHandle op, MLIR_OpType ot,
                         MLIR_BlockHandle parent, size_t pos) {
     // Dispatch on the op type; ops of other types are left alone.
     bool ok = false;
-    switch (MLIR_GetOpType(st->ctx, op)) {
+    switch (ot) {
     case OP_TYPE_SCF_IF:
         // scf.if rewrites the parent block's tail: it erases its own
         // original op (after taking its regions and uses) — actually it
@@ -608,7 +609,7 @@ static int try_lower_op(LowerState *st, MLIR_OpHandle op,
             return LOWER_DONE_BLOCK;
         }
         return LOWER_NONE;
-    case OP_TYPE_FUNC_FUNC:          ok = lower_func_func(st, op, parent, pos); break;
+    case OP_TYPE_FUNC_FUNC:          ok = lower_func_func(st, op, parent, pos, false); break;
     case OP_TYPE_FUNC_RETURN:
     case OP_TYPE_RETURN:
         if (MLIR_GetOpNumAttributes(st->ctx, op) == 0 &&
@@ -699,8 +700,9 @@ static void walk_block(LowerState *st, MLIR_BlockHandle block) {
     size_t n_ops = MLIR_GetBlockNumOps(ctx, block);
     while (i < n_ops) {
         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, block, i);
+        MLIR_OpType ot = MLIR_GetOpType(ctx, op);
         if (MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(st, op);
-        int res = try_lower_op(st, op, block, i);
+        int res = try_lower_op(st, op, ot, block, i);
         if (res == LOWER_NONE || res == LOWER_INPLACE) { i++; continue; }
         if (res == LOWER_DONE_BLOCK) {
             return;
@@ -726,7 +728,34 @@ bool MLIR_LowerToLLVMDialect(MLIR_Context *ctx, MLIR_OpHandle module) {
     st.module = module;
     st.module_body = MLIR_GetRegionBlock(ctx, body_region, 0);
 
-    walk_block(&st, st.module_body);
+    // Lower top-level module block in O(N): append lowered llvm.func ops and
+    // batch-erase old func.func ops once at the end (avoids O(N^2) memmoves on
+    // large modules like SQLite with 2,000+ functions).
+    size_t n_top = MLIR_GetBlockNumOps(ctx, st.module_body);
+    MLIR_OpHandle *old_fns = n_top ? (MLIR_OpHandle *)arena_alloc(
+        MLIR_GetArenaAllocator(ctx), n_top * sizeof(MLIR_OpHandle)) : NULL;
+    size_t n_old = 0;
+    for (size_t i = 0; i < n_top; i++) {
+        MLIR_OpHandle op = MLIR_GetBlockOp(ctx, st.module_body, i);
+        MLIR_OpType ot = MLIR_GetOpType(ctx, op);
+        if (ot == OP_TYPE_FUNC_FUNC) {
+            if (MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(&st, op);
+            if (lower_func_func(&st, op, st.module_body, i, true)) {
+                old_fns[n_old++] = op;
+            }
+        } else {
+            if (MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(&st, op);
+            int res = try_lower_op(&st, op, ot, st.module_body, i);
+            if (res == LOWER_REPLACED) {
+                size_t after = MLIR_GetBlockNumOps(ctx, st.module_body);
+                MLIR_EraseOp(ctx, op);
+                size_t inserted = after - n_top;
+                n_top = after - 1;
+                i += inserted - 1;
+            }
+        }
+    }
+    if (n_old > 0) MLIR_EraseOps(ctx, old_fns, n_old);
     return true;
 }
 

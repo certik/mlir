@@ -135,6 +135,7 @@ typedef struct IR_U32Map {
 #define OPF_HAS_AUX      4u  // has rare printer/parser aux (in ctx->op_aux_map)
 #define OPF_INLINE_EXTRA 8u  // n_results == 0: op_extra index stored inline in first_result
 #define OPF_INLINE_I64   16u // n_operands == 0 && n_results == 0: 64-bit payload inline in first_operand/first_result
+#define OPF_HAS_REGIONS  32u // n_regions > 0 (fast-path guard for MLIR_GetOpNumRegions)
 
 // 32-byte compact op record (exact half cache line — 2 ops per 64-byte line).
 typedef struct IR_Op {
@@ -1277,6 +1278,7 @@ static MLIR_NAT_NOINLINE void create_op_extra(MLIR_Context *ctx, uint32_t op,
             OPS(ctx)[op].flags |= OPF_HAS_EXTRA;
             u32map_put(&ctx->op_extra_map, op, ei);
         }
+        if (spec->n_regions > 0) OPS(ctx)[op].flags |= OPF_HAS_REGIONS;
     }
 
     uint32_t *ex = EXTRA(ctx) + first_extra;
@@ -2438,6 +2440,7 @@ MLIR_OpHandle MLIR_RenameOp(MLIR_Context *ctx, MLIR_OpHandle oh, MLIR_OpType new
 size_t MLIR_GetOpNumRegions(MLIR_Context *ctx, MLIR_OpHandle oh) {
     uint32_t o = OP_IDX(ctx, oh, "MLIR_GetOpNumRegions");
     CHECK_OP(ctx, o, "MLIR_GetOpNumRegions");
+    if (MLIR_NAT_LIKELY(!(OPS(ctx)[o].flags & OPF_HAS_REGIONS))) return 0;
     const IR_OpExtra *ox = op_extra_get(ctx, o);
     return ox ? ox->n_regions : 0;
 }
