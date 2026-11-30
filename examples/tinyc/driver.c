@@ -1903,6 +1903,7 @@ static int tinyc_main(void) {
 #ifdef TINYC_HAS_ELF
         mlir_llvm_to_x64_set_opt_level(opt_level);
 #endif
+        mlir_llvm_to_aarch64_set_opt_level(opt_level);
         if (getenv("TINYC_DUMP_LOWERED")) {
             string s = MLIR_PrintOperationGeneric(ctx, module);
             println(str_lit("{}"), s);

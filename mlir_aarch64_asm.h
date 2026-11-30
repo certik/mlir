@@ -35,5 +35,8 @@ uint32_t arm64_adrp(uint8_t rd, int64_t rel_pages);
 uint32_t arm64_add_imm(uint8_t rd, uint8_t rn, uint16_t imm12, bool sf);
 
 // aarch64.func op-attribute readers (shared by the emitter + container).
+// Integer ops may carry the payload inline (see a64_pack in
+// mlir_llvm_to_aarch64.c) instead of named attributes. attr_i and the
+// assembler's bool reader accept both forms.
 int64_t attr_i(MLIR_Context *ctx, MLIR_OpHandle op, MLIR_AttrKey key);
 string  attr_s(MLIR_Context *ctx, MLIR_OpHandle op, MLIR_AttrKey key);

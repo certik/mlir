@@ -467,11 +467,41 @@ static void ef_add_bp(MachineFunc *e, MLIR_BlockHandle blk, uint32_t off) {
     e->n_bp++;
 }
 
+// Unpack a64_pack() from mlir_llvm_to_aarch64.c. Keep the shifts identical.
+static int64_t inline_i_field(uint64_t v, MLIR_AttrKey key) {
+    switch (key) {
+    case MLIR_KEY_RD:
+    case MLIR_KEY_RT: return (int64_t)(v & 63u);
+    case MLIR_KEY_RN: return (int64_t)((v >> 6) & 63u);
+    case MLIR_KEY_RM: return (int64_t)((v >> 12) & 63u);
+    case MLIR_KEY_RA: return (int64_t)((v >> 18) & 63u);
+    case MLIR_KEY_HW:
+    case MLIR_KEY_COND:
+    case MLIR_KEY_SHIFT:
+    case MLIR_KEY_LSL:
+    case MLIR_KEY_W: return (int64_t)((v >> 24) & 63u);
+    case MLIR_KEY_IMM16:
+    case MLIR_KEY_IMM12:
+    case MLIR_KEY_OFF_BYTES:
+    case MLIR_KEY_FRAME_SIZE:
+    case MLIR_KEY_FWIDTH: return (int64_t)(uint32_t)(v >> 32);
+    default: return 0;
+    }
+}
+
 int64_t attr_i(MLIR_Context *ctx, MLIR_OpHandle op, MLIR_AttrKey key) {
+    if (MLIR_OpHasInlineI64(ctx, op))
+        return inline_i_field((uint64_t)MLIR_GetOpInlineI64(ctx, op), key);
     MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, op, key);
     return a ? MLIR_GetAttributeInteger(ctx, a) : 0;
 }
 static bool attr_b(MLIR_Context *ctx, MLIR_OpHandle op, MLIR_AttrKey key) {
+    if (MLIR_OpHasInlineI64(ctx, op)) {
+        uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+        if (key == MLIR_KEY_SF) return ((v >> 30) & 1u) != 0;
+        if (key == MLIR_KEY_DIR_TO_V) return ((v >> 31) & 1u) != 0;
+        return false;
+    }
     MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, op, key);
     return a ? MLIR_GetAttributeBool(ctx, a) : false;
 }

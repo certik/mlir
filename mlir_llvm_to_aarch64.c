@@ -1,31 +1,25 @@
-// llvm dialect -> aarch64 lowering. See mlir_llvm_to_aarch64.h for the
-// public API, rationale, and the staged build-up plan.
+// llvm dialect -> aarch64 lowering. See mlir_llvm_to_aarch64.h.
 //
-// Status: Step 2 (in progress) — straight-line integer codegen. Lowers a
-// single-block `llvm.func` of integer operations directly to the
-// physical-register `aarch64` dialect, then relies on the existing
-// `mlir_aarch64_to_macho` encoder. A synthesised `_start` calls `main`
-// and exits with its return value via libSystem `_exit`.
+// Lowers an llvm-dialect function to physical-register `aarch64.*` ops and
+// leaves encoding to mlir_aarch64_to_macho. The input must be LLVM dialect
+// only: no cf.* / scf.* / arith.* / func.* op is accepted.
 //
-// Supported so far: parameters (<=8 integer args), llvm.mlir.constant,
-// integer binops (add/sub/mul/sdiv/udiv/srem/urem/and/or/xor/shl/lshr/
-// ashr), llvm.icmp, llvm.select, direct llvm.call (<=8 args), llvm.return.
-// Control flow is an explicit LLVM-dialect CFG (llvm.br / llvm.cond_br with
-// block arguments); see select_func_cfg. The input must be LLVM dialect only:
-// no cf.* / scf.* / arith.* / func.* op is accepted. Anything unsupported
-// lands a clear stderr diagnostic.
+// Integer ops with no symbol and no successor use the same inline int64
+// payload as x64.* (OPF_INLINE_I64, see a64_pack). Symbol ops (bl,
+// adrp_data, add_data_lo, fp kind) and branches (they carry block
+// successors) stay as ordinary attributes. The bit layout is unpacked by
+// attr_i / attr_b in mlir_aarch64_asm.c.
 //
-// Register model: a trivial "spill everything" allocator — every SSA value
-// gets its own 8-byte frame slot; operands are reloaded into scratch regs
-// (x9/x10/x11) per instruction and results stored back immediately. Always
-// correct and call-safe (no value kept live across an op), if slow. The
-// real linear-scan allocator + a materialised virtual-register `a64ssa`
-// tier arrive together in Step 3, where keeping values in registers pays
-// off. Emitting `aarch64.*` directly here is the GlobalISel "fast isel +
-// trivial regalloc" shape.
+// CFG functions use mlir_regalloc_global (callee-saved x19..x26) and fall
+// back to the block-local allocator when that bails. Single-block functions
+// still assign one stack slot per SSA value.
 //
-// Nothing here is on the path of the existing wasm-wrapper backend; it is
-// reached only via the opt-in `--macho-backend=llvm` driver flag.
+// Machine fusions and the peephole run at -O1 and above
+// (mlir_llvm_to_aarch64_set_opt_level). -O0 skips them. TINYC_NO_FUSE and
+// TINYC_NO_PEEPHOLE still force them off.
+//
+// Reached via `--macho-backend=llvm` and `--emit=aarch64`. The default
+// `--emit=macho` path is still the wasm backend.
 
 #include <stdio.h>
 #include <string.h>
@@ -53,6 +47,38 @@ static MLIR_NamedAttr attr_b(MLIR_Context *ctx, MLIR_AttrKey key, bool v) {
     return MLIR_Named(key, MLIR_CreateAttributeBool(ctx, v));
 }
 
+// Inline payload for integer aarch64.* ops. attr_i / attr_b in
+// mlir_aarch64_asm.c unpack the same positions.
+//   [0:6)   r0   rd or rt
+//   [6:12)  r1   rn
+//   [12:18) r2   rm
+//   [18:24) r3   ra
+//   [24:30) aux  hw, cond, shift, lsl, or w
+//   [30]    sf
+//   [31]    flag dir_to_v
+//   [32:64) imm  imm16, imm12, off_bytes, frame_size, or fwidth
+static int g_a64_opt_level = 0;
+
+void mlir_llvm_to_aarch64_set_opt_level(int level) { g_a64_opt_level = level; }
+
+static uint64_t a64_pack(unsigned r0, unsigned r1, unsigned r2, unsigned r3,
+                         unsigned aux, bool sf, bool flag, uint32_t imm) {
+    return (uint64_t)(r0 & 63u)
+         | ((uint64_t)(r1 & 63u) << 6)
+         | ((uint64_t)(r2 & 63u) << 12)
+         | ((uint64_t)(r3 & 63u) << 18)
+         | ((uint64_t)(aux & 63u) << 24)
+         | ((uint64_t)(sf ? 1u : 0u) << 30)
+         | ((uint64_t)(flag ? 1u : 0u) << 31)
+         | ((uint64_t)imm << 32);
+}
+
+static void emit_i64(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                     MLIR_OpType t, uint64_t payload) {
+    MLIR_Builder b = MLIR_BuilderAtEnd(ctx, blk);
+    MLIR_BuildVoidInlineI64(&b, t, (int64_t)payload);
+}
+
 static MLIR_OpHandle build_op(MLIR_Context *ctx, MLIR_OpType t,
                               MLIR_NamedAttr *attrs, size_t na) {
     MLIR_OpSpec spec = {0};
@@ -64,21 +90,13 @@ static MLIR_OpHandle build_op(MLIR_Context *ctx, MLIR_OpType t,
 
 static void emit_movz(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint16_t imm16, uint8_t hw, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_IMM16, imm16);
-    a[2] = attr_i32(ctx, MLIR_KEY_HW, hw);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_MOVZ, a, 4));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_MOVZ,
+             a64_pack(rd, 0, 0, 0, hw, sf, false, imm16));
 }
 static void emit_movk(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint16_t imm16, uint8_t hw, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_IMM16, imm16);
-    a[2] = attr_i32(ctx, MLIR_KEY_HW, hw);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_MOVK, a, 4));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_MOVK,
+             a64_pack(rd, 0, 0, 0, hw, sf, false, imm16));
 }
 static void emit_bl(MLIR_Context *ctx, MLIR_BlockHandle blk, string callee) {
     MLIR_NamedAttr a[1];
@@ -86,13 +104,11 @@ static void emit_bl(MLIR_Context *ctx, MLIR_BlockHandle blk, string callee) {
     MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_BL, a, 1));
 }
 static void emit_ret(MLIR_Context *ctx, MLIR_BlockHandle blk) {
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_RET, NULL, 0));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_RET, 0);
 }
 // blr Xn — indirect branch-and-link via register (for indirect calls).
 static void emit_blr(MLIR_Context *ctx, MLIR_BlockHandle blk, uint8_t rn) {
-    MLIR_NamedAttr a[1];
-    a[0] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_BLR, a, 1));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_BLR, a64_pack(0, rn, 0, 0, 0, false, false, 0));
 }
 // ADRP rd, <section page>  /  ADD rd, rn, #<section lo12 + addend>. The
 // encoder resolves `target` (a section kind or, for native globals, the
@@ -121,12 +137,8 @@ static void emit_add_data_lo(MLIR_Context *ctx, MLIR_BlockHandle blk,
 // sf=true picks X<->D (moves all 64 bits); sf=false picks W<->S.
 static void emit_fmov_gp_v(MLIR_Context *ctx, MLIR_BlockHandle blk,
                            bool dir_to_v, bool sf, uint8_t rd, uint8_t rn) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_b  (ctx, MLIR_KEY_DIR_TO_V, dir_to_v);
-    a[1] = attr_b  (ctx, MLIR_KEY_SF,       sf);
-    a[2] = attr_i32(ctx, MLIR_KEY_RD,       rd);
-    a[3] = attr_i32(ctx, MLIR_KEY_RN,       rn);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_FMOV_GP_V, a, 4));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_FMOV_GP_V,
+             a64_pack(rd, rn, 0, 0, 0, sf, dir_to_v, 0));
 }
 // FADD/FSUB/FMUL/FDIV on V registers. kind = "fadd"|"fsub"|"fmul"|"fdiv".
 static void emit_fp_binop(MLIR_Context *ctx, MLIR_BlockHandle blk,
@@ -154,11 +166,8 @@ static void emit_fp_unop(MLIR_Context *ctx, MLIR_BlockHandle blk,
 // FCMP Sn/Dn, Sm/Dm (sets NZCV, no result reg).
 static void emit_fcmp(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       int fwidth, uint8_t rn, uint8_t rm) {
-    MLIR_NamedAttr a[3];
-    a[0] = attr_i32(ctx, MLIR_KEY_FWIDTH, fwidth);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN,     rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_RM,     rm);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_FCMP, a, 3));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_FCMP,
+             a64_pack(0, rn, rm, 0, 0, false, false, (uint32_t)fwidth));
 }
 // FP conversion. kind ∈ {"f2f","f2i","i2f"}; sign matters for f2i/i2f only.
 static void emit_fp_cvt(MLIR_Context *ctx, MLIR_BlockHandle blk,
@@ -189,30 +198,18 @@ static void emit_load_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
 
 static void emit_mov_x(MLIR_Context *ctx, MLIR_BlockHandle blk,
                        uint8_t rd, uint8_t rn) {
-    MLIR_NamedAttr a[2];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_MOV_X, a, 2));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_MOV_X,
+             a64_pack(rd, rn, 0, 0, 0, false, false, 0));
 }
 static void emit_3reg(MLIR_Context *ctx, MLIR_BlockHandle blk, MLIR_OpType t,
                       uint8_t rd, uint8_t rn, uint8_t rm, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_RM, rm);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, t, a, 4));
+    emit_i64(ctx, blk, t, a64_pack(rd, rn, rm, 0, 0, sf, false, 0));
 }
 // Immediate shift (lsl/lsr/asr #shift), used for mul-by-2^k strength reduction
 // and constant-amount shifts.
 static void emit_shift_imm(MLIR_Context *ctx, MLIR_BlockHandle blk, MLIR_OpType t,
                            uint8_t rd, uint8_t rn, uint8_t shift, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_SHIFT, shift);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, t, a, 4));
+    emit_i64(ctx, blk, t, a64_pack(rd, rn, 0, 0, shift, sf, false, 0));
 }
 // add rd, rn, rm, LSL #lsl  (the encoder reads the optional "lsl" attribute,
 // defaulting to 0 for every other ADD_REG emission). Used to fold a power-of-2
@@ -221,31 +218,17 @@ static void emit_shift_imm(MLIR_Context *ctx, MLIR_BlockHandle blk, MLIR_OpType 
 static void emit_add_reg_lsl(MLIR_Context *ctx, MLIR_BlockHandle blk,
                              uint8_t rd, uint8_t rn, uint8_t rm, uint8_t lsl,
                              bool sf) {
-    MLIR_NamedAttr a[5];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_RM, rm);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    a[4] = attr_i32(ctx, MLIR_KEY_LSL, lsl);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_ADD_REG, a, 5));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_ADD_REG,
+             a64_pack(rd, rn, rm, 0, lsl, sf, false, 0));
 }
 static void emit_msub(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, bool sf) {
-    MLIR_NamedAttr a[5];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_RM, rm);
-    a[3] = attr_i32(ctx, MLIR_KEY_RA, ra);
-    a[4] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_MSUB, a, 5));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_MSUB,
+             a64_pack(rd, rn, rm, ra, 0, sf, false, 0));
 }
 static void emit_ldst_x(MLIR_Context *ctx, MLIR_BlockHandle blk, MLIR_OpType t,
                         uint8_t rt, uint8_t rn, uint32_t off_bytes) {
-    MLIR_NamedAttr a[3];
-    a[0] = attr_i32(ctx, MLIR_KEY_RT, rt);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_OFF_BYTES, (int64_t)off_bytes);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, t, a, 3));
+    emit_i64(ctx, blk, t, a64_pack(rt, rn, 0, 0, 0, false, false, off_bytes));
 }
 static void emit_ldr_x(MLIR_Context *ctx, MLIR_BlockHandle blk,
                        uint8_t rt, uint8_t rn, uint32_t off) {
@@ -258,11 +241,7 @@ static void emit_str_x(MLIR_Context *ctx, MLIR_BlockHandle blk,
 // Register-offset 64-bit load/store: ldr/str Xt, [Xn, Xm, LSL #0].
 static void emit_ldst_x_reg(MLIR_Context *ctx, MLIR_BlockHandle blk,
                             MLIR_OpType t, uint8_t rt, uint8_t rn, uint8_t rm) {
-    MLIR_NamedAttr a[3];
-    a[0] = attr_i32(ctx, MLIR_KEY_RT, rt);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_RM, rm);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, t, a, 3));
+    emit_i64(ctx, blk, t, a64_pack(rt, rn, rm, 0, 0, false, false, 0));
 }
 // Materialise an unsigned byte offset into register `rd`.
 static void emit_mov_imm32(MLIR_Context *ctx, MLIR_BlockHandle blk,
@@ -294,21 +273,13 @@ static void emit_str_x_off(MLIR_Context *ctx, MLIR_BlockHandle blk,
 }
 static void emit_add_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
                          uint8_t rd, uint8_t rn, uint16_t imm12, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_IMM12, imm12);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_ADD_IMM, a, 4));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_ADD_IMM,
+             a64_pack(rd, rn, 0, 0, 0, sf, false, imm12));
 }
 static void emit_sub_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
                          uint8_t rd, uint8_t rn, uint16_t imm12, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_IMM12, imm12);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_SUB_IMM, a, 4));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_SUB_IMM,
+             a64_pack(rd, rn, 0, 0, 0, sf, false, imm12));
 }
 // Mask the low `w` bits: `and rd, rn, #((1<<w)-1)` in a SINGLE instruction
 // (the aarch64 logical bitmask immediate covers every contiguous-low-ones
@@ -316,12 +287,8 @@ static void emit_sub_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
 // must ensure 1 <= w <= (sf?63:31); w==0/>=64 has no single-AND form.
 static void emit_and_imm_lowbits(MLIR_Context *ctx, MLIR_BlockHandle blk,
                                  uint8_t rd, uint8_t rn, uint8_t w, bool sf) {
-    MLIR_NamedAttr a[4];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_W, w);
-    a[3] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_AND_IMM, a, 4));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_AND_IMM,
+             a64_pack(rd, rn, 0, 0, w, sf, false, 0));
 }
 // Add a signed constant byte offset to the running gep address in x9, using a
 // single add/sub immediate when it fits 12 bits, else materialising it.
@@ -361,47 +328,31 @@ static bool emit_mem_store(MLIR_Context *ctx, MLIR_BlockHandle blk,
 }
 static void emit_cmp_reg(MLIR_Context *ctx, MLIR_BlockHandle blk,
                          uint8_t rn, uint8_t rm, bool sf) {
-    MLIR_NamedAttr a[3];
-    a[0] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[1] = attr_i32(ctx, MLIR_KEY_RM, rm);
-    a[2] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_CMP_REG, a, 3));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_CMP_REG,
+             a64_pack(0, rn, rm, 0, 0, sf, false, 0));
 }
 static void emit_cmp_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
                          uint8_t rn, uint16_t imm12, bool sf) {
-    MLIR_NamedAttr a[3];
-    a[0] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[1] = attr_i32(ctx, MLIR_KEY_IMM12, imm12);
-    a[2] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_CMP_IMM, a, 3));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_CMP_IMM,
+             a64_pack(0, rn, 0, 0, 0, sf, false, imm12));
 }
 static void emit_cset(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t cond, bool sf) {
-    MLIR_NamedAttr a[3];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_COND, cond);
-    a[2] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_CSET, a, 3));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_CSET,
+             a64_pack(rd, 0, 0, 0, cond, sf, false, 0));
 }
 static void emit_csel(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond, bool sf) {
-    MLIR_NamedAttr a[5];
-    a[0] = attr_i32(ctx, MLIR_KEY_RD, rd);
-    a[1] = attr_i32(ctx, MLIR_KEY_RN, rn);
-    a[2] = attr_i32(ctx, MLIR_KEY_RM, rm);
-    a[3] = attr_i32(ctx, MLIR_KEY_COND, cond);
-    a[4] = attr_b(ctx, MLIR_KEY_SF, sf);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_CSEL, a, 5));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_CSEL,
+             a64_pack(rd, rn, rm, 0, cond, sf, false, 0));
 }
 static void emit_prologue(MLIR_Context *ctx, MLIR_BlockHandle blk, uint32_t fs) {
-    MLIR_NamedAttr a[1];
-    a[0] = attr_i32(ctx, MLIR_KEY_FRAME_SIZE, (int32_t)fs);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_PROLOGUE, a, 1));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_PROLOGUE,
+             a64_pack(0, 0, 0, 0, 0, false, false, fs));
 }
 static void emit_epilogue(MLIR_Context *ctx, MLIR_BlockHandle blk, uint32_t fs) {
-    MLIR_NamedAttr a[1];
-    a[0] = attr_i32(ctx, MLIR_KEY_FRAME_SIZE, (int32_t)fs);
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_EPILOGUE, a, 1));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_EPILOGUE,
+             a64_pack(0, 0, 0, 0, 0, false, false, fs));
 }
 static MLIR_OpHandle build_branch_op(MLIR_Context *ctx, MLIR_OpType t,
                                      MLIR_NamedAttr *attrs, size_t na,
@@ -886,25 +837,19 @@ static void emit_mov_reg(MLIR_Context *ctx, MLIR_BlockHandle blk,
 // UXTW/SXTW are 2-register (rd,rn); SXTB/SXTH take sf to pick Wd/Xd.
 static void emit_uxtw(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t rn) {
-    MLIR_NamedAttr a[2] = { attr_i32(ctx, MLIR_KEY_RD, rd), attr_i32(ctx, MLIR_KEY_RN, rn) };
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_UXTW, a, 2));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_UXTW, a64_pack(rd, rn, 0, 0, 0, false, false, 0));
 }
 static void emit_sxtw(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t rn) {
-    MLIR_NamedAttr a[2] = { attr_i32(ctx, MLIR_KEY_RD, rd), attr_i32(ctx, MLIR_KEY_RN, rn) };
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_SXTW, a, 2));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_SXTW, a64_pack(rd, rn, 0, 0, 0, false, false, 0));
 }
 static void emit_sxtb(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t rn, bool sf) {
-    MLIR_NamedAttr a[3] = { attr_i32(ctx, MLIR_KEY_RD, rd), attr_i32(ctx, MLIR_KEY_RN, rn),
-                                  attr_b(ctx, MLIR_KEY_SF, sf) };
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_SXTB, a, 3));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_SXTB, a64_pack(rd, rn, 0, 0, 0, sf, false, 0));
 }
 static void emit_sxth(MLIR_Context *ctx, MLIR_BlockHandle blk,
                       uint8_t rd, uint8_t rn, bool sf) {
-    MLIR_NamedAttr a[3] = { attr_i32(ctx, MLIR_KEY_RD, rd), attr_i32(ctx, MLIR_KEY_RN, rn),
-                                  attr_b(ctx, MLIR_KEY_SF, sf) };
-    MLIR_AppendBlockOp(ctx, blk, build_op(ctx, OP_TYPE_AARCH64_SXTH, a, 3));
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_SXTH, a64_pack(rd, rn, 0, 0, 0, sf, false, 0));
 }
 
 // Allocation-aware operand read: returns the register holding `v`. If `v` has a
@@ -2640,6 +2585,32 @@ static RegTarget a64_regtarget(SlotMap *memfuse, SlotMap *memspine, SlotMap *shi
 typedef struct { int32_t off; uint8_t reg; uint8_t width; } A64SlotReg;
 
 static int a64_attr_i(MLIR_Context *ctx, MLIR_OpHandle op, MLIR_AttrKey key, int32_t *out) {
+    if (MLIR_OpHasInlineI64(ctx, op)) {
+        // `w` shares the aux field with `lsl`. Only and_imm stores a mask width
+        // there; reading it off an add would delete a shifted add.
+        if (key == MLIR_KEY_W &&
+            MLIR_GetOpType(ctx, op) != OP_TYPE_AARCH64_AND_IMM)
+            return 0;
+        uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+        switch (key) {
+        case MLIR_KEY_RD:
+        case MLIR_KEY_RT: *out = (int32_t)(v & 63u); return 1;
+        case MLIR_KEY_RN: *out = (int32_t)((v >> 6) & 63u); return 1;
+        case MLIR_KEY_RM: *out = (int32_t)((v >> 12) & 63u); return 1;
+        case MLIR_KEY_RA: *out = (int32_t)((v >> 18) & 63u); return 1;
+        case MLIR_KEY_HW:
+        case MLIR_KEY_COND:
+        case MLIR_KEY_SHIFT:
+        case MLIR_KEY_LSL:
+        case MLIR_KEY_W: *out = (int32_t)((v >> 24) & 63u); return 1;
+        case MLIR_KEY_IMM16:
+        case MLIR_KEY_IMM12:
+        case MLIR_KEY_OFF_BYTES:
+        case MLIR_KEY_FRAME_SIZE:
+        case MLIR_KEY_FWIDTH: *out = (int32_t)(uint32_t)(v >> 32); return 1;
+        default: return 0;
+        }
+    }
     MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, op, key);
     if (a == MLIR_INVALID_HANDLE) return 0;
     *out = (int32_t)MLIR_GetAttributeInteger(ctx, a);
@@ -2871,7 +2842,7 @@ static void peephole_block(MLIR_Context *ctx, MLIR_BlockHandle blk,
 
 static void peephole_region(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             uint32_t slot_bytes) {
-    if (getenv("TINYC_NO_PEEPHOLE")) return;
+    if (g_a64_opt_level < 1 || getenv("TINYC_NO_PEEPHOLE")) return;
     size_t nb = MLIR_GetRegionNumBlocks(ctx, reg);
     for (size_t b = 0; b < nb; b++)
         peephole_block(ctx, MLIR_GetRegionBlock(ctx, reg, b), slot_bytes);
@@ -3037,7 +3008,7 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
     // function-wide use-count map (operands plus successor block-arg operands).
     // Build it BEFORE register allocation so the allocator can model the
     // post-fusion liveness of memfuse'd loads/stores.
-    bool do_fuse = !getenv("TINYC_NO_FUSE");
+    bool do_fuse = g_a64_opt_level >= 1 && !getenv("TINYC_NO_FUSE");
     bool do_memfuse = do_fuse && !getenv("TINYC_NO_MEMFUSE");
     SlotMap uc = {0};   uc.arena = MLIR_GetArenaAllocator(ctx);
     SlotMap skip = {0}; skip.arena = MLIR_GetArenaAllocator(ctx);
