@@ -3364,7 +3364,7 @@ static MLIR_OpHandle create_cf_switch_in_block(MLIR_Context *ctx, Arena *arena,
     return op;
 }
 
-bool mlir_pass_lift_cf_to_scf_run(MLIR_PassContext *pc, MLIR_OpHandle mod, void *state) {
+static bool mlir_pass_lift_cf_to_scf_run(MLIR_PassContext *pc, MLIR_OpHandle mod, void *state) {
     return MLIR_LiftCfToScf(pc->ctx, mod, (const MLIR_LiftCfToScfOptions *)state);
 }
 

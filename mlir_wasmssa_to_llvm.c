@@ -2202,7 +2202,7 @@ MLIR_OpHandle mlir_wasmssa_to_llvm(MLIR_Context *ctx, MLIR_OpHandle ssa_module) 
             if (p < e && *p == '-') { neg = 1; p++; }
             while (p < e && *p >= '0' && *p <= '9') { addend = addend*10 + (*p-'0'); p++; }
             if (neg) addend = -addend;
-            string tn = { tname, tlen };
+            string tn = { (char *)tname, tlen };
             int32_t toff = 0;
             if (!omap_get(&globals, tn, &toff)) {
                 fprintf(stderr,

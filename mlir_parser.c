@@ -292,7 +292,7 @@ MLIR_TypeHandle parse_type_from_string(MLIR_Context *ctx, string type_str) {
     return mlir_type_create_from_string(ctx, type_str);
 }
 
-void get_newlines(Arena *arena, const string s, vector_i64 *newlines) {
+static void get_newlines(Arena *arena, const string s, vector_i64 *newlines) {
     for (int64_t pos=0; pos < s.size; pos++) {
         if (s.str[pos] == '\n') vector_i64_push_back(arena, newlines, pos);
     }
@@ -304,7 +304,7 @@ void get_newlines(Arena *arena, const string s, vector_i64 *newlines) {
     assert(newlines->data[newlines->size-1] >= s.size-1);
 }
 
-void linear_to_line_column(const vector_i64 newlines, uint64_t first,
+static void linear_to_line_column(const vector_i64 newlines, uint64_t first,
         int64_t *start_of_line,
         int64_t *end_of_line,
         int64_t *line_first,

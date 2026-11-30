@@ -7,6 +7,7 @@
 #include "tokenizer.h"
 #include <base/arena.h>
 #include <base/io.h>
+#include "app_main.h"
 #include "mlir_api.h"
 #include "mlir_api_upstream.h"
 #include "mlir_printer.h"

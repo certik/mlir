@@ -265,7 +265,7 @@ void mlir_llvm_dce(MLIR_Context *ctx, MLIR_OpHandle module) {
     }
 }
 
-bool mlir_pass_dce_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
+static bool mlir_pass_dce_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
     (void)state;
     if (getenv("TINYC_NO_DCE")) return true;
     MLIR_OpType ft = MLIR_GetOpType(pc->ctx, fn);

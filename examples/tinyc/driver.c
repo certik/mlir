@@ -12,6 +12,7 @@
 #include <base/strbuf.h>
 #include <platform/platform.h>
 
+#include "app_main.h"
 #include "mlir_api.h"
 #include "mlir_passes.h"
 #include "mlir_printer.h"

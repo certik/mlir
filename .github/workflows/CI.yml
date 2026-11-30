@@ -36,6 +36,8 @@ jobs:
               pixi run -e linux test_linux_tinyc
               pixi run -e upstream test_tinyc_elf
               pixi run -e upstream verify_tinyc_elf_selfhost
+              pixi run -e upstream check_tu_hygiene
+              pixi run -e upstream test_tinyc_release_elf
           - platform: macos
             os: macos-latest
             pixi-command: |
@@ -61,6 +63,8 @@ jobs:
               pixi run -e upstream test_tinyc_macho_llvm
               pixi run -e wasm verify_tinyc_macho_llvm_selfhost
               pixi run -e macos test_macos_tinyc
+              pixi run -e upstream check_tu_hygiene
+              pixi run -e upstream test_tinyc_release_macho
           - platform: windows
             os: windows-latest
             pixi-command: |

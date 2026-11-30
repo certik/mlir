@@ -1285,7 +1285,7 @@ void mlir_llvm_mem2reg(MLIR_Context *ctx, MLIR_OpHandle module) {
     mlir_llvm_mem2reg_ex(ctx, module, false);
 }
 
-bool mlir_pass_mem2reg_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
+static bool mlir_pass_mem2reg_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
     (void)state;
     MLIR_OpType ft = MLIR_GetOpType(pc->ctx, fn);
     if (ft != OP_TYPE_FUNC_FUNC && ft != OP_TYPE_LLVM_FUNC) return true;

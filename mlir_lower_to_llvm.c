@@ -730,7 +730,7 @@ bool MLIR_LowerToLLVMDialect(MLIR_Context *ctx, MLIR_OpHandle module) {
     return true;
 }
 
-bool mlir_pass_lower_to_llvm_run(MLIR_PassContext *pc, MLIR_OpHandle mod, void *state) {
+static bool mlir_pass_lower_to_llvm_run(MLIR_PassContext *pc, MLIR_OpHandle mod, void *state) {
     (void)state;
     return MLIR_LowerToLLVMDialect(pc->ctx, mod);
 }

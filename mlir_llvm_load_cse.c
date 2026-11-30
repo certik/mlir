@@ -868,7 +868,7 @@ void mlir_llvm_load_cse(MLIR_Context *ctx, MLIR_OpHandle module) {
     }
 }
 
-bool mlir_pass_load_cse_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
+static bool mlir_pass_load_cse_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
     (void)state;
     MLIR_OpType ft = MLIR_GetOpType(pc->ctx, fn);
     if (ft != OP_TYPE_FUNC_FUNC && ft != OP_TYPE_LLVM_FUNC) return true;

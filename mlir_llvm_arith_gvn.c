@@ -563,7 +563,7 @@ void mlir_llvm_arith_gvn(MLIR_Context *ctx, MLIR_OpHandle module) {
     }
 }
 
-bool mlir_pass_arith_gvn_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
+static bool mlir_pass_arith_gvn_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
     (void)state;
     if (getenv("TINYC_NO_ARITH_GVN")) return true;
     MLIR_OpType ft = MLIR_GetOpType(pc->ctx, fn);
