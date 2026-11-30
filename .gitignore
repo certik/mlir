@@ -47,8 +47,10 @@ examples/tinyc/tests/*.macho
 examples/tinyc/tests/*.elf
 examples/tinyc/tests/*.probe
 /tinyc_native_opt
+/tinyc_release
 /tinyc_upstream_opt
 /build_opt_native/
+/build_release_unity/
 /build_opt_upstream/
 /bench_tinyc_out/
 /bench_stage/

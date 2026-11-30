@@ -7196,7 +7196,7 @@ static MLIR_TypeHandle local_slot_type(E *e, string name, const Type *t, bool *w
     return e->i32;
 }
 
-static MLIR_OpHandle emit_func(E *e, Func *f) {
+static MLIR_OpHandle tinyc_emit_func(E *e, Func *f) {
     e->cur_line = f->line;
     e->cur_file_id = f->file_id;
     FuncSig *sig = find_sig(e, f->name);
@@ -8977,7 +8977,7 @@ MLIR_OpHandle tinyc_emit_module(MLIR_Context *ctx, Program *program) {
 
     for (size_t i = 0; i < program->funcs.size; i++) {
         if (program->funcs.data[i]->is_forward) continue;
-        MLIR_OpHandle fn = emit_func(&e, program->funcs.data[i]);
+        MLIR_OpHandle fn = tinyc_emit_func(&e, program->funcs.data[i]);
         if (fn != MLIR_INVALID_HANDLE) MLIR_AppendBlockOp(ctx, mb, fn);
         if (e.err_count > 0) {
             g_last_emit_errors = e.err_count;
