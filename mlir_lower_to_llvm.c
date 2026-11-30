@@ -694,13 +694,6 @@ static void walk_op(LowerState *st, MLIR_OpHandle op) {
     }
 }
 
-static inline bool op_may_have_regions(MLIR_OpType t) {
-    return t == OP_TYPE_SCF_IF || t == OP_TYPE_SCF_WHILE ||
-           t == OP_TYPE_FUNC_FUNC || t == OP_TYPE_LLVM_FUNC ||
-           t == OP_TYPE_LLVM_MLIR_GLOBAL || t == OP_TYPE_MODULE ||
-           t == 0;
-}
-
 static void walk_block(LowerState *st, MLIR_BlockHandle block) {
     MLIR_Context *ctx = st->ctx;
     size_t i = 0;
@@ -708,7 +701,7 @@ static void walk_block(LowerState *st, MLIR_BlockHandle block) {
     while (i < n_ops) {
         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, block, i);
         MLIR_OpType ot = MLIR_GetOpType(ctx, op);
-        if (op_may_have_regions(ot) && MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(st, op);
+        if (MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(st, op);
         int res = try_lower_op(st, op, ot, block, i);
         if (res == LOWER_NONE || res == LOWER_INPLACE) { i++; continue; }
         if (res == LOWER_DONE_BLOCK) {
@@ -751,7 +744,7 @@ bool MLIR_LowerToLLVMDialect(MLIR_Context *ctx, MLIR_OpHandle module) {
                 old_fns[n_old++] = op;
             }
         } else {
-            if (op_may_have_regions(ot) && MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(&st, op);
+            if (MLIR_GetOpNumRegions(ctx, op) != 0) walk_op(&st, op);
             int res = try_lower_op(&st, op, ot, st.module_body, i);
             if (res == LOWER_REPLACED) {
                 size_t after = MLIR_GetBlockNumOps(ctx, st.module_body);
