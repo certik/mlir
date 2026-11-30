@@ -930,6 +930,24 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 emit_word(&out->code, arm64_and_reg(rd, rn, rm, sf));
                 break;
             }
+            case OP_TYPE_AARCH64_LOGIC_IMM: {
+                uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+                uint8_t rd = (uint8_t)(v & 31u);
+                uint8_t rn = (uint8_t)((v >> 6) & 31u);
+                unsigned kind = (unsigned)((v >> 12) & 63u);
+                unsigned N = (unsigned)((v >> 24) & 1u);
+                bool sf = ((v >> 30) & 1u) != 0;
+                unsigned packed = (unsigned)(v >> 32);
+                unsigned immr = packed & 63u;
+                unsigned imms = (packed >> 6) & 63u;
+                uint32_t base;
+                if (kind == 1)      base = sf ? 0xb2000000u : 0x32000000u;
+                else if (kind == 2) base = sf ? 0xd2000000u : 0x52000000u;
+                else                base = sf ? 0x92000000u : 0x12000000u;
+                emit_word(&out->code, base | (N << 22) | (immr << 16) | (imms << 10)
+                                      | ((uint32_t)rn << 5) | rd);
+                break;
+            }
             case OP_TYPE_AARCH64_AND_IMM: {
                 uint8_t rd = (uint8_t)attr_i(ctx, op, MLIR_KEY_RD);
                 uint8_t rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);

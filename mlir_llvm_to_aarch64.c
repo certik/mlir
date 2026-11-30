@@ -326,6 +326,69 @@ static void emit_and_imm_lowbits(MLIR_Context *ctx, MLIR_BlockHandle blk,
     emit_i64(ctx, blk, OP_TYPE_AARCH64_AND_IMM,
              a64_pack(rd, rn, 0, 0, w, sf, false, 0));
 }
+
+// AArch64 logical immediate (AND/ORR/EOR). Returns N, immr, imms for `imm`
+// used at `sf` width (64-bit if true, else the low 32 bits).
+static bool a64_logic_imm(uint64_t imm, bool sf, unsigned *N, unsigned *immr,
+                          unsigned *imms) {
+    unsigned regsize = sf ? 64u : 32u;
+    if (!sf) {
+        if (imm > 0xffffffffull) return false;
+        if (imm == 0xffffffffull) return false;
+    } else if (imm == ~0ull) {
+        return false;
+    }
+    if (imm == 0) return false;
+    unsigned size = regsize;
+    for (;;) {
+        size /= 2u;
+        uint64_t mask = (1ull << size) - 1ull;
+        if ((imm & mask) != ((imm >> size) & mask)) {
+            size *= 2u;
+            break;
+        }
+        if (size <= 2u) break;
+    }
+    uint64_t full = (size == 64u) ? ~0ull : ((1ull << size) - 1ull);
+    imm &= full;
+    unsigned I, Cto;
+    uint64_t lob = imm & (~imm + 1ull);
+    int shifted = imm != 0 && ((imm + lob) & imm) == 0;
+    if (shifted) {
+        I = 0;
+        uint64_t t = imm;
+        while ((t & 1ull) == 0) { I++; t >>= 1; }
+        Cto = 0;
+        while (t & 1ull) { Cto++; t >>= 1; }
+    } else {
+        uint64_t ext = imm | (~full);
+        uint64_t inv = ~ext;
+        uint64_t ilob = inv & (~inv + 1ull);
+        if (inv == 0 || ((inv + ilob) & inv) != 0) return false;
+        unsigned clo = 0;
+        uint64_t s = ext;
+        while (s & 0x8000000000000000ull) { clo++; s <<= 1; }
+        I = 64u - clo;
+        unsigned cto_ext = 0;
+        uint64_t u = ext;
+        while (u & 1ull) { cto_ext++; u >>= 1; }
+        Cto = clo + cto_ext - (64u - size);
+    }
+    if (Cto == 0 || Cto > size) return false;
+    unsigned nimms = (((~(size - 1u)) << 1) & 0x3fu) | (Cto - 1u);
+    unsigned nimmr = (size - I) & (size - 1u);
+    *N = (size == 64u) ? 1u : 0u;
+    *immr = nimmr & 63u;
+    *imms = nimms & 63u;
+    return true;
+}
+static void emit_logic_imm(MLIR_Context *ctx, MLIR_BlockHandle blk,
+                           unsigned kind, uint8_t rd, uint8_t rn,
+                           unsigned N, unsigned immr, unsigned imms, bool sf) {
+    uint32_t packed = (immr & 63u) | ((imms & 63u) << 6);
+    emit_i64(ctx, blk, OP_TYPE_AARCH64_LOGIC_IMM,
+             a64_pack(rd, rn, kind, 0, N, sf, false, packed));
+}
 // Add a signed constant byte offset to the running gep address in x9, using a
 // single add/sub immediate when it fits 12 bits, else materialising it.
 static void emit_gep_const_off(MLIR_Context *ctx, MLIR_BlockHandle blk,
@@ -1887,13 +1950,35 @@ static void lower_op(LowerCtx *L, MLIR_OpHandle op) {
 
     case OP_TYPE_LLVM_SDIV: case OP_TYPE_LLVM_UDIV:
     case OP_TYPE_LLVM_AND: case OP_TYPE_LLVM_OR: case OP_TYPE_LLVM_XOR: {
+        MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
+        bool sf = type_is_gp64(ctx, res);
+        if (ty == OP_TYPE_LLVM_AND || ty == OP_TYPE_LLVM_OR || ty == OP_TYPE_LLVM_XOR) {
+            MLIR_ValueHandle lhs = MLIR_GetOpOperand(ctx, op, 0);
+            MLIR_ValueHandle rhs = MLIR_GetOpOperand(ctx, op, 1);
+            int64_t cv; uint8_t c64;
+            MLIR_ValueHandle other = MLIR_INVALID_HANDLE;
+            int got = 0;
+            if (operand_const_any(L, rhs, &cv, &c64)) { got = 1; other = lhs; }
+            else if (operand_const_any(L, lhs, &cv, &c64)) { got = 1; other = rhs; }
+            unsigned N = 0, immr = 0, imms = 0;
+            uint64_t uimm = sf ? (uint64_t)cv : (uint64_t)(uint32_t)cv;
+            if (got && !getenv("TINYC_NO_LOGIMM") &&
+                a64_logic_imm(uimm, sf, &N, &immr, &imms)) {
+                uint8_t rn = use_val(L, other, 9);
+                if (!L->ok) return;
+                uint8_t rd = def_val(L, res, 9);
+                unsigned kind = ty == OP_TYPE_LLVM_OR ? 1u
+                              : ty == OP_TYPE_LLVM_XOR ? 2u : 0u;
+                emit_logic_imm(ctx, blk, kind, rd, rn, N, immr, imms, sf);
+                fin_val(L, res, rd);
+                break;
+            }
+        }
         MLIR_OpType bt = ty == OP_TYPE_LLVM_SDIV ? OP_TYPE_AARCH64_SDIV
                        : ty == OP_TYPE_LLVM_UDIV ? OP_TYPE_AARCH64_UDIV
                        : ty == OP_TYPE_LLVM_AND  ? OP_TYPE_AARCH64_AND_REG
                        : ty == OP_TYPE_LLVM_OR   ? OP_TYPE_AARCH64_ORR_REG
                                                  : OP_TYPE_AARCH64_EOR_REG;
-        MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
-        bool sf = type_is_gp64(ctx, res);
         uint8_t r0 = use_val(L, MLIR_GetOpOperand(ctx, op, 0), 9);
         uint8_t r1 = use_val(L, MLIR_GetOpOperand(ctx, op, 1), 10);
         if (!L->ok) return;
@@ -3649,6 +3734,7 @@ static void peephole_block(MLIR_Context *ctx, MLIR_BlockHandle blk,
             } else nc = 0;
             break;
         }
+        case OP_TYPE_AARCH64_LOGIC_IMM:
         case OP_TYPE_AARCH64_AND_REG: case OP_TYPE_AARCH64_ORR_REG:
         case OP_TYPE_AARCH64_EOR_REG: case OP_TYPE_AARCH64_ASR_REG:
         case OP_TYPE_AARCH64_LSL_REG: case OP_TYPE_AARCH64_LSR_REG:
@@ -3719,12 +3805,141 @@ static void peephole_block(MLIR_Context *ctx, MLIR_BlockHandle blk,
     free(fwd);
 }
 
+// True if `op` neither reads nor writes `rd` and does not set NZCV.
+// Used to see that a later `cmp cset,#0; csel` still observes the flags
+// the cset consumed.
+static int a64_logic_gap_ok(MLIR_Context *ctx, MLIR_OpHandle op, int rd) {
+    MLIR_OpType t = MLIR_GetOpType(ctx, op);
+    int32_t a = -1, b = -1, c = -1;
+    int n = 0;
+    switch (t) {
+    case OP_TYPE_AARCH64_ASR_IMM: case OP_TYPE_AARCH64_LSR_IMM:
+    case OP_TYPE_AARCH64_LSL_IMM: case OP_TYPE_AARCH64_ADD_IMM:
+    case OP_TYPE_AARCH64_SUB_IMM: case OP_TYPE_AARCH64_MOV_X:
+    case OP_TYPE_AARCH64_UXTW: case OP_TYPE_AARCH64_SXTW:
+    case OP_TYPE_AARCH64_SXTB: case OP_TYPE_AARCH64_SXTH:
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RD, &a)) return 0;
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RN, &b)) return 0;
+        n = 2;
+        break;
+    case OP_TYPE_AARCH64_MOVZ: case OP_TYPE_AARCH64_MOVK:
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RD, &a)) return 0;
+        n = 1;
+        break;
+    case OP_TYPE_AARCH64_LOGIC_IMM:
+        // r2 is the and/orr/eor kind, not a register.
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RD, &a)) return 0;
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RN, &b)) return 0;
+        n = 2;
+        break;
+    case OP_TYPE_AARCH64_ADD_REG: case OP_TYPE_AARCH64_SUB_REG:
+    case OP_TYPE_AARCH64_AND_REG: case OP_TYPE_AARCH64_ORR_REG:
+    case OP_TYPE_AARCH64_EOR_REG:
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RD, &a)) return 0;
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RN, &b)) return 0;
+        if (!a64_attr_i(ctx, op, MLIR_KEY_RM, &c)) return 0;
+        n = 3;
+        break;
+    default:
+        return 0;
+    }
+    if (a == rd || b == rd || (n == 3 && c == rd)) return 0;
+    return 1;
+}
+
+// Drop a repeated `movz rd, #imm` when rd already holds that immediate, and
+// fold `cmp; cset Rd; ...; cmp Rd,#0; csel` back onto the original flags.
+// The CRC byte loop is eight copies of that shape.
+static void peephole_logic(MLIR_Context *ctx, MLIR_BlockHandle blk) {
+    if (getenv("TINYC_NO_LOGIMM") != NULL) return;
+    size_t n = MLIR_GetBlockNumOps(ctx, blk);
+    int known[32];
+    int i;
+    for (i = 0; i < 32; i++) known[i] = -1;
+    MLIR_OpHandle *kill = (MLIR_OpHandle *)malloc((n ? n : 1) * sizeof(MLIR_OpHandle));
+    size_t nk = 0;
+    for (size_t oi = 0; oi < n; oi++) {
+        MLIR_OpHandle op = MLIR_GetBlockOp(ctx, blk, oi);
+        MLIR_OpType t = MLIR_GetOpType(ctx, op);
+        if (t == OP_TYPE_AARCH64_MOVZ) {
+            int32_t rd, imm, hw;
+            if (a64_attr_i(ctx, op, MLIR_KEY_RD, &rd) &&
+                a64_attr_i(ctx, op, MLIR_KEY_IMM16, &imm) &&
+                a64_attr_i(ctx, op, MLIR_KEY_HW, &hw) &&
+                rd >= 0 && rd < 32) {
+                if (hw == 0 && known[rd] == imm) {
+                    kill[nk++] = op;
+                    continue;
+                }
+                known[rd] = (hw == 0) ? imm : -1;
+                continue;
+            }
+        }
+        int32_t rd = -1;
+        if (a64_attr_i(ctx, op, MLIR_KEY_RD, &rd) && rd >= 0 && rd < 32)
+            known[rd] = -1;
+        else if (a64_attr_i(ctx, op, MLIR_KEY_RT, &rd) && rd >= 0 && rd < 32)
+            known[rd] = -1;
+        if (t == OP_TYPE_AARCH64_BL || t == OP_TYPE_AARCH64_BLR) {
+            for (i = 0; i < 19; i++) known[i] = -1;
+        }
+    }
+    for (size_t k = 0; k < nk; k++) MLIR_EraseOp(ctx, kill[k]);
+    free(kill);
+
+    n = MLIR_GetBlockNumOps(ctx, blk);
+    MLIR_OpHandle *drop = (MLIR_OpHandle *)malloc((n ? n : 1) * sizeof(MLIR_OpHandle));
+    size_t nd = 0;
+    for (size_t oi = 0; oi + 1 < n; oi++) {
+        MLIR_OpHandle cmp = MLIR_GetBlockOp(ctx, blk, oi);
+        MLIR_OpHandle cs = MLIR_GetBlockOp(ctx, blk, oi + 1);
+        if (MLIR_GetOpType(ctx, cmp) != OP_TYPE_AARCH64_CMP_IMM &&
+            MLIR_GetOpType(ctx, cmp) != OP_TYPE_AARCH64_CMP_REG) continue;
+        if (MLIR_GetOpType(ctx, cs) != OP_TYPE_AARCH64_CSET) continue;
+        int32_t rd, cond;
+        if (!a64_attr_i(ctx, cs, MLIR_KEY_RD, &rd) ||
+            !a64_attr_i(ctx, cs, MLIR_KEY_COND, &cond)) continue;
+        size_t j = oi + 2;
+        int ok = 1;
+        for (; j + 1 < n && j < oi + 14; j++) {
+            MLIR_OpHandle mid = MLIR_GetBlockOp(ctx, blk, j);
+            if (MLIR_GetOpType(ctx, mid) == OP_TYPE_AARCH64_CMP_IMM) break;
+            if (!a64_logic_gap_ok(ctx, mid, rd)) { ok = 0; break; }
+        }
+        if (!ok || j + 1 >= n) continue;
+        MLIR_OpHandle cmp2 = MLIR_GetBlockOp(ctx, blk, j);
+        MLIR_OpHandle sel = MLIR_GetBlockOp(ctx, blk, j + 1);
+        if (MLIR_GetOpType(ctx, cmp2) != OP_TYPE_AARCH64_CMP_IMM) continue;
+        if (MLIR_GetOpType(ctx, sel) != OP_TYPE_AARCH64_CSEL) continue;
+        int32_t crn, cimm, sc, srn, srm;
+        if (!a64_attr_i(ctx, cmp2, MLIR_KEY_RN, &crn) || crn != rd) continue;
+        if (!a64_attr_i(ctx, cmp2, MLIR_KEY_IMM12, &cimm) || cimm != 0) continue;
+        if (!a64_attr_i(ctx, sel, MLIR_KEY_COND, &sc)) continue;
+        if (!a64_attr_i(ctx, sel, MLIR_KEY_RN, &srn) ||
+            !a64_attr_i(ctx, sel, MLIR_KEY_RM, &srm)) continue;
+        if (srn == rd || srm == rd) continue;
+        if (sc != 0 && sc != 1) continue;
+        int newc = (sc == 1) ? cond : (cond ^ 1);
+        uint64_t sv = (uint64_t)MLIR_GetOpInlineI64(ctx, sel);
+        sv = (sv & ~((uint64_t)63u << 24)) | ((uint64_t)(newc & 63) << 24);
+        MLIR_RewriteVoidInlineI64(ctx, sel, OP_TYPE_AARCH64_CSEL, (int64_t)sv);
+        drop[nd++] = cs;
+        drop[nd++] = cmp2;
+        oi = j;
+    }
+    for (size_t k = 0; k < nd; k++) MLIR_EraseOp(ctx, drop[k]);
+    free(drop);
+}
+
 static void peephole_region(MLIR_Context *ctx, MLIR_RegionHandle reg,
                             uint32_t slot_bytes) {
     if (g_a64_opt_level < 1 || getenv("TINYC_NO_PEEPHOLE")) return;
     size_t nb = MLIR_GetRegionNumBlocks(ctx, reg);
-    for (size_t b = 0; b < nb; b++)
-        peephole_block(ctx, MLIR_GetRegionBlock(ctx, reg, b), slot_bytes);
+    for (size_t b = 0; b < nb; b++) {
+        MLIR_BlockHandle blk = MLIR_GetRegionBlock(ctx, reg, b);
+        peephole_logic(ctx, blk);
+        peephole_block(ctx, blk, slot_bytes);
+    }
 }
 
 // True if value `v` is an integer constant equal to `want`.

@@ -370,6 +370,9 @@ MLIR_OP(OP_TYPE_AARCH64_UDIV, "aarch64.udiv", MLIR_T_ZERO_RESULT)               
 MLIR_OP(OP_TYPE_AARCH64_MSUB, "aarch64.msub", MLIR_T_ZERO_RESULT)                // msub Wd, Wn, Wm, Wa  (used for srem/urem)
 MLIR_OP(OP_TYPE_AARCH64_AND_REG, "aarch64.and_reg", MLIR_T_ZERO_RESULT)          // and  Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_AND_IMM, "aarch64.and_imm", MLIR_T_ZERO_RESULT)          // and  Wd|Xd, Wn|Xn, #(1<<w)-1  (low-w-bits mask)
+// and/orr/eor Wd|Xd, Wn|Xn, #logical-imm. r2 = kind (0 and, 1 orr, 2 eor),
+// aux = N, imm = immr | (imms<<6). sf selects X/W.
+MLIR_OP(OP_TYPE_AARCH64_LOGIC_IMM, "aarch64.logic_imm", MLIR_T_ZERO_RESULT)
 MLIR_OP(OP_TYPE_AARCH64_ORR_REG, "aarch64.orr_reg", MLIR_T_ZERO_RESULT)          // orr  Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_EOR_REG, "aarch64.eor_reg", MLIR_T_ZERO_RESULT)          // eor  Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_LSL_REG, "aarch64.lsl_reg", MLIR_T_ZERO_RESULT)          // lslv Wd|Xd, Wn|Xn, Wm|Xm
