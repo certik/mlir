@@ -17,7 +17,7 @@ esac
 . examples/tinyc/tinyc_sources.sh
 
 $CC -c -g -DMLIR_API_CHECKS -I corec -I . $COREC_C_FILES $TINYC_C_FILES $NATIVE_C_FILES tests/upstream_main.c
-$CC -c -g -I corec -I . -DPLATFORM_SKIP_ENTRY $PLATFORM_C
+$CC -c -g -I corec -I . -DPLATFORM_SKIP_ENTRY -DCOREC_STDLIB_PROVIDES_MEM=1 $PLATFORM_C
 
 OBJS=""
 for f in $TINYC_C_FILES $NATIVE_C_FILES $COREC_C_FILES; do

@@ -29,7 +29,7 @@ for f in $TINYC_C_FILES $NATIVE_C_FILES $COREC_C_FILES; do
     $CC $OPT_FLAGS -c -I corec -I . -o "$OBJ_DIR/$base" "$f"
     OBJS="$OBJS $OBJ_DIR/$base"
 done
-$CC $OPT_FLAGS -c -I corec -I . -DPLATFORM_SKIP_ENTRY -o "$OBJ_DIR/$PLATFORM_OBJ" $PLATFORM_C
+$CC $OPT_FLAGS -c -I corec -I . -DPLATFORM_SKIP_ENTRY -DCOREC_STDLIB_PROVIDES_MEM=1 -o "$OBJ_DIR/$PLATFORM_OBJ" $PLATFORM_C
 
 $CC $OPT_FLAGS -o tinyc_native_opt \
     "$OBJ_DIR"/upstream_main.o $OBJS "$OBJ_DIR"/$PLATFORM_OBJ \

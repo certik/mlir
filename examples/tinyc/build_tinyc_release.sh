@@ -34,6 +34,7 @@ mkdir -p "$OBJ_DIR"
 # separately below.
 {
     echo "#define PLATFORM_SKIP_ENTRY 1"
+    echo "#define COREC_STDLIB_PROVIDES_MEM 1"
     for f in $COREC_C_FILES "$PLATFORM_C" $UNITY_NATIVE_C_FILES $TINYC_C_FILES; do
         echo "#include \"$f\""
     done
