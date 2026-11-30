@@ -318,14 +318,14 @@ bool mlir_aarch64_to_macho(MLIR_Context *ctx, MLIR_OpHandle module,
         if (!emit_aarch64_func(ctx, op, &efs[n_funcs])) {
             for (size_t k = 0; k <= n_funcs; k++) {
                 free(efs[k].code.data); free(efs[k].relocs); free(efs[k].dr);
-                free(efs[k].br); free(efs[k].bp);
+                free(efs[k].br); free(efs[k].bp); free(efs[k].jt);
             }
             free(efs); free(inits); return false;
         }
         if (!patch_branches(&efs[n_funcs])) {
             for (size_t k = 0; k <= n_funcs; k++) {
                 free(efs[k].code.data); free(efs[k].relocs); free(efs[k].dr);
-                free(efs[k].br); free(efs[k].bp);
+                free(efs[k].br); free(efs[k].bp); free(efs[k].jt);
             }
             free(efs); free(inits); return false;
         }
@@ -339,7 +339,7 @@ bool mlir_aarch64_to_macho(MLIR_Context *ctx, MLIR_OpHandle module,
         fprintf(stderr, "aarch64->macho: no `_start` function in module\n");
         for (size_t k = 0; k < n_funcs; k++) {
             free(efs[k].code.data); free(efs[k].relocs); free(efs[k].dr);
-            free(efs[k].br); free(efs[k].bp);
+            free(efs[k].br); free(efs[k].bp); free(efs[k].jt);
         }
         free(efs); free(inits); return false;
     }
@@ -1353,7 +1353,7 @@ static void ef_heapdup_strings(MachineFunc *e, OwnedStrs *o) {
 
 static void ef_free_one(MachineFunc *e) {
     free(e->code.data); free(e->relocs); free(e->dr);
-    free(e->br); free(e->bp);
+    free(e->br); free(e->bp); free(e->jt);
 }
 
 bool mlir_llvm_to_macho(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
@@ -1400,6 +1400,7 @@ bool mlir_llvm_to_macho(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
             // br/bp are only needed by patch_branches; drop them now.
             free(e->br); e->br = NULL; e->n_br = e->c_br = 0;
             free(e->bp); e->bp = NULL; e->n_bp = e->c_bp = 0;
+            free(e->jt); e->jt = NULL; e->n_jt = e->c_jt = 0;
             ef_heapdup_strings(e, &owned);
             if (e->name.size == 6 && memcmp(e->name.str, "_start", 6) == 0)
                 start_idx = n_funcs;

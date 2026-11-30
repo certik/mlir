@@ -87,6 +87,14 @@ typedef struct {
     uint32_t         fn_off;
 } MachineBlockPos;
 
+// One signed 32-bit slot in a jump table. The word at fn_off is
+// (block fn_off of target) - base_off, patched after layout. Emitter-internal.
+typedef struct {
+    uint32_t         fn_off;
+    uint32_t         base_off;
+    MLIR_BlockHandle target;
+} MachineJTabSlot;
+
 // One lowered function: a name, an exported flag, the encoded bytes, and the
 // symbolic relocations against that code. `br`/`bp` are emitter scratch (see
 // above) and are zero by the time a container reads the function.
@@ -102,6 +110,8 @@ typedef struct {
     size_t             n_br, c_br;
     MachineBlockPos   *bp;        // emitter-internal
     size_t             n_bp, c_bp;
+    MachineJTabSlot   *jt;        // emitter-internal
+    size_t             n_jt, c_jt;
     uint32_t           text_off;  // assigned by the container during layout
 } MachineFunc;
 

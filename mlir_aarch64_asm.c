@@ -84,6 +84,20 @@ static uint32_t arm64_csel(uint8_t rd, uint8_t rn, uint8_t rm,
                 | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rd & 0x1f);
 }
 // B  imm26 ; PC-relative (imm26 holds byte_offset / 4, sign-extended).
+static uint32_t arm64_adr(uint8_t rd, int32_t imm) {
+    uint32_t u = (uint32_t)imm;
+    uint32_t immlo = u & 3u;
+    uint32_t immhi = (u >> 2) & 0x7ffffu;
+    return 0x10000000u | immlo | (immhi << 5) | (rd & 31u);
+}
+// LDRSW Xt, [Xn, Xm, LSL #2]
+static uint32_t arm64_ldrsw_reg_lsl2(uint8_t rt, uint8_t rn, uint8_t rm) {
+    return 0xb8a07800u | ((uint32_t)(rm & 31u) << 16) |
+           ((uint32_t)(rn & 31u) << 5) | (rt & 31u);
+}
+static uint32_t arm64_br(uint8_t rn) {
+    return 0xd61f0000u | ((uint32_t)(rn & 31u) << 5);
+}
 static uint32_t arm64_b(int32_t imm26) {
     return 0x14000000u | ((uint32_t)imm26 & 0x03ffffffu);
 }
@@ -216,6 +230,76 @@ static uint32_t arm64_ldrb_reg(uint8_t rt, uint8_t rn, uint8_t rm) {
 static uint32_t arm64_strb_reg(uint8_t rt, uint8_t rn, uint8_t rm) {
     return 0x38204800u | ((uint32_t)(rm & 0x1f) << 16)
                        | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rt & 0x1f);
+}
+// Load/store register (register offset): ldr/str Rt, [Xn, Rm, LSL|SXTW].
+// `size` is 1, 2, 4, or 8. `shift` is 0 or log2(size); a non-zero shift sets
+// the S bit, which scales by the access size. `sxtw` sign-extends a W index
+// (option=SXTW); otherwise the index is a full X register (option=LSL).
+// `store` selects STR*; otherwise LDR* (zero-extending for sizes below 8).
+// Zero-register templates were checked against clang -c / otool:
+//   strb w0,[x1,x2] = 38226820, str w0,[x1,x2,lsl #2] = b8227820,
+//   str w0,[x1,w2,sxtw #2] = b822c820, ldr x0,[x1,w2,sxtw #3] = f862d820.
+static uint32_t arm64_ldst_regoff(uint8_t rt, uint8_t rn, uint8_t rm,
+                                  unsigned size, unsigned shift, bool sxtw,
+                                  bool store) {
+    uint32_t sz = size == 1 ? 0u : size == 2 ? 1u : size == 4 ? 2u : 3u;
+    uint32_t option = sxtw ? 6u : 3u;
+    uint32_t S = shift ? 1u : 0u;
+    uint32_t opc = store ? 0u : 1u;
+    return (sz << 30)
+         | (0x7u << 27)
+         | (opc << 22)
+         | (1u << 21)
+         | ((uint32_t)(rm & 31u) << 16)
+         | (option << 13)
+         | (S << 12)
+         | (2u << 10)
+         | ((uint32_t)(rn & 31u) << 5)
+         | (uint32_t)(rt & 31u);
+}
+// stp/ldp Xt, Xt2, [Xn, #off] (64-bit signed offset). off/8 fits in imm7.
+// stp x19, x20, [sp, #16] = a90153f3; ldp x19, x20, [sp, #16] = a94153f3.
+static uint32_t arm64_stp_x_off(uint8_t rt, uint8_t rt2, uint8_t rn, int32_t off) {
+    uint32_t imm7 = ((uint32_t)off >> 3) & 0x7fu;
+    return 0xA9000000u | (imm7 << 15)
+         | ((uint32_t)(rt2 & 31u) << 10)
+         | ((uint32_t)(rn & 31u) << 5)
+         | (uint32_t)(rt & 31u);
+}
+static uint32_t arm64_ldp_x_off(uint8_t rt, uint8_t rt2, uint8_t rn, int32_t off) {
+    uint32_t imm7 = ((uint32_t)off >> 3) & 0x7fu;
+    return 0xA9400000u | (imm7 << 15)
+         | ((uint32_t)(rt2 & 31u) << 10)
+         | ((uint32_t)(rn & 31u) << 5)
+         | (uint32_t)(rt & 31u);
+}
+// stp Xt, Xt2, [Xn, #off]!   pre-index.  stp x19,x20,[sp,#-32]! = a9be53f3.
+static uint32_t arm64_stp_x_pre(uint8_t rt, uint8_t rt2, uint8_t rn, int32_t off) {
+    uint32_t imm7 = ((uint32_t)off >> 3) & 0x7fu;
+    return 0xA9800000u | (imm7 << 15)
+         | ((uint32_t)(rt2 & 31u) << 10)
+         | ((uint32_t)(rn & 31u) << 5)
+         | (uint32_t)(rt & 31u);
+}
+// ldp Xt, Xt2, [Xn], #off    post-index. ldp x19,x20,[sp],#32 = a8c253f3.
+static uint32_t arm64_ldp_x_post(uint8_t rt, uint8_t rt2, uint8_t rn, int32_t off) {
+    uint32_t imm7 = ((uint32_t)off >> 3) & 0x7fu;
+    return 0xA8C00000u | (imm7 << 15)
+         | ((uint32_t)(rt2 & 31u) << 10)
+         | ((uint32_t)(rn & 31u) << 5)
+         | (uint32_t)(rt & 31u);
+}
+// str Xt, [Xn, #off]!  pre-index. str x19,[sp,#-32]! = f81e0ff3.
+static uint32_t arm64_str_x_pre(uint8_t rt, uint8_t rn, int32_t off) {
+    uint32_t imm9 = (uint32_t)off & 0x1ffu;
+    return 0xF8000C00u | (imm9 << 12)
+         | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
+}
+// ldr Xt, [Xn], #off   post-index. ldr x19,[sp],#32 = f84207f3.
+static uint32_t arm64_ldr_x_post(uint8_t rt, uint8_t rn, int32_t off) {
+    uint32_t imm9 = (uint32_t)off & 0x1ffu;
+    return 0xF8400400u | (imm9 << 12)
+         | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
 }
 // MUL Wd, Wn, Wm == MADD Wd, Wn, Wm, WZR
 //   W base: 0x1B007C00, X base: 0x9B007C00
@@ -456,6 +540,17 @@ static void ef_add_br(MachineFunc *e, int kind, MLIR_BlockHandle target,
     e->br[e->n_br].cond_or_rt = cond_or_rt;
     e->br[e->n_br].sf         = sf;
     e->n_br++;
+}
+static void ef_add_jt(MachineFunc *e, uint32_t fn_off, uint32_t base_off,
+                      MLIR_BlockHandle target) {
+    if (e->n_jt == e->c_jt) {
+        e->c_jt = e->c_jt ? e->c_jt * 2 : 8;
+        e->jt = (MachineJTabSlot *)realloc(e->jt, e->c_jt * sizeof(MachineJTabSlot));
+    }
+    e->jt[e->n_jt].fn_off = fn_off;
+    e->jt[e->n_jt].base_off = base_off;
+    e->jt[e->n_jt].target = target;
+    e->n_jt++;
 }
 static void ef_add_bp(MachineFunc *e, MLIR_BlockHandle blk, uint32_t off) {
     if (e->n_bp == e->c_bp) {
@@ -739,6 +834,61 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 emit_word(&out->code, arm64_strb_reg(rt, rn, rm));
                 break;
             }
+            case OP_TYPE_AARCH64_LDST_REGOFF: {
+                uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+                uint8_t rt = (uint8_t)(v & 31u);
+                uint8_t rn = (uint8_t)((v >> 6) & 31u);
+                uint8_t rm = (uint8_t)((v >> 12) & 31u);
+                bool sxtw = ((v >> 18) & 63u) != 0;
+                unsigned shift = (unsigned)((v >> 24) & 63u);
+                bool store = ((v >> 31) & 1u) != 0;
+                unsigned size = (unsigned)(v >> 32);
+                unsigned expect = size == 1 ? 0u : size == 2 ? 1u : size == 4 ? 2u : 3u;
+                if ((size != 1 && size != 2 && size != 4 && size != 8) ||
+                    (shift != 0 && shift != expect)) {
+                    fprintf(stderr, "aarch64->macho: bad ldst_regoff size %u shift %u\n",
+                            size, shift);
+                    return false;
+                }
+                emit_word(&out->code, arm64_ldst_regoff(rt, rn, rm, size, shift, sxtw, store));
+                break;
+            }
+            case OP_TYPE_AARCH64_STP_X:
+            case OP_TYPE_AARCH64_LDP_X: {
+                uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+                uint8_t rt = (uint8_t)(v & 31u);
+                uint8_t rn = (uint8_t)((v >> 6) & 31u);
+                uint8_t rt2 = (uint8_t)((v >> 12) & 31u);
+                int32_t off = (int32_t)(v >> 32);
+                bool wb = ((v >> 31) & 1u) != 0;
+                if ((off & 7) != 0 || off < -512 || off > 504) {
+                    fprintf(stderr, "aarch64->macho: bad stp/ldp offset %d\n", off);
+                    return false;
+                }
+                if (t == OP_TYPE_AARCH64_STP_X)
+                    emit_word(&out->code, wb ? arm64_stp_x_pre(rt, rt2, rn, off)
+                                             : arm64_stp_x_off(rt, rt2, rn, off));
+                else
+                    emit_word(&out->code, wb ? arm64_ldp_x_post(rt, rt2, rn, off)
+                                             : arm64_ldp_x_off(rt, rt2, rn, off));
+                break;
+            }
+            case OP_TYPE_AARCH64_STR_X_PRE:
+            case OP_TYPE_AARCH64_LDR_X_POST: {
+                uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+                uint8_t rt = (uint8_t)(v & 31u);
+                uint8_t rn = (uint8_t)((v >> 6) & 31u);
+                int32_t off = (int32_t)(v >> 32);
+                if ((off & 7) != 0 || off < -256 || off > 255) {
+                    fprintf(stderr, "aarch64->macho: bad writeback offset %d\n", off);
+                    return false;
+                }
+                if (t == OP_TYPE_AARCH64_STR_X_PRE)
+                    emit_word(&out->code, arm64_str_x_pre(rt, rn, off));
+                else
+                    emit_word(&out->code, arm64_ldr_x_post(rt, rn, off));
+                break;
+            }
             case OP_TYPE_AARCH64_MUL: {
                 uint8_t rd = (uint8_t)attr_i(ctx, op, MLIR_KEY_RD);
                 uint8_t rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
@@ -778,6 +928,24 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t rm = (uint8_t)attr_i(ctx, op, MLIR_KEY_RM);
                 bool    sf = attr_b(ctx, op, MLIR_KEY_SF);
                 emit_word(&out->code, arm64_and_reg(rd, rn, rm, sf));
+                break;
+            }
+            case OP_TYPE_AARCH64_LOGIC_IMM: {
+                uint64_t v = (uint64_t)MLIR_GetOpInlineI64(ctx, op);
+                uint8_t rd = (uint8_t)(v & 31u);
+                uint8_t rn = (uint8_t)((v >> 6) & 31u);
+                unsigned kind = (unsigned)((v >> 12) & 63u);
+                unsigned N = (unsigned)((v >> 24) & 1u);
+                bool sf = ((v >> 30) & 1u) != 0;
+                unsigned packed = (unsigned)(v >> 32);
+                unsigned immr = packed & 63u;
+                unsigned imms = (packed >> 6) & 63u;
+                uint32_t base;
+                if (kind == 1)      base = sf ? 0xb2000000u : 0x32000000u;
+                else if (kind == 2) base = sf ? 0xd2000000u : 0x52000000u;
+                else                base = sf ? 0x92000000u : 0x12000000u;
+                emit_word(&out->code, base | (N << 22) | (immr << 16) | (imms << 10)
+                                      | ((uint32_t)rn << 5) | rd);
                 break;
             }
             case OP_TYPE_AARCH64_AND_IMM: {
@@ -932,6 +1100,28 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 emit_word(&out->code, arm64_csel(rd, rn, rm, cond, sf));
                 break;
             }
+            case OP_TYPE_AARCH64_JTAB: {
+                uint8_t idx = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
+                uint32_t span = (uint32_t)attr_i(ctx, op, MLIR_KEY_IMM12);
+                size_t ns = MLIR_GetOpNumSuccessors(ctx, op);
+                if (span < 2 || span > 512 || ns != span) {
+                    fprintf(stderr, "aarch64: bad jump table\n");
+                    return false;
+                }
+                // adr; ldrsw; add; br  — table begins 16 bytes after ADR.
+                emit_word(&out->code, arm64_adr(16, 16));
+                emit_word(&out->code, arm64_ldrsw_reg_lsl2(17, 16, idx));
+                emit_word(&out->code, arm64_add_reg(16, 16, 17, true));
+                emit_word(&out->code, arm64_br(16));
+                uint32_t base = (uint32_t)out->code.len;
+                for (uint32_t k = 0; k < span; k++) {
+                    uint32_t slot = (uint32_t)out->code.len;
+                    emit_word(&out->code, 0);
+                    ef_add_jt(out, slot, base,
+                              MLIR_GetOpSuccessor(ctx, op, k));
+                }
+                break;
+            }
             case OP_TYPE_AARCH64_B: {
                 MLIR_BlockHandle tgt = MLIR_GetOpSuccessor(ctx, op, 0);
                 // Elide a terminator branch that just falls through to the
@@ -1058,6 +1248,74 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                     return false;
                 }
                 emit_word(&out->code, insn);
+                break;
+            }
+            case OP_TYPE_AARCH64_VOP: {
+                // kind in the shift slot; byte offset in the imm slot.
+                uint8_t kind = (uint8_t)attr_i(ctx, op, MLIR_KEY_SHIFT);
+                uint8_t rd   = (uint8_t)attr_i(ctx, op, MLIR_KEY_RD);
+                uint8_t rn   = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
+                uint8_t rm   = (uint8_t)attr_i(ctx, op, MLIR_KEY_RM);
+                uint8_t ra   = (uint8_t)attr_i(ctx, op, MLIR_KEY_RA);
+                uint32_t imm = (uint32_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
+                uint32_t w = 0;
+                switch (kind) {
+                case 0: // fmadd Dd, Dn, Dm, Da
+                    w = 0x1f400000u | ((uint32_t)(rm & 31) << 16)
+                      | ((uint32_t)(ra & 31) << 10)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 1: // ldr Dt, [Xn, #imm]
+                    if ((imm & 7u) || (imm >> 3) > 4095u) return false;
+                    w = 0xfd400000u | ((imm >> 3) << 10)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 2: // str Dt, [Xn, #imm]
+                    if ((imm & 7u) || (imm >> 3) > 4095u) return false;
+                    w = 0xfd000000u | ((imm >> 3) << 10)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 3: // ldr Qt, [Xn, #imm]
+                    if ((imm & 15u) || (imm >> 4) > 4095u) return false;
+                    w = 0x3dc00000u | ((imm >> 4) << 10)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 4: // fmla Vd.2D, Vn.2D, Vm.2D
+                    w = 0x4e60cc00u | ((uint32_t)(rm & 31) << 16)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 5: // mov Vd.D[1], Vn.D[0]
+                    w = 0x6e180400u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 6: // faddp Dd, Vn.2D
+                    w = 0x7e70d800u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 7: // movi Vd.2D, #0
+                    w = 0x6f00e400u | (uint32_t)(rd & 31);
+                    break;
+                case 8: // fmov Dd, Dn
+                    w = 0x1e604000u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 9: // dup Vd.2D, Vn.D[0]
+                    w = 0x4e080400u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 10: // add Xd, Xn, #imm, lsl #12  (imm is the unshifted imm12)
+                    if (imm > 4095u) return false;
+                    w = 0x91400000u | ((imm & 0xfffu) << 10)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                case 11: { // ldr Dt, [Xn], #simm9  (byte offset, -256..255)
+                    int32_t simm = (int32_t)imm;
+                    if (simm < -256 || simm > 255) return false;
+                    w = 0xfc400400u | (((uint32_t)simm & 0x1ffu) << 12)
+                      | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+                    break;
+                }
+                default:
+                    fprintf(stderr, "aarch64->macho: aarch64.vop bad kind %u\n", kind);
+                    return false;
+                }
+                emit_word(&out->code, w);
                 break;
             }
             default: {
@@ -1325,6 +1583,21 @@ bool patch_branches(MachineFunc *e) {
                 a64_write_word(e, cs, skip);
                 a64_write_word(e, fo, arm64_b((int32_t)(tnew - fo) >> 2));
             }
+        }
+        for (size_t i = 0; i < e->n_jt && ok; i++) {
+            MachineJTabSlot *s = &e->jt[i];
+            int idx = -1;
+            for (size_t k = 0; k < e->n_bp; k++)
+                if (e->bp[k].blk == s->target) { idx = (int)k; break; }
+            if (idx < 0) {
+                fprintf(stderr, "aarch64: jump table target has no offset\n");
+                ok = false;
+                break;
+            }
+            uint32_t tnew = NEWOFF(e->bp[idx].fn_off);
+            uint32_t base = NEWOFF(s->base_off);
+            uint32_t slot = NEWOFF(s->fn_off);
+            a64_write_word(e, slot, (uint32_t)((int32_t)tnew - (int32_t)base));
         }
         #undef NEWOFF
         free(del);

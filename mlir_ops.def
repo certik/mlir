@@ -370,6 +370,9 @@ MLIR_OP(OP_TYPE_AARCH64_UDIV, "aarch64.udiv", MLIR_T_ZERO_RESULT)               
 MLIR_OP(OP_TYPE_AARCH64_MSUB, "aarch64.msub", MLIR_T_ZERO_RESULT)                // msub Wd, Wn, Wm, Wa  (used for srem/urem)
 MLIR_OP(OP_TYPE_AARCH64_AND_REG, "aarch64.and_reg", MLIR_T_ZERO_RESULT)          // and  Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_AND_IMM, "aarch64.and_imm", MLIR_T_ZERO_RESULT)          // and  Wd|Xd, Wn|Xn, #(1<<w)-1  (low-w-bits mask)
+// and/orr/eor Wd|Xd, Wn|Xn, #logical-imm. r2 = kind (0 and, 1 orr, 2 eor),
+// aux = N, imm = immr | (imms<<6). sf selects X/W.
+MLIR_OP(OP_TYPE_AARCH64_LOGIC_IMM, "aarch64.logic_imm", MLIR_T_ZERO_RESULT)
 MLIR_OP(OP_TYPE_AARCH64_ORR_REG, "aarch64.orr_reg", MLIR_T_ZERO_RESULT)          // orr  Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_EOR_REG, "aarch64.eor_reg", MLIR_T_ZERO_RESULT)          // eor  Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_LSL_REG, "aarch64.lsl_reg", MLIR_T_ZERO_RESULT)          // lslv Wd|Xd, Wn|Xn, Wm|Xm
@@ -394,6 +397,20 @@ MLIR_OP(OP_TYPE_AARCH64_LDR_X_REG, "aarch64.ldr_x_reg", MLIR_T_MEM_READ | MLIR_T
 MLIR_OP(OP_TYPE_AARCH64_STR_X_REG, "aarch64.str_x_reg", MLIR_T_MEM_WRITE | MLIR_T_ZERO_RESULT)      // str  Xt, [Xn, Xm, LSL #0]
 MLIR_OP(OP_TYPE_AARCH64_LDRB_REG, "aarch64.ldrb_reg", MLIR_T_MEM_READ | MLIR_T_ZERO_RESULT)        // ldrb Wt, [Xn, Xm, LSL #0]
 MLIR_OP(OP_TYPE_AARCH64_STRB_REG, "aarch64.strb_reg", MLIR_T_MEM_WRITE | MLIR_T_ZERO_RESULT)        // strb Wt, [Xn, Xm, LSL #0]
+// Scaled register-offset load/store: ldr/str Rt, [Xn, Rm, LSL|SXTW #shift].
+// Inline payload: rt, rn, rm, sxtw (r3 != 0), aux = shift, flag = store,
+// imm = access size in bytes (1, 2, 4, or 8). Shift is 0, or log2(size).
+// SXTW sign-extends a 32-bit index; LSL uses the full 64-bit index.
+MLIR_OP(OP_TYPE_AARCH64_LDST_REGOFF, "aarch64.ldst_regoff", MLIR_T_MEM_READ | MLIR_T_MEM_WRITE | MLIR_T_ZERO_RESULT)
+// Paired 64-bit spill/reload: stp/ldp Xt, Xt2, [Xn, #imm]. imm is a byte
+// offset, a multiple of 8, in [-512, 504]. Payload: rt, rn, rt2, imm.
+MLIR_OP(OP_TYPE_AARCH64_STP_X, "aarch64.stp_x", MLIR_T_MEM_WRITE | MLIR_T_ZERO_RESULT)
+MLIR_OP(OP_TYPE_AARCH64_LDP_X, "aarch64.ldp_x", MLIR_T_MEM_READ | MLIR_T_ZERO_RESULT)
+// Writeback forms. flag=1 on stp_x is pre-index (`stp Xt,Xt2,[Xn,#imm]!`);
+// flag=1 on ldp_x is post-index (`ldp Xt,Xt2,[Xn],#imm`). These two are the
+// single-register equivalents (`str Xt,[Xn,#imm]!` / `ldr Xt,[Xn],#imm`).
+MLIR_OP(OP_TYPE_AARCH64_STR_X_PRE, "aarch64.str_x_pre", MLIR_T_MEM_WRITE | MLIR_T_ZERO_RESULT)
+MLIR_OP(OP_TYPE_AARCH64_LDR_X_POST, "aarch64.ldr_x_post", MLIR_T_MEM_READ | MLIR_T_ZERO_RESULT)
 MLIR_OP(OP_TYPE_AARCH64_STRH_IMM, "aarch64.strh_imm", MLIR_T_MEM_WRITE | MLIR_T_ZERO_RESULT)        // strh Wt, [Xn, #imm] (2-byte, imm scaled by 2)
 MLIR_OP(OP_TYPE_AARCH64_LDRH_IMM, "aarch64.ldrh_imm", MLIR_T_MEM_READ | MLIR_T_ZERO_RESULT)        // ldrh Wt, [Xn, #imm] (2-byte zero-extend)
 // Pseudo: ADRP+ADD pair that resolves to the runtime base address
@@ -453,6 +470,17 @@ MLIR_OP(OP_TYPE_AARCH64_FCMP, "aarch64.fcmp", MLIR_T_ZERO_RESULT)
 //   attrs: kind (string), src_w (i32), dst_w (i32), sign (bool),
 //          rd (i32), rn (i32).
 MLIR_OP(OP_TYPE_AARCH64_FP_CVT, "aarch64.fp_cvt", MLIR_T_ZERO_RESULT)
+// Dense switch dispatch. rn is the index register (already 0..span-1 or
+// out of range). Successor 0..span-1 are the case blocks. The default
+// edge is a separate b.hi emitted just before this op. The encoder writes
+// ADR + LDRSW + ADD + BR and a table of int32 offsets patched later.
+//   attrs: rn (i32), imm12 = span.
+MLIR_OP(OP_TYPE_AARCH64_JTAB, "aarch64.jtab", MLIR_T_TERMINATOR | MLIR_T_BRANCH | MLIR_T_ZERO_RESULT)
+// Packed NEON/FP op. Inline i64: kind in the shift slot, rd/rn/rm/ra, byte
+// offset in the imm slot. Kinds: 0 fmadd scalar, 1 ldr d, 2 str d, 3 ldr q,
+// 4 fmla.2d, 5 ins Vd.D[1]<-Vn.D[0], 6 faddp scalar, 7 movi.2d #0,
+// 8 fmov Dd,Dn, 9 dup.2d Vn.D[0].
+MLIR_OP(OP_TYPE_AARCH64_VOP, "aarch64.vop", MLIR_T_ZERO_RESULT)
 
 // x86-64 machine dialect: LLVM IR -> x64.* MLIR ops -> x86_64 machine bytes.
 MLIR_OP(OP_TYPE_X64_FUNC,           "x64.func",           MLIR_T_FUNCTION | MLIR_T_SYMBOL | MLIR_T_ISOLATED | MLIR_T_NO_TERMINATOR | MLIR_T_SINGLE_BLOCK | MLIR_T_ZERO_RESULT)
