@@ -16,6 +16,7 @@
 #include <base/io.h>
 #include <base/format.h>
 #include <platform/platform.h>
+#include "app_main.h"
 #include "mlir_api.h"
 #include "mlir_passes.h"
 #include "mlir_generic_printer.h"

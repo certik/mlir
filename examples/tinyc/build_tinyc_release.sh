@@ -17,51 +17,33 @@ esac
 
 OPT_FLAGS="-O3 -DNDEBUG -march=native"
 
-# Cold/secondary backends and text parser/printer compiled separately.
-EXTRA_C_FILES="mlir_translate_to_llvm_ir.c mlir_translate_to_wasm.c mlir_wasm_to_wat.c mlir_wasm_to_macho.c mlir_llvm_to_wasmssa.c mlir_llvm_global_init.c mlir_wasmssa_to_wasmstack.c mlir_wasmstack_to_bin.c mlir_wasm_link.c mlir_wasm_to_wasmstack.c mlir_wasmstack_to_wasmssa.c mlir_wasmssa_to_llvm.c mlir_llvm_to_aarch64.c mlir_aarch64_asm.c mlir_aarch64_to_macho.c tokenizer.c mlir_parser.c op_parsers.c mlir_classic_printer.c mlir_generic_printer.c mlir_lift_cf_to_scf.c"
+. examples/tinyc/tinyc_sources.sh
+
+# A unity TU would happily compile a .c that only works because an earlier .c
+# in the same TU defined something it never declared. Fail fast if any .c
+# does not compile on its own (see scripts/check_tu_hygiene.sh).
+bash scripts/check_tu_hygiene.sh
 
 OBJ_DIR="build_release_unity"
 rm -rf "$OBJ_DIR"
 mkdir -p "$OBJ_DIR"
 
-cat > "$OBJ_DIR/tinyc_unity.c" <<EOF
-#define PLATFORM_SKIP_ENTRY 1
-#include "corec/base/io.c"
-#include "corec/base/buddy.c"
-#include "corec/base/arena.c"
-#include "corec/base/scratch.c"
-#include "corec/base/format.c"
-#include "corec/base/math.c"
-#include "corec/base/string.c"
-#include "corec/base/strbuf.c"
-#include "corec/base/mem.c"
-#include "corec/base/numconv.c"
-#include "corec/base/assert.c"
-#include "corec/base/exit.c"
-#include "$PLATFORM_C"
-#include "mlir_api_impl.c"
-#include "mlir_op_names.c"
-#include "mlir_lower_to_llvm.c"
-#include "mlir_llvm_mem2reg.c"
-#include "mlir_llvm_load_cse.c"
-#include "mlir_llvm_arith_gvn.c"
-#include "mlir_llvm_dce.c"
-#include "mlir_llvm_opt.c"
-#include "mlir_regalloc.c"
-#include "mlir_llvm_to_x64.c"
-#include "mlir_elf.c"
-#include "examples/tinyc/lex.c"
-#include "examples/tinyc/preprocess.c"
-#include "examples/tinyc/parse.c"
-#include "examples/tinyc/emit.c"
-#include "examples/tinyc/driver.c"
-EOF
+# The unity TU: corec, the platform layer, the hot native MLIR files
+# ($UNITY_NATIVE_C_FILES) and the tinyC frontend, in that order. The rest of
+# $NATIVE_C_FILES (cold/secondary backends, text parser/printer) is compiled
+# separately below.
+{
+    echo "#define PLATFORM_SKIP_ENTRY 1"
+    for f in $COREC_C_FILES "$PLATFORM_C" $UNITY_NATIVE_C_FILES $TINYC_C_FILES; do
+        echo "#include \"$f\""
+    done
+} > "$OBJ_DIR/tinyc_unity.c"
 
 $CC $OPT_FLAGS -c -I corec -I . -o "$OBJ_DIR/upstream_main.o" tests/upstream_main.c
 $CC $OPT_FLAGS -c -I corec -I . -o "$OBJ_DIR/tinyc_unity.o" "$OBJ_DIR/tinyc_unity.c"
 
 EXTRA_OBJS=""
-for f in $EXTRA_C_FILES; do
+for f in $SEPARATE_NATIVE_C_FILES; do
     base="$(basename "$f" .c).o"
     $CC $OPT_FLAGS -c -I corec -I . -o "$OBJ_DIR/$base" "$f"
     EXTRA_OBJS="$EXTRA_OBJS $OBJ_DIR/$base"

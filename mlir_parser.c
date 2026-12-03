@@ -13,17 +13,6 @@
 #include "mlir_api.h"
 #include "op_parsers.h"
 
-// Forward decls for helper scanners (moved to op_parsers.h)
-
-// Parse a single MLIR type token into a string.
-// Handles:
-// - bare types like `i32`, `tensor`
-// - dialect types starting with '!' like `!tt.ptr`
-// - optional nested angle bracket payloads like `<...>` with proper depth
-// On success, consumes the tokens that form the type and writes the
-// concatenated textual form to `*out`. Returns true if a type was parsed.
-bool parse_type_string(Parser *parser, string *out);
-
 // Symbol table implementation
 void symbol_table_init(Arena *arena, ScopedSymbolTable *st) {
     st->scope_capacity = 8;
@@ -292,7 +281,7 @@ MLIR_TypeHandle parse_type_from_string(MLIR_Context *ctx, string type_str) {
     return mlir_type_create_from_string(ctx, type_str);
 }
 
-void get_newlines(Arena *arena, const string s, vector_i64 *newlines) {
+static void get_newlines(Arena *arena, const string s, vector_i64 *newlines) {
     for (int64_t pos=0; pos < s.size; pos++) {
         if (s.str[pos] == '\n') vector_i64_push_back(arena, newlines, pos);
     }
@@ -304,7 +293,7 @@ void get_newlines(Arena *arena, const string s, vector_i64 *newlines) {
     assert(newlines->data[newlines->size-1] >= s.size-1);
 }
 
-void linear_to_line_column(const vector_i64 newlines, uint64_t first,
+static void linear_to_line_column(const vector_i64 newlines, uint64_t first,
         int64_t *start_of_line,
         int64_t *end_of_line,
         int64_t *line_first,
@@ -525,8 +514,6 @@ bool parse_type_string(Parser *parser, string *out) {
 
 
 
-
-MLIR_OpHandle parse_operation(Parser *parser);
 
 MLIR_BlockHandle parse_block(Parser *parser) {
     MLIR_BlockHandle block = MLIR_INVALID_HANDLE;

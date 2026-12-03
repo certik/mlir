@@ -12,6 +12,7 @@
 #include <base/strbuf.h>
 #include <platform/platform.h>
 
+#include "app_main.h"
 #include "mlir_api.h"
 #include "mlir_passes.h"
 #include "mlir_printer.h"
@@ -155,8 +156,6 @@ static void ts_report(void) {
     ts_print_row("other", total > sum ? total - sum : 0, total);
     ts_print_row("total", total, total);
 }
-
-extern string read_file_ok(Arena *arena, string path);
 
 static int write_string_to_file(string out, const char *path) {
     size_t plen = 0; while (path[plen]) plen++;

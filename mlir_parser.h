@@ -169,6 +169,13 @@ MLIR_OpHandle parse_operation(Parser *parser);
 MLIR_RegionHandle parse_region(Parser *parser);
 MLIR_BlockHandle parse_block(Parser *parser);
 
+// Parse a single MLIR type token into a string.
+// Handles:
+// - bare types like `i32`, `tensor`
+// - dialect types starting with '!' like `!tt.ptr`
+// - optional nested angle bracket payloads like `<...>` with proper depth
+// On success, consumes the tokens that form the type and writes the
+// concatenated textual form to `*out`. Returns true if a type was parsed.
 bool parse_type_string(Parser *parser, string *out);
 void consume_optional_hash_selector(Parser *parser);
 
