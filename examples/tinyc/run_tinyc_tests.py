@@ -878,6 +878,7 @@ def main():
                 # objects either: va_arg is lowered inline and `_start` comes from
                 # tinyC-compiled platform_wasm.c folded into the single-TU root.
                 tinyc_cmd = [str(TINYC), "--emit=macho", *LOWERING_FLAG,
+                             *t.get("tinyc_flags", []),
                              *unity_include_flags(),
                              "-o", str(exe)]
                 if MACHO_BACKEND == "llvm":

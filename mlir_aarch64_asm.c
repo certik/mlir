@@ -937,11 +937,14 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 unsigned kind = (unsigned)((v >> 12) & 63u);
                 unsigned N = (unsigned)((v >> 24) & 1u);
                 bool sf = ((v >> 30) & 1u) != 0;
+                bool sets = ((v >> 31) & 1u) != 0;   // ANDS only; rd=31 is TST
+                if (sets && kind != 0) return false;
                 unsigned packed = (unsigned)(v >> 32);
                 unsigned immr = packed & 63u;
                 unsigned imms = (packed >> 6) & 63u;
                 uint32_t base;
-                if (kind == 1)      base = sf ? 0xb2000000u : 0x32000000u;
+                if (sets)           base = sf ? 0xf2000000u : 0x72000000u;
+                else if (kind == 1) base = sf ? 0xb2000000u : 0x32000000u;
                 else if (kind == 2) base = sf ? 0xd2000000u : 0x52000000u;
                 else                base = sf ? 0x92000000u : 0x12000000u;
                 emit_word(&out->code, base | (N << 22) | (immr << 16) | (imms << 10)
