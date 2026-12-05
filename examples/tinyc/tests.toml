@@ -1941,3 +1941,15 @@ targets = ["macho"]
 macho_backends = ["llvm"]
 tinyc_flags = ["-O2"]
 expected_stdout = "neg=690\nsel=1110 10 173\nvm=164\n"
+
+[[test]]
+name = "aarch64_o2_slice3"
+# Exercise AArch64 -O2 Slice 3 optimizations: inline const/dynamic memcpy/memset/
+# memcmp/strcmp/strlen, sibling tail calls, call_save_mask, x27 10th callee-saved
+# reg, power-of-2 sdiv & ptrdiff ashr, multi-hop inverted-guard threaded jtab,
+# mask-bounded jtab, alloca remat with variadic stack args, fcmp branch fusion,
+# ABI register hints, cset+and folding, and fallthrough branch inversion.
+targets = ["macho"]
+macho_backends = ["llvm"]
+tinyc_flags = ["-O2"]
+expected_stdout = "mem=1 tc=50 dp=-473 dfa=1019 vf=13229\n"

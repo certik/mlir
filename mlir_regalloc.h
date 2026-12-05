@@ -88,7 +88,10 @@ typedef struct RegTarget {
     SlotMap *remat_skip;
     SlotMap *call_save_mask;    // optional: (ValueHandle)call_op -> live caller-saved pool bitmask
     uint32_t *call_save_used;   // optional: union of all masks written to call_save_mask
+    SlotMap *inline_calls;      // optional: (ValueHandle)call_op -> lowered inline (not a real call)
     bool remat_alloca;
+    bool remat_alloca_only;
+    bool abi_hints;
 } RegTarget;
 
 // Fast block-local linear-scan allocator for -O0 / default mode: O(ops) with
