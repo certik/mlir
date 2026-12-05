@@ -71,12 +71,13 @@ typedef struct {
 // Intra-function branch placeholder. EMITTER-INTERNAL: these are resolved to
 // PC-relative immediates by the ISA backend's branch patcher *before* the
 // container consumes the module; container emitters never read them.
-enum BranchKind { BR_B, BR_B_COND, BR_CBZ, BR_CBNZ };
+enum BranchKind { BR_B, BR_B_COND, BR_CBZ, BR_CBNZ, BR_TBZ, BR_TBNZ };
 typedef struct {
     int              kind;            // enum BranchKind
     MLIR_BlockHandle target;
     uint32_t         fn_off;          // offset of the branch insn within fn
-    uint8_t          cond_or_rt;      // cond for B_COND, rt for CBZ/CBNZ
+    uint8_t          cond_or_rt;      // cond for B_COND, rt for CBZ/CBNZ/TBZ/TBNZ
+    uint8_t          bit;             // bit position (0..63) for TBZ/TBNZ
     bool             sf;              // for CBZ/CBNZ
 } MachineBranchReloc;
 

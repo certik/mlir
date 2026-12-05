@@ -398,6 +398,7 @@ static bool finalize_macho(MachineModule *mm,
     efs[start_idx].text_off = cursor; cursor += (uint32_t)efs[start_idx].code.len;
     for (size_t i = 0; i < n_funcs; i++) {
         if (i == start_idx) continue;
+        cursor = (cursor + 15u) & ~15u;
         efs[i].text_off = cursor;
         cursor += (uint32_t)efs[i].code.len;
     }
@@ -783,6 +784,7 @@ static bool finalize_macho(MachineModule *mm,
     buf_append(&img, efs[start_idx].code.data, efs[start_idx].code.len);
     for (size_t i = 0; i < n_funcs; i++) {
         if (i == start_idx) continue;
+        buf_pad_to(&img, text_section_off + efs[i].text_off);
         buf_append(&img, efs[i].code.data, efs[i].code.len);
     }
     buf_pad_to(&img, stubs_off);

@@ -365,6 +365,8 @@ MLIR_OP(OP_TYPE_AARCH64_SUB_IMM, "aarch64.sub_imm", MLIR_T_ZERO_RESULT)         
 MLIR_OP(OP_TYPE_AARCH64_ADD_REG, "aarch64.add_reg", MLIR_T_ZERO_RESULT)          // add Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_SUB_REG, "aarch64.sub_reg", MLIR_T_ZERO_RESULT)          // sub Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_MUL, "aarch64.mul", MLIR_T_ZERO_RESULT)                  // mul Wd|Xd, Wn|Xn, Wm|Xm  (== madd ..., xzr)
+MLIR_OP(OP_TYPE_AARCH64_SMULH, "aarch64.smulh", MLIR_T_ZERO_RESULT)              // smulh Xd, Xn, Xm (high 64 bits of signed 64x64)
+MLIR_OP(OP_TYPE_AARCH64_UMULH, "aarch64.umulh", MLIR_T_ZERO_RESULT)              // umulh Xd, Xn, Xm (high 64 bits of unsigned 64x64)
 MLIR_OP(OP_TYPE_AARCH64_SDIV, "aarch64.sdiv", MLIR_T_ZERO_RESULT)                // sdiv Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_UDIV, "aarch64.udiv", MLIR_T_ZERO_RESULT)                // udiv Wd|Xd, Wn|Xn, Wm|Xm
 MLIR_OP(OP_TYPE_AARCH64_MSUB, "aarch64.msub", MLIR_T_ZERO_RESULT)                // msub Wd, Wn, Wm, Wa  (used for srem/urem)
@@ -439,6 +441,8 @@ MLIR_OP(OP_TYPE_AARCH64_B, "aarch64.b", MLIR_T_ZERO_RESULT)                     
 MLIR_OP(OP_TYPE_AARCH64_B_COND, "aarch64.b_cond", MLIR_T_ZERO_RESULT)            // b.<cond> <label> (PC-relative imm19)
 MLIR_OP(OP_TYPE_AARCH64_CBZ, "aarch64.cbz", MLIR_T_ZERO_RESULT)                  // cbz Wn, <label>
 MLIR_OP(OP_TYPE_AARCH64_CBNZ, "aarch64.cbnz", MLIR_T_ZERO_RESULT)                // cbnz Wn, <label>
+MLIR_OP(OP_TYPE_AARCH64_TBZ, "aarch64.tbz", MLIR_T_ZERO_RESULT)                  // tbz Xt, #bit, <label>
+MLIR_OP(OP_TYPE_AARCH64_TBNZ, "aarch64.tbnz", MLIR_T_ZERO_RESULT)                // tbnz Xt, #bit, <label>
 MLIR_OP(OP_TYPE_AARCH64_LABEL, "aarch64.label", MLIR_T_ZERO_RESULT)              // pseudo: marks a position; emits 0 bytes
 MLIR_OP(OP_TYPE_AARCH64_BRK, "aarch64.brk", MLIR_T_ZERO_RESULT)                  // brk #imm16 (trap)
 // Floating-point ops. Operand and result registers in attributes are

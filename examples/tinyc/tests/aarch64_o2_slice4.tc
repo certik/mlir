@@ -1,0 +1,354 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* 1. Overlapping memmove, non-zero dynamic memset, and lt4 zero-loop memcpy. */
+static int test_mem_slice4(void) {
+    unsigned char buf[160], ref[160];
+    int ok = 1;
+    int sizes[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 97 };
+    int ns = (int)(sizeof(sizes) / sizeof(sizes[0]));
+    for (int si = 0; si < ns; si++) {
+        int n = sizes[si];
+        unsigned char fill = (unsigned char)(0x31 + si * 7);
+        for (int i = 0; i < 160; i++) { buf[i] = 0xCC; ref[i] = 0xCC; }
+        memset(buf + 8, fill, (size_t)n);
+        for (int i = 0; i < n; i++) ref[8 + i] = fill;
+        if (memcmp(buf, ref, 160) != 0) ok = 0;
+
+        /* Dynamic memcpy across all tail classes (0..3, 4..7, 8..15, >=16). */
+        for (int i = 0; i < 160; i++) { ref[i] = (unsigned char)(i * 13 + 5); buf[i] = 0xEE; }
+        memcpy(buf + 3, ref + 7, (size_t)n);
+        for (int i = 0; i < n; i++) {
+            if (buf[3 + i] != ref[7 + i]) ok = 0;
+        }
+        if (buf[2] != 0xEE || buf[3 + n] != 0xEE) ok = 0;
+
+        /* Overlapping memmove: dst > src (backward) and dst < src (forward). */
+        for (int i = 0; i < 160; i++) buf[i] = (unsigned char)(i + 1);
+        memmove(buf + 11, buf + 4, (size_t)n);
+        for (int i = 0; i < n; i++) {
+            if (buf[11 + i] != (unsigned char)(4 + i + 1)) ok = 0;
+        }
+        for (int i = 0; i < 160; i++) buf[i] = (unsigned char)(i + 1);
+        memmove(buf + 4, buf + 11, (size_t)n);
+        for (int i = 0; i < n; i++) {
+            if (buf[4 + i] != (unsigned char)(11 + i + 1)) ok = 0;
+        }
+    }
+    return ok;
+}
+
+/* 2. 32-bit and 64-bit signed & unsigned magic div/rem + same-block fusion. */
+static uint64_t test_magic_divrem(void) {
+    int32_t s32[] = { 0, 1, -1, 7, -7, 1000, -1000, 2147483647, (-2147483647 - 1) };
+    uint32_t u32[] = { 0u, 1u, 6u, 7u, 1000u, 2147483648u, 4294967295u };
+    int64_t s64[] = { 0, 1, -1, 13, -13, 1000000007LL, -1000000007LL, 9223372036854775807LL, (-9223372036854775807LL - 1) };
+    uint64_t u64[] = { 0ULL, 1ULL, 9ULL, 10ULL, 1000000000ULL, 18446744073709551615ULL };
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < 9; i++) {
+        int32_t v = s32[i];
+        int32_t q3 = v / 3, r3 = v % 3;
+        int32_t q7 = v / 7, r7 = v % 7;
+        int32_t q10 = v / 10, r10 = v % 10;
+        int32_t qn5 = v / -5, rn5 = v % -5;
+        h = (h ^ (uint64_t)(uint32_t)(q3 * 3 + r3 - v)) * 1099511628211ULL;
+        h = (h ^ (uint64_t)(uint32_t)(q7 ^ r7 ^ q10 ^ r10 ^ qn5 ^ rn5)) * 1099511628211ULL;
+    }
+    for (int i = 0; i < 7; i++) {
+        uint32_t v = u32[i];
+        uint32_t q3 = v / 3u, r3 = v % 3u;
+        uint32_t q7 = v / 7u, r7 = v % 7u;
+        uint32_t q10 = v / 10u, r10 = v % 10u;
+        h = (h ^ (uint64_t)(q3 ^ r3 ^ q7 ^ r7 ^ q10 ^ r10)) * 1099511628211ULL;
+    }
+    for (int i = 0; i < 9; i++) {
+        int64_t v = s64[i];
+        int64_t q3 = v / 3, r3 = v % 3;
+        int64_t q10 = v / 10, r10 = v % 10;
+        h = (h ^ (uint64_t)(q3 ^ r3 ^ q10 ^ r10)) * 1099511628211ULL;
+    }
+    for (int i = 0; i < 6; i++) {
+        uint64_t v = u64[i];
+        uint64_t q3 = v / 3ULL, r3 = v % 3ULL;
+        uint64_t q10 = v / 10ULL, r10 = v % 10ULL;
+        h = (h ^ (q3 ^ r3 ^ q10 ^ r10)) * 1099511628211ULL;
+    }
+    return h;
+}
+
+/* 3. Indirect-call loop specialization + mid-loop callback mutation soundness. */
+struct CmpCtx;
+typedef int (*CmpFn)(struct CmpCtx *, int, int);
+struct CmpCtx {
+    CmpFn fn;
+    int bias;
+    int mut_at;
+};
+static int cmp_asc(struct CmpCtx *c, int a, int b) {
+    if (c->mut_at > 0 && --c->mut_at == 0) c->bias += 100;
+    return (a - b) + c->bias;
+}
+static int cmp_desc(struct CmpCtx *c, int a, int b) {
+    return (b - a) + c->bias;
+}
+static int cmp_mutate_fn(struct CmpCtx *c, int a, int b) {
+    c->fn = cmp_desc;
+    return a + b;
+}
+static int run_ind_loop(struct CmpCtx *c, const int *arr, int n) {
+    int acc = 0;
+    for (int i = 0; i + 1 < n; i++) {
+        acc += c->fn(c, arr[i], arr[i + 1]);
+    }
+    return acc;
+}
+static int test_spec_indirect(void) {
+    int data[8] = { 3, 1, 4, 1, 5, 9, 2, 6 };
+    struct CmpCtx c1 = { cmp_asc, 0, 0 };
+    struct CmpCtx c2 = { cmp_desc, 2, 0 };
+    struct CmpCtx c3 = { cmp_mutate_fn, 1, 0 };
+    struct CmpCtx c4 = { cmp_asc, 0, 3 };
+    int r1 = run_ind_loop(&c1, data, 8);
+    int r2 = run_ind_loop(&c2, data, 8);
+    int r3 = run_ind_loop(&c3, data, 8);
+    int r4 = run_ind_loop(&c4, data, 8);
+    return r1 + r2 * 3 + r3 * 5 + r4 * 7;
+}
+
+/* 4. Scalar memcpy mem2reg promotion, union aliasing soundness, and multi-lane movn/movz. */
+static uint64_t dbl_to_bits(double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof(u));
+    return u;
+}
+static double bits_to_dbl(uint64_t u) {
+    double d;
+    memcpy(&d, &u, sizeof(d));
+    return d;
+}
+union AliasU { uint32_t u; float f; unsigned char b[4]; };
+static uint32_t test_scalar_memcpy_and_union(double x) {
+    uint64_t c1 = 0x43dfffffffffffffULL;
+    uint64_t c2 = 0xc3dfffffffffffffULL;
+    uint64_t c3 = 0x8000000000000000ULL;
+    uint64_t c4 = 0x7fffffffffffffffULL;
+    uint64_t c5 = 0xffffffff0000ffffULL;
+    double d = bits_to_dbl(dbl_to_bits(x) ^ c3);
+    uint64_t out = dbl_to_bits(d) ^ c1 ^ c2 ^ c4 ^ c5;
+    union AliasU au;
+    au.u = 0x3f800000u;
+    au.b[3] = 0x40; /* 2.0f -> 0x40000000 */
+    uint32_t r = (uint32_t)(au.f * 10.0f) + (au.u >> 24);
+    return (uint32_t)(out ^ (out >> 32)) + r;
+}
+
+/* 5. Non-escaped global LICM + ADDRESSOF hoisting across cond_br preheader + early-exit iv_widen peel. */
+static int g_secret_table[8] = { 11, 22, 33, 44, 55, 66, 77, 88 };
+static int g_scale = 3;
+static int early_cmp_bytes(const unsigned char *a, const unsigned char *b, int n) {
+    int res = 0;
+    for (int i = 0; i < n; i++) {
+        res = (int)a[i] - (int)b[i];
+        if (res != 0) break;
+    }
+    return res;
+}
+static int test_licm_and_peel(int flag, int n) {
+    int sum = 0;
+    if (flag) {
+        for (int i = 0; i < n; i++) sum += g_secret_table[i & 7] * g_scale;
+    }
+    unsigned char x[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    unsigned char y[8] = { 1, 2, 3, 9, 5, 6, 7, 8 };
+    int c0 = early_cmp_bytes(x, y, 0);
+    int c1 = early_cmp_bytes(x, y, 1);
+    int c3 = early_cmp_bytes(x, y, 3);
+    int c4 = early_cmp_bytes(x, y, 4);
+    int cn = early_cmp_bytes(x, y, -3);
+    return sum + c0 * 10 + c1 * 20 + c3 * 30 + c4 + cn;
+}
+
+/* 6. MADD/MSUB, 4x unroll reduction, mul(x,-1)/cneg, 2-var if-conversion, and ANDS+b.ne. */
+static int64_t test_arith_and_ifconv(const int64_t *a, const int64_t *b, int n) {
+    int64_t dot = 0, p = 1, q = 2;
+    for (int i = 0; i < n; i++) {
+        dot += a[i] * b[i];
+        int64_t s = ((i & 3) == 0) ? -a[i] : a[i];
+        if ((a[i] & b[i]) != 0) {
+            p += s;
+            q -= b[i];
+        } else {
+            p -= b[i];
+            q += s;
+        }
+    }
+    return dot + p * 3 + q * 5;
+}
+
+/* 7. Stack-only leaf frame elision (no_fp_lr) with local buffer + nargs > 8 fallback. */
+static uint64_t leaf_stack_buf(uint64_t v) {
+    unsigned char tmp[16];
+    int n = 0;
+    while (v >= 0x80ULL && n < 15) {
+        tmp[n++] = (unsigned char)((v & 0x7fULL) | 0x80ULL);
+        v >>= 7;
+    }
+    tmp[n++] = (unsigned char)v;
+    uint64_t h = 0;
+    for (int i = 0; i < n; i++) h = (h << 8) ^ tmp[i];
+    return h;
+}
+static int leaf_ten_args(int a0, int a1, int a2, int a3, int a4,
+                         int a5, int a6, int a7, int a8, int a9) {
+    int buf[4];
+    buf[0] = a0 + a8;
+    buf[1] = a1 + a9;
+    buf[2] = a2 + a3 + a4;
+    buf[3] = a5 + a6 + a7;
+    return buf[0] * 3 + buf[1] * 5 + buf[2] * 7 + buf[3] * 11;
+}
+
+/* 8. Pure-guard fast-path splitting, cold void tail-return outlining, and indirect tail call. */
+static int g_slow_hits = 0;
+static void cold_log(int a, int b) { g_slow_hits += a + b; }
+static int slow_work(int *p, int k) {
+    g_slow_hits++;
+    if (p) *p += k * 2;
+    return k + g_slow_hits;
+}
+static int fast_or_slow(int *p, int tag, int v) {
+    if (!p) return -1;
+    if (tag == 1) {
+        *p = v + 10;
+        return 1;
+    }
+    int r1 = slow_work(p, tag);
+    int r2 = slow_work(p, v);
+    cold_log(r1, r2);
+    if (tag > 5) return r1 + r2;
+    if (tag > 2) return r1 - r2;
+    if (v > 0) return r2 + 7;
+    if (v < -5) return r1 - 3;
+    return r1 ^ r2;
+}
+static void void_fast_cold(int *p, int mode) {
+    if (mode == 0) {
+        *p += 1;
+        return;
+    }
+    if (mode == 1) {
+        *p += 2;
+        return;
+    }
+    if (mode == 2) {
+        *p += 4;
+        return;
+    }
+    cold_log(*p, mode);
+    cold_log(mode, *p + 1);
+    *p += mode * 10;
+}
+typedef int (*IndLeafFn)(int, int);
+static int ind_add(int a, int b) { return a * 13 + b * 17; }
+static int ind_tail_dispatch(IndLeafFn fn, int a, int b) {
+    return fn(a + 1, b + 2);
+}
+
+/* 9. dom_edge_icmp_func polarity (both true==1 and false==0) + non-loop small switch + rev/rev16/sxth/sxtb. */
+static int test_dom_edge_icmp(int a, int b) {
+    int r = 0;
+    if (a == b) {
+        int eq = (a == b);
+        int ne = (a != b);
+        int lt = (a < b);
+        int le = (a <= b);
+        r = eq * 100 + ne * 10 + lt * 5 + le;
+    } else {
+        int eq = (a == b);
+        int ne = (a != b);
+        r = eq * 100 + ne * 10 + 1;
+    }
+    return r;
+}
+static int match_char_class(int cl, int ch) {
+    switch (cl) {
+    case 'a': return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    case 'c': return ch < 32;
+    case 'd': return ch >= '0' && ch <= '9';
+    case 'l': return ch >= 'a' && ch <= 'z';
+    case 'p': return ch == '.' || ch == ',';
+    case 's': return ch == ' ' || ch == '\t';
+    case 'u': return ch >= 'A' && ch <= 'Z';
+    case 'w': return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    case 'x': return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    case 'z': return ch == 0;
+    default:  return ch == cl;
+    }
+}
+static uint64_t test_rev_and_ext(const unsigned char *p, int32_t v) {
+    uint32_t be4 = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                   ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+    uint32_t be2 = ((uint32_t)p[0] << 8)  | (uint32_t)p[1];
+    int32_t s8  = (v << 24) >> 24;
+    int32_t s16 = (v << 16) >> 16;
+    unsigned char out[4];
+    out[0] = (unsigned char)((be4 >> 0) & 0xffu);
+    out[1] = (unsigned char)((be4 >> 8) & 0xffu);
+    out[2] = (unsigned char)((be2 >> 0) & 0xffu);
+    out[3] = (unsigned char)((be2 >> 8) & 0xffu);
+    return (uint64_t)be4 + be2 + (uint64_t)(uint32_t)(s8 + s16) + out[0] + out[1] + out[2] + out[3];
+}
+
+/* 10. Thin-wrapper single-call-site static inlining. */
+static int big_internal_impl(int x, int y) {
+    int acc = x * 3 + y;
+    for (int i = 0; i < 6; i++) {
+        if ((acc & 1) != 0) acc = acc * 5 + i;
+        else if ((acc & 2) != 0) acc = acc * 3 - i;
+        else if ((acc & 4) != 0) acc = acc ^ (i * 17);
+        else acc += i + 9;
+    }
+    return acc;
+}
+int thin_wrapper_api(int x, int y) {
+    if (x < 0) return -1;
+    return big_internal_impl(x, y);
+}
+
+int main(void) {
+    int64_t a[12] = { 1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12 };
+    int64_t b[12] = { 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 };
+    int m_ok = test_mem_slice4();
+    uint64_t div_h = test_magic_divrem();
+    int ind_r = test_spec_indirect();
+    uint32_t sc_r = test_scalar_memcpy_and_union(123.456);
+    int lp_r = test_licm_and_peel(1, 25) + test_licm_and_peel(0, 25);
+    int64_t ar_r = test_arith_and_ifconv(a, b, 12);
+    uint64_t lf_r = leaf_stack_buf(0x123456789abcdefULL) + (uint64_t)leaf_ten_args(1,2,3,4,5,6,7,8,9,10);
+
+    int slot = 7;
+    int sp1 = fast_or_slow(&slot, 1, 5);
+    int sp2 = fast_or_slow(&slot, 3, 4);
+    int sp3 = fast_or_slow(0, 1, 5);
+    void_fast_cold(&slot, 0);
+    void_fast_cold(&slot, 5);
+    int tc_r = ind_tail_dispatch(ind_add, 4, 9);
+
+    int dom_r = test_dom_edge_icmp(5, 5) * 1000 + test_dom_edge_icmp(5, 6);
+    int cls_r = 0;
+    const char *cls = "acdlpsuwxzq";
+    const char *chs = "aA5 ,.\t0fz";
+    for (int i = 0; cls[i]; i++)
+        for (int j = 0; chs[j]; j++)
+            cls_r = cls_r * 3 + match_char_class(cls[i], chs[j]);
+    unsigned char raw[4] = { 0x12, 0x34, 0xab, 0xcd };
+    uint64_t rev_r = test_rev_and_ext(raw, 0x1234ff85);
+    int wrap_r = thin_wrapper_api(7, 11) + thin_wrapper_api(-1, 3);
+
+    printf("mem=%d div=%llu ind=%d sc=%u lp=%d ar=%lld lf=%llu sp=%d,%d,%d,%d,%d tc=%d dom=%d cls=%d rev=%llu wrap=%d\n",
+           m_ok, (unsigned long long)div_h, ind_r, sc_r, lp_r, (long long)ar_r,
+           (unsigned long long)lf_r, sp1, sp2, sp3, slot, g_slow_hits, tc_r,
+           dom_r, cls_r, (unsigned long long)rev_r, wrap_r);
+    return m_ok ? 0 : 1;
+}

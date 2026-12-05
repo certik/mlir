@@ -371,6 +371,38 @@ static void cfg_join_clob(Cfg *c) {
 // Dominator-tree walk: collect load replacements (no IR mutation yet).
 // ===========================================================================
 typedef struct {
+    string *names;
+    size_t  n;
+    size_t *ht;
+    size_t  hmask;
+} LcNoEscGlobals;
+
+static bool lc_is_noesc_global(const LcNoEscGlobals *g, string name) {
+    if (!g || g->n == 0 || !name.size) return false;
+    if (name.str[0] == '@') { name.str++; name.size--; }
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < name.size; i++) { h ^= (uint8_t)name.str[i]; h *= 16777619u; }
+    size_t slot = h & g->hmask;
+    while (g->ht[slot]) {
+        string s = g->names[g->ht[slot] - 1];
+        if (s.size == name.size && memcmp(s.str, name.str, s.size) == 0) return true;
+        slot = (slot + 1) & g->hmask;
+    }
+    return false;
+}
+
+static bool lc_get_global_name(MLIR_Context *ctx, MLIR_OpHandle op, string *out) {
+    MLIR_AttributeHandle a = MLIR_GetOpAttr(ctx, op, MLIR_KEY_GLOBAL_NAME);
+    if (!a) a = MLIR_GetOpAttr(ctx, op, MLIR_KEY_VALUE);
+    if (!a) return false;
+    string s = MLIR_GetAttributeString(ctx, a);
+    if (s.size && s.str[0] == '@') { s.str++; s.size--; }
+    if (!s.size) return false;
+    *out = s;
+    return true;
+}
+
+typedef struct {
     MLIR_ValueHandle base;
     MLIR_TypeHandle  struct_ty;
     int32_t          field_idx;
@@ -379,6 +411,8 @@ typedef struct {
     bool             has_off;
     bool             is_local_alloca;
     bool             is_global;
+    bool             is_noesc_global;
+    string           gname;
 } LcAddr;
 
 static uint32_t lc_scalar_bytes(MLIR_Context *ctx, MLIR_TypeHandle ty) {
@@ -396,6 +430,7 @@ static uint32_t lc_scalar_bytes(MLIR_Context *ctx, MLIR_TypeHandle ty) {
 }
 
 static void lc_decompose_addr(MLIR_Context *ctx, PMap *repl, PMap *local_allocas,
+                              const LcNoEscGlobals *noesc,
                               MLIR_ValueHandle ptr, uint32_t acc_sz, LcAddr *out) {
     memset(out, 0, sizeof(*out));
     out->struct_ty = MLIR_INVALID_HANDLE;
@@ -417,8 +452,12 @@ static void lc_decompose_addr(MLIR_Context *ctx, PMap *repl, PMap *local_allocas
                 MLIR_TypeHandle ety = MLIR_GetAttributeTypeValue(ctx, eta);
                 int32_t cidx[4];
                 size_t ni = MLIR_GetAttributeDenseI32(ctx, ria, cidx, 4);
-                if (depth == 0 && ni == 2 && cidx[0] == 0 && cidx[1] >= 0 &&
-                    MLIR_GetTypeKind(ctx, ety) == MLIR_TYPE_KIND_LLVM_STRUCT) {
+                if (out->struct_ty == MLIR_INVALID_HANDLE && ni == 2 && cidx[0] == 0 && cidx[1] >= 0 &&
+                    MLIR_GetTypeKind(ctx, ety) == MLIR_TYPE_KIND_LLVM_STRUCT &&
+                    (size_t)cidx[1] < MLIR_GetTypeLLVMStructNumFields(ctx, ety) &&
+                    (depth == 0 ||
+                     MLIR_GetTypeKind(ctx, MLIR_GetTypeLLVMStructField(ctx, ety, (size_t)cidx[1])) == MLIR_TYPE_KIND_LLVM_ARRAY ||
+                     MLIR_GetTypeKind(ctx, MLIR_GetTypeLLVMStructField(ctx, ety, (size_t)cidx[1])) == MLIR_TYPE_KIND_LLVM_STRUCT)) {
                     out->struct_ty = ety;
                     out->field_idx = cidx[1];
                     has_off = false;
@@ -428,6 +467,35 @@ static void lc_decompose_addr(MLIR_Context *ctx, PMap *repl, PMap *local_allocas
                 if (has_off && ni == 1 && cidx[0] != (int32_t)0x80000000) {
                     uint32_t esz = lc_scalar_bytes(ctx, ety);
                     if (esz > 0) { off += (int64_t)cidx[0] * (int64_t)esz; cur = base; continue; }
+                }
+            }
+        } else if (out->struct_ty == MLIR_INVALID_HANDLE && MLIR_GetOpNumOperands(ctx, def) == 3) {
+            MLIR_AttributeHandle eta = MLIR_GetOpAttr(ctx, def, MLIR_KEY_ELEM_TYPE);
+            if (eta) {
+                MLIR_TypeHandle ety = MLIR_GetAttributeTypeValue(ctx, eta);
+                if (MLIR_GetTypeKind(ctx, ety) == MLIR_TYPE_KIND_LLVM_STRUCT) {
+                    MLIR_ValueHandle i0v = lc_canon(repl, MLIR_GetOpOperand(ctx, def, 1));
+                    MLIR_ValueHandle i1v = lc_canon(repl, MLIR_GetOpOperand(ctx, def, 2));
+                    MLIR_OpHandle d0 = (MLIR_GetValueKind(ctx, i0v) == MLIR_VALUE_OP_RESULT) ? MLIR_GetValueDefiningOp(ctx, i0v) : MLIR_INVALID_HANDLE;
+                    MLIR_OpHandle d1 = (MLIR_GetValueKind(ctx, i1v) == MLIR_VALUE_OP_RESULT) ? MLIR_GetValueDefiningOp(ctx, i1v) : MLIR_INVALID_HANDLE;
+                    if (d0 != MLIR_INVALID_HANDLE && d1 != MLIR_INVALID_HANDLE &&
+                        MLIR_GetOpType(ctx, d0) == OP_TYPE_LLVM_MLIR_CONSTANT &&
+                        MLIR_GetOpType(ctx, d1) == OP_TYPE_LLVM_MLIR_CONSTANT) {
+                        MLIR_AttributeHandle a0 = MLIR_GetOpAttr(ctx, d0, MLIR_KEY_VALUE);
+                        MLIR_AttributeHandle a1 = MLIR_GetOpAttr(ctx, d1, MLIR_KEY_VALUE);
+                        int64_t fld_v = a1 ? MLIR_GetAttributeInteger(ctx, a1) : -1;
+                        if (a0 && a1 && MLIR_GetAttributeInteger(ctx, a0) == 0 && fld_v >= 0 &&
+                            (size_t)fld_v < MLIR_GetTypeLLVMStructNumFields(ctx, ety) &&
+                            (depth == 0 ||
+                             MLIR_GetTypeKind(ctx, MLIR_GetTypeLLVMStructField(ctx, ety, (size_t)fld_v)) == MLIR_TYPE_KIND_LLVM_ARRAY ||
+                             MLIR_GetTypeKind(ctx, MLIR_GetTypeLLVMStructField(ctx, ety, (size_t)fld_v)) == MLIR_TYPE_KIND_LLVM_STRUCT)) {
+                            out->struct_ty = ety;
+                            out->field_idx = (int32_t)fld_v;
+                            has_off = false;
+                            cur = base;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -441,8 +509,12 @@ static void lc_decompose_addr(MLIR_Context *ctx, PMap *repl, PMap *local_allocas
         MLIR_OpHandle bdef = MLIR_GetValueDefiningOp(ctx, cur);
         if (bdef != MLIR_INVALID_HANDLE) {
             MLIR_OpType bt = MLIR_GetOpType(ctx, bdef);
-            if (bt == OP_TYPE_LLVM_MLIR_ADDRESSOF) out->is_global = true;
-            else if (bt == OP_TYPE_LLVM_ALLOCA) {
+            if (bt == OP_TYPE_LLVM_MLIR_ADDRESSOF) {
+                out->is_global = true;
+                if (lc_get_global_name(ctx, bdef, &out->gname) &&
+                    lc_is_noesc_global(noesc, out->gname))
+                    out->is_noesc_global = true;
+            } else if (bt == OP_TYPE_LLVM_ALLOCA) {
                 int64_t v = 0;
                 if (pmap_get(local_allocas, (uintptr_t)cur, &v) && v == 1)
                     out->is_local_alloca = true;
@@ -451,11 +523,65 @@ static void lc_decompose_addr(MLIR_Context *ctx, PMap *repl, PMap *local_allocas
     }
 }
 
-static bool lc_addrs_disjoint(const LcAddr *a, const LcAddr *b) {
+static bool lc_type_contains_struct(MLIR_Context *ctx, MLIR_TypeHandle ty, MLIR_TypeHandle target, int depth) {
+    if (ty == target) return true;
+    if (depth <= 0 || ty == MLIR_INVALID_HANDLE) return false;
+    MLIR_TypeKind k = MLIR_GetTypeKind(ctx, ty);
+    if (k == MLIR_TYPE_KIND_LLVM_ARRAY) {
+        return lc_type_contains_struct(ctx, MLIR_GetTypeElement(ctx, ty), target, depth - 1);
+    }
+    if (k == MLIR_TYPE_KIND_LLVM_STRUCT) {
+        size_t nf = MLIR_GetTypeLLVMStructNumFields(ctx, ty);
+        for (size_t i = 0; i < nf; i++) {
+            if (lc_type_contains_struct(ctx, MLIR_GetTypeLLVMStructField(ctx, ty, i), target, depth - 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool lc_structs_disjoint(MLIR_Context *ctx, MLIR_TypeHandle s1, int32_t f1,
+                                MLIR_TypeHandle s2, int32_t f2) {
+    if (s1 == s2 || s1 == MLIR_INVALID_HANDLE || s2 == MLIR_INVALID_HANDLE) return false;
+    string n1 = MLIR_GetTypeLLVMStructName(ctx, s1);
+    string n2 = MLIR_GetTypeLLVMStructName(ctx, s2);
+    if (n1.size <= 7 || memcmp(n1.str, "struct.", 7) != 0) return false;
+    if (n2.size <= 7 || memcmp(n2.str, "struct.", 7) != 0) return false;
+    size_t nf1 = MLIR_GetTypeLLVMStructNumFields(ctx, s1);
+    size_t nf2 = MLIR_GetTypeLLVMStructNumFields(ctx, s2);
+    if (nf1 < 2 || nf2 < 2) return false;
+    // Reject structs whose first field is a byte array (generic buffer) or nested containment.
+    MLIR_TypeHandle t10 = MLIR_GetTypeLLVMStructField(ctx, s1, 0);
+    MLIR_TypeHandle t20 = MLIR_GetTypeLLVMStructField(ctx, s2, 0);
+    if (MLIR_GetTypeKind(ctx, t10) == MLIR_TYPE_KIND_LLVM_ARRAY ||
+        MLIR_GetTypeKind(ctx, t20) == MLIR_TYPE_KIND_LLVM_ARRAY) return false;
+    if (lc_type_contains_struct(ctx, s1, s2, 3) || lc_type_contains_struct(ctx, s2, s1, 3))
+        return false;
+    // Common-initial-sequence guard (protects C header-cast idioms like Lua GCObject/TValue).
+    size_t min_nf = nf1 < nf2 ? nf1 : nf2;
+    size_t diff_k = 0;
+    while (diff_k < min_nf &&
+           MLIR_GetTypeLLVMStructField(ctx, s1, diff_k) == MLIR_GetTypeLLVMStructField(ctx, s2, diff_k))
+        diff_k++;
+    if ((size_t)f1 < diff_k && (size_t)f2 < diff_k) return false;
+    return true;
+}
+
+static bool lc_addrs_disjoint(MLIR_Context *ctx, const LcAddr *a, const LcAddr *b) {
     if (a->base == MLIR_INVALID_HANDLE || b->base == MLIR_INVALID_HANDLE) return false;
     if (a->base != b->base) {
         if (a->is_local_alloca || b->is_local_alloca) return true;
-        if (a->is_global && b->is_global) return true;
+        if (a->is_global && b->is_global) {
+            if (a->gname.size && b->gname.size &&
+                (a->gname.size != b->gname.size || memcmp(a->gname.str, b->gname.str, a->gname.size) != 0))
+                return true;
+            return false;
+        }
+        if ((a->is_noesc_global && !b->is_global) || (b->is_noesc_global && !a->is_global))
+            return true;
+        if (a->struct_ty != MLIR_INVALID_HANDLE && b->struct_ty != MLIR_INVALID_HANDLE &&
+            a->struct_ty != b->struct_ty && a->field_idx >= 0 && b->field_idx >= 0)
+            return lc_structs_disjoint(ctx, a->struct_ty, a->field_idx, b->struct_ty, b->field_idx);
         return false;
     }
     if (a->struct_ty != MLIR_INVALID_HANDLE && a->struct_ty == b->struct_ty &&
@@ -474,6 +600,7 @@ typedef struct {
     KB     kb;
     PMap   repl;                 // redundant load result -> leader load result
     PMap   local_allocas;        // non-escaping alloca value -> 1
+    const LcNoEscGlobals *noesc; // module-level non-escaped internal globals
     MLIR_OpHandle *erase; size_t n_erase, cap_erase;   // redundant load ops
     uint64_t gen;
     LcAddr stores[32];
@@ -513,14 +640,14 @@ static void lc_process_block(Walk *w, size_t bi) {
             MLIR_ValueHandle lres = MLIR_GetOpResult(c->ctx, op, 0);
             uint32_t lsz = lc_scalar_bytes(c->ctx, MLIR_GetValueType(c->ctx, lres));
             LcAddr laddr;
-            lc_decompose_addr(c->ctx, &w->repl, &w->local_allocas, MLIR_GetOpOperand(c->ctx, op, 0), lsz, &laddr);
+            lc_decompose_addr(c->ctx, &w->repl, &w->local_allocas, w->noesc, MLIR_GetOpOperand(c->ctx, op, 0), lsz, &laddr);
             lc_build_load_key(&w->kb, c->ctx, &w->repl, op);
             int e = lcse_lookup(&w->map, w->kb.p, w->kb.n);
             bool hit = false;
             if (e != -1 && w->map.ents[e].gen == w->gen) {
                 hit = true;
                 for (size_t si = w->map.ents[e].store_idx; si < w->n_stores; si++) {
-                    if (!lc_addrs_disjoint(&laddr, &w->stores[si])) { hit = false; break; }
+                    if (!lc_addrs_disjoint(c->ctx, &laddr, &w->stores[si])) { hit = false; break; }
                 }
             }
             if (hit) {
@@ -536,7 +663,7 @@ static void lc_process_block(Walk *w, size_t bi) {
                 MLIR_ValueHandle sv0 = lc_canon(&w->repl, MLIR_GetOpOperand(c->ctx, op, 0));
                 uint32_t ssz = lc_scalar_bytes(c->ctx, MLIR_GetValueType(c->ctx, sv0));
                 LcAddr saddr;
-                lc_decompose_addr(c->ctx, &w->repl, &w->local_allocas, MLIR_GetOpOperand(c->ctx, op, 1), ssz, &saddr);
+                lc_decompose_addr(c->ctx, &w->repl, &w->local_allocas, w->noesc, MLIR_GetOpOperand(c->ctx, op, 1), ssz, &saddr);
                 // Redundant store elimination: if `addr` is already known to hold `sv0`
                 // (from an earlier load or store with only disjoint intervening stores),
                 // this store is a no-op -> erase it!
@@ -546,7 +673,7 @@ static void lc_process_block(Walk *w, size_t bi) {
                     if (e != -1 && w->map.ents[e].gen == w->gen && w->map.ents[e].val == sv0) {
                         bool same_live = true;
                         for (size_t si = w->map.ents[e].store_idx; si < w->n_stores; si++) {
-                            if (!lc_addrs_disjoint(&saddr, &w->stores[si])) { same_live = false; break; }
+                            if (!lc_addrs_disjoint(c->ctx, &saddr, &w->stores[si])) { same_live = false; break; }
                         }
                         if (same_live) {
                             walk_mark_erase(w, op);
@@ -707,7 +834,7 @@ static void lc_dce(Cfg *c, MLIR_OpHandle *seed_defs, size_t n_seed,
     free(wl); pmap_free(&uses); pmap_free(&dead);
 }
 
-static void lc_run_region(MLIR_Context *ctx, MLIR_RegionHandle region) {
+static void lc_run_region(MLIR_Context *ctx, MLIR_RegionHandle region, const LcNoEscGlobals *noesc) {
     size_t nb = MLIR_GetRegionNumBlocks(ctx, region);
     if (nb == 0) return;
 
@@ -759,7 +886,8 @@ static void lc_run_region(MLIR_Context *ctx, MLIR_RegionHandle region) {
     cfg_join_clob(&c);
 
     Walk w; memset(&w, 0, sizeof(w));
-    w.c = &c; w.gen = 0;
+    w.c = &c;
+    w.noesc = noesc; w.gen = 0;
     w.store_fwd = (getenv("TINYC_NO_STORE_FWD") == NULL);
     w.join_refine = (getenv("TINYC_NO_JOIN_REFINE") == NULL);
     lcse_map_init(&w.map, total_ops);
@@ -853,19 +981,148 @@ static void lc_run_region(MLIR_Context *ctx, MLIR_RegionHandle region) {
     free(c.blk_write); free(c.join_clob);
 }
 
+static bool lc_val_trace_global(MLIR_Context *ctx, MLIR_ValueHandle v, string *out) {
+    for (int d = 0; d < 4; d++) {
+        if (v == MLIR_INVALID_HANDLE || MLIR_GetValueKind(ctx, v) != MLIR_VALUE_OP_RESULT) return false;
+        MLIR_OpHandle def = MLIR_GetValueDefiningOp(ctx, v);
+        if (def == MLIR_INVALID_HANDLE) return false;
+        MLIR_OpType t = MLIR_GetOpType(ctx, def);
+        if (t == OP_TYPE_LLVM_MLIR_ADDRESSOF) return lc_get_global_name(ctx, def, out);
+        if (t == OP_TYPE_LLVM_GEP && MLIR_GetOpNumOperands(ctx, def) >= 1) {
+            v = MLIR_GetOpOperand(ctx, def, 0);
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 void mlir_llvm_load_cse(MLIR_Context *ctx, MLIR_OpHandle module) {
     if (MLIR_GetOpNumRegions(ctx, module) == 0) return;
     MLIR_RegionHandle mr = MLIR_GetOpRegion(ctx, module, 0);
     if (MLIR_GetRegionNumBlocks(ctx, mr) == 0) return;
     MLIR_BlockHandle mb = MLIR_GetRegionBlock(ctx, mr, 0);
     size_t nops = MLIR_GetBlockNumOps(ctx, mb);
+
+    // Collect internal-linkage globals whose address (including GEP derivations)
+    // never escapes to anything other than direct load/store pointer operands.
+    LcNoEscGlobals noesc = {0};
+    string *gnames = (string *)malloc((nops ? nops : 1) * sizeof(string));
+    uint8_t *gesc = (uint8_t *)calloc(nops ? nops : 1, 1);
+    size_t ng = 0;
+    for (size_t i = 0; i < nops; i++) {
+        MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
+        if (MLIR_GetOpType(ctx, op) != OP_TYPE_LLVM_MLIR_GLOBAL) continue;
+        MLIR_AttributeHandle la = MLIR_GetOpAttr(ctx, op, MLIR_KEY_LINKAGE);
+        if (la == MLIR_INVALID_HANDLE) la = MLIR_GetOpAttr(ctx, op, MLIR_KEY_LLVM_LINKAGE);
+        if (la == MLIR_INVALID_HANDLE) continue;
+        string ls = MLIR_GetAttributeAsString(ctx, la);
+        if (ls.size < 23 || memcmp(ls.str, "#llvm.linkage<internal>", 23) != 0) continue;
+        MLIR_AttributeHandle sa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_SYM_NAME);
+        if (sa == MLIR_INVALID_HANDLE) continue;
+        string sn = MLIR_GetAttributeString(ctx, sa);
+        if (sn.size && sn.str[0] == '@') { sn.str++; sn.size--; }
+        if (!sn.size) continue;
+        gnames[ng++] = sn;
+    }
+    if (ng > 0) {
+        size_t hcap = 16;
+        while (hcap < ng * 2) hcap *= 2;
+        size_t *ht = (size_t *)calloc(hcap, sizeof(size_t));
+        size_t hmask = hcap - 1;
+        for (size_t i = 0; i < ng; i++) {
+            uint32_t h = 2166136261u;
+            for (size_t k = 0; k < gnames[i].size; k++) { h ^= (uint8_t)gnames[i].str[k]; h *= 16777619u; }
+            size_t slot = h & hmask;
+            while (ht[slot]) slot = (slot + 1) & hmask;
+            ht[slot] = i + 1;
+        }
+        for (size_t fi = 0; fi < nops; fi++) {
+            MLIR_OpHandle fn = MLIR_GetBlockOp(ctx, mb, fi);
+            MLIR_OpType ft = MLIR_GetOpType(ctx, fn);
+            if ((ft != OP_TYPE_FUNC_FUNC && ft != OP_TYPE_LLVM_FUNC) || MLIR_GetOpNumRegions(ctx, fn) == 0) continue;
+            MLIR_RegionHandle rg = MLIR_GetOpRegion(ctx, fn, 0);
+            size_t nb_f = MLIR_GetRegionNumBlocks(ctx, rg);
+            for (size_t b = 0; b < nb_f; b++) {
+                MLIR_BlockHandle bk = MLIR_GetRegionBlock(ctx, rg, b);
+                size_t no = MLIR_GetBlockNumOps(ctx, bk);
+                for (size_t oi = 0; oi < no; oi++) {
+                    MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, oi);
+                    MLIR_OpType ot = MLIR_GetOpType(ctx, op);
+                    size_t nop = MLIR_GetOpNumOperands(ctx, op);
+                    for (size_t k = 0; k < nop; k++) {
+                        if ((ot == OP_TYPE_LLVM_LOAD && k == 0) ||
+                            (ot == OP_TYPE_LLVM_STORE && k == 1) ||
+                            (ot == OP_TYPE_LLVM_GEP && k == 0))
+                            continue;
+                        string gn;
+                        if (lc_val_trace_global(ctx, MLIR_GetOpOperand(ctx, op, k), &gn)) {
+                            uint32_t h = 2166136261u;
+                            for (size_t c = 0; c < gn.size; c++) { h ^= (uint8_t)gn.str[c]; h *= 16777619u; }
+                            size_t slot = h & hmask;
+                            while (ht[slot]) {
+                                size_t gi = ht[slot] - 1;
+                                if (gnames[gi].size == gn.size && memcmp(gnames[gi].str, gn.str, gn.size) == 0) {
+                                    gesc[gi] = 1; break;
+                                }
+                                slot = (slot + 1) & hmask;
+                            }
+                        }
+                    }
+                    if (oi + 1 == no) {
+                        size_t ns = MLIR_GetOpNumSuccessors(ctx, op);
+                        for (size_t s = 0; s < ns; s++) {
+                            size_t nso = MLIR_GetOpNumSuccessorOperands(ctx, op, s);
+                            for (size_t k = 0; k < nso; k++) {
+                                string gn;
+                                if (lc_val_trace_global(ctx, MLIR_GetOpSuccessorOperand(ctx, op, s, k), &gn)) {
+                                    uint32_t h = 2166136261u;
+                                    for (size_t c = 0; c < gn.size; c++) { h ^= (uint8_t)gn.str[c]; h *= 16777619u; }
+                                    size_t slot = h & hmask;
+                                    while (ht[slot]) {
+                                        size_t gi = ht[slot] - 1;
+                                        if (gnames[gi].size == gn.size && memcmp(gnames[gi].str, gn.str, gn.size) == 0) {
+                                            gesc[gi] = 1; break;
+                                        }
+                                        slot = (slot + 1) & hmask;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        size_t nne = 0;
+        for (size_t i = 0; i < ng; i++) if (!gesc[i]) gnames[nne++] = gnames[i];
+        free(ht);
+        if (nne > 0) {
+            size_t ncap = 16;
+            while (ncap < nne * 2) ncap *= 2;
+            noesc.names = gnames;
+            noesc.n = nne;
+            noesc.ht = (size_t *)calloc(ncap, sizeof(size_t));
+            noesc.hmask = ncap - 1;
+            for (size_t i = 0; i < nne; i++) {
+                uint32_t h = 2166136261u;
+                for (size_t k = 0; k < gnames[i].size; k++) { h ^= (uint8_t)gnames[i].str[k]; h *= 16777619u; }
+                size_t slot = h & noesc.hmask;
+                while (noesc.ht[slot]) slot = (slot + 1) & noesc.hmask;
+                noesc.ht[slot] = i + 1;
+            }
+        }
+    }
+
     for (size_t i = 0; i < nops; i++) {
         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
         MLIR_OpType ft = MLIR_GetOpType(ctx, op);
         if (ft != OP_TYPE_FUNC_FUNC && ft != OP_TYPE_LLVM_FUNC) continue;
         if (MLIR_GetOpNumRegions(ctx, op) == 0) continue;
-        lc_run_region(ctx, MLIR_GetOpRegion(ctx, op, 0));
+        lc_run_region(ctx, MLIR_GetOpRegion(ctx, op, 0), noesc.n ? &noesc : NULL);
     }
+    free(noesc.ht);
+    free(gesc);
+    free(gnames);
 }
 
 static bool mlir_pass_load_cse_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void *state) {
@@ -873,7 +1130,7 @@ static bool mlir_pass_load_cse_run(MLIR_PassContext *pc, MLIR_OpHandle fn, void 
     MLIR_OpType ft = MLIR_GetOpType(pc->ctx, fn);
     if (ft != OP_TYPE_FUNC_FUNC && ft != OP_TYPE_LLVM_FUNC) return true;
     if (MLIR_GetOpNumRegions(pc->ctx, fn) == 0) return true;
-    lc_run_region(pc->ctx, MLIR_GetOpRegion(pc->ctx, fn, 0));
+    lc_run_region(pc->ctx, MLIR_GetOpRegion(pc->ctx, fn, 0), NULL);
     return true;
 }
 
