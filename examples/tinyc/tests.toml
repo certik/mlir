@@ -1931,3 +1931,13 @@ targets = ["macho"]
 macho_backends = ["llvm"]
 tinyc_flags = ["-O2"]
 expected_stdout = "gep=106\nubfx=19310 59301\nmadd=121000000729\nleaf=100 0\njtab=43681322\n"
+
+[[test]]
+name = "aarch64_o2_threaded_jtab_select"
+# Exercise AArch64 -O2 x28 pool freeing, MOVN, mul/-sub neg, ldrsb/ldrsh,
+# direct icmp->select fusion, chained constant GEP addrfuse, nonneg32 sxtw
+# elision, 6-case jump tables, and threaded jump-table dispatch.
+targets = ["macho"]
+macho_backends = ["llvm"]
+tinyc_flags = ["-O2"]
+expected_stdout = "neg=690\nsel=1110 10 173\nvm=164\n"
