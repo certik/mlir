@@ -2991,13 +2991,10 @@ static void liftWasmImportExportAttrsToPassthrough(mlir::ModuleOp module) {
         if (auto a = fn->getAttrOfType<StringAttr>("wasm.export_name"))
             kvs.push_back({"wasm-export-name", a.getValue()});
         if (kvs.empty()) return;
+        // Skip if emit.c already attached the passthrough entries directly.
+        if (fn.getPassthroughAttr()) return;
         auto &mctx = *module.getContext();
         llvm::SmallVector<Attribute, 4> elements;
-        // Preserve any existing passthrough entries (the pass pipeline
-        // does not currently add any, but be defensive).
-        if (auto existing = fn.getPassthroughAttr()) {
-            for (Attribute e : existing) elements.push_back(e);
-        }
         for (const KV &kv : kvs) {
             Attribute pair_elts[2] = {
                 StringAttr::get(&mctx, kv.key),
@@ -3025,54 +3022,55 @@ extern "C" bool MLIR_LowerToLLVMDialectUpstream(MLIR_Context *ctx,
     // cascades over scalar code (LLVM 19 bug). Skipping the pass when
     // there is no vector op to lower avoids the miscompile entirely.
     bool has_vector_op = false;
+    bool has_non_llvm_op = false;
     module.walk([&](mlir::Operation *o) {
-        if (o->getDialect() && o->getDialect()->getNamespace() == "vector") {
-            has_vector_op = true;
-            return mlir::WalkResult::interrupt();
+        if (o == module.getOperation()) return mlir::WalkResult::advance();
+        if (auto *d = o->getDialect()) {
+            llvm::StringRef ns = d->getNamespace();
+            if (ns == "vector") {
+                has_vector_op = true;
+                has_non_llvm_op = true;
+            } else if (ns != "llvm" && ns != "builtin") {
+                has_non_llvm_op = true;
+            }
         }
         return mlir::WalkResult::advance();
     });
-    // Drop unreachable blocks before lowering. The conversion driver used
-    // by createConvertVectorToLLVMPass performs this DCE as a side effect;
-    // when we skip that pass, convert-cf-to-llvm leaves unreachable
-    // `cf.br`s behind which then fail LLVM-IR translation.
+    // Drop unreachable blocks before lowering / LLVM IR translation.
     {
         mlir::IRRewriter rewriter(&mctx);
         (void)mlir::eraseUnreachableBlocks(rewriter, module->getRegions());
     }
-    // Lift any CFG (cf.cond_br/cf.br) inside structured ops (scf.if/scf.for/
-    // scf.while) up to nested SCF form first. tinyc's `&&` / `||` lowering
-    // builds an `scf.if` whose then/else regions evaluate the rhs, and if
-    // that rhs itself emits CFG (e.g. a nested ternary), the result is a
-    // multi-block `scf.if` region — which violates `scf.if`'s SizedRegion<1>
-    // invariant and trips `createConvertSCFToCFPass` later in the pipeline.
-    // Running the lift first rewrites the multi-block region into a nested
-    // single-block `scf.if`, restoring `scf.if`'s invariant.
-    liftLLVMFuncCFGToSCF(module);
     // Rewrite tinyc's unregistered wasm memory intrinsics (used by the
     // upstream wasm flow, which goes through this same upstream-llvm
     // pipeline before handing off to LLVM's wasm target). Cheap walk on
     // non-wasm builds since no such ops are present.
     rewriteWasmMemoryIntrinsicsForUpstream(module);
-    mlir::PassManager pm(&mctx);
-    pm.addPass(mlir::createLiftControlFlowToSCFPass());
-    pm.addPass(mlir::createConvertSCFToCFPass());
-    if (has_vector_op) {
-        pm.addPass(mlir::createConvertVectorToLLVMPass());
-    }
-    pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
-    pm.addPass(mlir::createConvertControlFlowToLLVMPass());
-    pm.addPass(mlir::createArithToLLVMConversionPass());
-    pm.addPass(mlir::createConvertFuncToLLVMPass());
-    // The lift-to-SCF pass above can introduce `ub.poison` values for
-    // SSA edges it cannot prove a concrete value for; convert them to
-    // `llvm.poison` so LLVM-IR translation accepts the module.
-    pm.addPass(mlir::createUBToLLVMConversionPass());
-    pm.addPass(mlir::createReconcileUnrealizedCastsPass());
-    if (mlir::failed(pm.run(module))) {
-        MLIR_EmitDiagnostic(ctx, MLIR_DIAG_ERROR, MLIR_INVALID_HANDLE,
-                     "MLIR_LowerToLLVMDialectUpstream: pass pipeline failed");
-        return false;
+    if (has_non_llvm_op) {
+        // Lift any CFG (cf.cond_br/cf.br) inside structured ops (scf.if/scf.for/
+        // scf.while) up to nested SCF form first so ConvertSCFToCF sees single-
+        // block scf regions.
+        liftLLVMFuncCFGToSCF(module);
+        mlir::PassManager pm(&mctx);
+        pm.addPass(mlir::createLiftControlFlowToSCFPass());
+        pm.addPass(mlir::createConvertSCFToCFPass());
+        if (has_vector_op) {
+            pm.addPass(mlir::createConvertVectorToLLVMPass());
+        }
+        pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
+        pm.addPass(mlir::createConvertControlFlowToLLVMPass());
+        pm.addPass(mlir::createArithToLLVMConversionPass());
+        pm.addPass(mlir::createConvertFuncToLLVMPass());
+        // The lift-to-SCF pass above can introduce `ub.poison` values for
+        // SSA edges it cannot prove a concrete value for; convert them to
+        // `llvm.poison` so LLVM-IR translation accepts the module.
+        pm.addPass(mlir::createUBToLLVMConversionPass());
+        pm.addPass(mlir::createReconcileUnrealizedCastsPass());
+        if (mlir::failed(pm.run(module))) {
+            MLIR_EmitDiagnostic(ctx, MLIR_DIAG_ERROR, MLIR_INVALID_HANDLE,
+                         "MLIR_LowerToLLVMDialectUpstream: pass pipeline failed");
+            return false;
+        }
     }
     liftWasmImportExportAttrsToPassthrough(module);
     return true;
