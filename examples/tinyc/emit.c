@@ -4896,8 +4896,17 @@ static EVal emit_expr(E *e, Scope *sc, Expr *ex) {
                 bool a_known = a.ptr_elem != MLIR_INVALID_HANDLE || a.sdef;
                 int64_t es = a_known ? ptr_elem_size(e, a.ptr_elem, a.sdef)
                                      : ptr_elem_size(e, b.ptr_elem, b.sdef);
-                MLIR_ValueHandle szc = emit_const_i64(e, es);
-                MLIR_ValueHandle q = emit_binop(e, OP_TYPE_LLVM_SDIV, e->i64, diff, szc);
+                MLIR_ValueHandle q;
+                if (es == 1) {
+                    q = diff;
+                } else if (es > 1 && (es & (es - 1)) == 0) {
+                    int64_t sh = 0;
+                    for (int64_t t = es; t > 1; t >>= 1) sh++;
+                    q = emit_binop(e, OP_TYPE_LLVM_ASHR, e->i64, diff, emit_const_i64(e, sh));
+                } else {
+                    MLIR_ValueHandle szc = emit_const_i64(e, es);
+                    q = emit_binop(e, OP_TYPE_LLVM_SDIV, e->i64, diff, szc);
+                }
                 // The result is a ptrdiff_t (`long`): i64, or i32 on wasm32.
                 r.is_i64 = !e->target_wasm32;
                 r.val = r.is_i64 ? q : emit_trunci_i64_to_i32(e, q);

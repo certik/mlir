@@ -319,6 +319,38 @@ static uint32_t arm64_ldr_x_post(uint8_t rt, uint8_t rn, int32_t off) {
     return 0xF8400400u | (imm9 << 12)
          | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
 }
+// ldr Wt, [Xn], #off   post-index.
+static uint32_t arm64_ldr_w_post(uint8_t rt, uint8_t rn, int32_t off) {
+    uint32_t imm9 = (uint32_t)off & 0x1ffu;
+    return 0xB8400400u | (imm9 << 12)
+         | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
+}
+// ldrb Wt, [Xn], #off  post-index.
+static uint32_t arm64_ldrb_post(uint8_t rt, uint8_t rn, int32_t off) {
+    uint32_t imm9 = (uint32_t)off & 0x1ffu;
+    return 0x38400400u | (imm9 << 12)
+         | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
+}
+// str Xt, [Xn], #off   post-index.
+static uint32_t arm64_str_x_post(uint8_t rt, uint8_t rn, int32_t off) {
+    uint32_t imm9 = (uint32_t)off & 0x1ffu;
+    return 0xF8000400u | (imm9 << 12)
+         | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
+}
+// strb Wt, [Xn], #off  post-index.
+static uint32_t arm64_strb_post(uint8_t rt, uint8_t rn, int32_t off) {
+    uint32_t imm9 = (uint32_t)off & 0x1ffu;
+    return 0x38000400u | (imm9 << 12)
+         | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rt & 31u);
+}
+// rev Xd, Xn (64-bit byte-reverse).
+static uint32_t arm64_rev_x(uint8_t rd, uint8_t rn) {
+    return 0xDAC00C00u | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rd & 31u);
+}
+// rev Wd, Wn (32-bit byte-reverse).
+static uint32_t arm64_rev_w(uint8_t rd, uint8_t rn) {
+    return 0x5AC00800u | ((uint32_t)(rn & 31u) << 5) | (uint32_t)(rd & 31u);
+}
 // MUL Wd, Wn, Wm == MADD Wd, Wn, Wm, WZR
 //   W base: 0x1B007C00, X base: 0x9B007C00
 static uint32_t arm64_mul(uint8_t rd, uint8_t rn, uint8_t rm, bool sf) {
@@ -683,8 +715,9 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
             }
             case OP_TYPE_AARCH64_BL: {
                 string callee = attr_s(ctx, op, MLIR_KEY_CALLEE);
+                bool is_tail = attr_b(ctx, op, MLIR_KEY_SF);
                 uint32_t off = (uint32_t)out->code.len;
-                emit_word(&out->code, arm64_bl(0));
+                emit_word(&out->code, is_tail ? arm64_b(0) : arm64_bl(0));
                 ef_add_reloc(out, callee, off);
                 break;
             }
@@ -758,15 +791,20 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t rd = (uint8_t)attr_i(ctx, op, MLIR_KEY_RD);
                 uint8_t rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint8_t rm = (uint8_t)attr_i(ctx, op, MLIR_KEY_RM);
+                uint8_t lsl = (uint8_t)attr_i(ctx, op, MLIR_KEY_LSL);
                 bool    sf = attr_b(ctx, op, MLIR_KEY_SF);
-                emit_word(&out->code, arm64_sub_reg(rd, rn, rm, sf));
+                emit_word(&out->code,
+                          arm64_sub_reg(rd, rn, rm, sf) | ((uint32_t)(lsl & 0x3f) << 10));
                 break;
             }
             case OP_TYPE_AARCH64_LDR_W: {
                 uint8_t  rt = (uint8_t)attr_i(ctx, op, MLIR_KEY_RT);
                 uint8_t  rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint16_t of = (uint16_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
-                emit_word(&out->code, arm64_ldr_w_uoff(rt, rn, of));
+                bool post = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                emit_word(&out->code, post ? arm64_ldr_w_post(rt, rn, (int32_t)(int16_t)of)
+                                           : arm64_ldr_w_uoff(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_STR_W: {
@@ -780,21 +818,30 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t  rt = (uint8_t)attr_i(ctx, op, MLIR_KEY_RT);
                 uint8_t  rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint16_t of = (uint16_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
-                emit_word(&out->code, arm64_ldr_x_uoff(rt, rn, of));
+                bool post = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                emit_word(&out->code, post ? arm64_ldr_x_post(rt, rn, (int32_t)(int16_t)of)
+                                           : arm64_ldr_x_uoff(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_STR_X: {
                 uint8_t  rt = (uint8_t)attr_i(ctx, op, MLIR_KEY_RT);
                 uint8_t  rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint16_t of = (uint16_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
-                emit_word(&out->code, arm64_str_x_uoff(rt, rn, of));
+                bool post = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                emit_word(&out->code, post ? arm64_str_x_post(rt, rn, (int32_t)(int16_t)of)
+                                           : arm64_str_x_uoff(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_STRB_IMM: {
                 uint8_t  rt = (uint8_t)attr_i(ctx, op, MLIR_KEY_RT);
                 uint8_t  rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint16_t of = (uint16_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
-                emit_word(&out->code, arm64_strb_imm(rt, rn, of));
+                bool post = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                emit_word(&out->code, post ? arm64_strb_post(rt, rn, (int32_t)(int16_t)of)
+                                           : arm64_strb_imm(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_LDRB_IMM: {
@@ -804,8 +851,9 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 bool sext = MLIR_OpHasInlineI64(ctx, op) &&
                     ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
                 bool sf = attr_b(ctx, op, MLIR_KEY_SF);
-                emit_word(&out->code, sext ? arm64_ldrsb_imm(rt, rn, of, sf)
-                                           : arm64_ldrb_imm(rt, rn, of));
+                if (sext)      emit_word(&out->code, arm64_ldrsb_imm(rt, rn, of, sf));
+                else if (sf)   emit_word(&out->code, arm64_ldrb_post(rt, rn, (int32_t)(int16_t)of));
+                else           emit_word(&out->code, arm64_ldrb_imm(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_STRH_IMM: {
@@ -1096,7 +1144,12 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
             case OP_TYPE_AARCH64_UXTW: {
                 uint8_t rd = (uint8_t)attr_i(ctx, op, MLIR_KEY_RD);
                 uint8_t rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
-                emit_word(&out->code, arm64_uxtw(rd, rn));
+                bool    sf = attr_b(ctx, op, MLIR_KEY_SF);
+                bool    fl = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                if (sf)      emit_word(&out->code, arm64_rev_x(rd, rn));
+                else if (fl) emit_word(&out->code, arm64_rev_w(rd, rn));
+                else         emit_word(&out->code, arm64_uxtw(rd, rn));
                 break;
             }
             case OP_TYPE_AARCH64_ADRP_DATA: {

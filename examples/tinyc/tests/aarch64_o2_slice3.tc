@@ -1,0 +1,127 @@
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* 1. Inline memcpy / memset / memcmp / strcmp / strlen across all size classes. */
+static int test_mem_ops(void) {
+    unsigned char a[128], b[128];
+    int ok = 1;
+    /* Constant sizes <= 64 and dynamic sizes 0..97. */
+    memset(a, 0, 64);
+    for (int i = 0; i < 64; i++) if (a[i] != 0) ok = 0;
+
+    for (int i = 0; i < 128; i++) a[i] = (unsigned char)(i * 7 + 3);
+    memset(b, 0, 64);
+    memcpy(b, a, 37);
+    if (memcmp(a, b, 37) != 0) ok = 0;
+
+    for (int n = 0; n <= 97; n++) {
+        for (int i = 0; i < 128; i++) b[i] = 0xAA;
+        memcpy(b, a, (size_t)n);
+        if (memcmp(a, b, (size_t)n) != 0) ok = 0;
+        if (b[n] != 0xAA) ok = 0;
+        if (n > 0) {
+            /* Mismatch at first, middle, and last byte (including 0x80 vs 0x7f). */
+            int pos[3] = { 0, n / 2, n - 1 };
+            for (int p = 0; p < 3; p++) {
+                int idx = pos[p];
+                unsigned char orig = b[idx];
+                b[idx] = 0x80;
+                a[idx] = 0x7f;
+                int c1 = memcmp(a, b, (size_t)n);
+                int c2 = memcmp(b, a, (size_t)n);
+                if (!(c1 < 0 && c2 > 0)) ok = 0;
+                a[idx] = orig;
+                b[idx] = orig;
+            }
+        }
+    }
+    if (strcmp("alpha", "alpha") != 0) ok = 0;
+    if (!(strcmp("alpha", "alphb") < 0)) ok = 0;
+    if (!(strcmp("alphb", "alpha") > 0)) ok = 0;
+    if (!(strcmp("\x80", "\x7f") > 0)) ok = 0;
+    if (strlen("") != 0 || strlen("a") != 1 || strlen("hello world!") != 12) ok = 0;
+    return ok;
+}
+
+/* 2. Sibling tail calls (direct return and br ^retblk(%r)). */
+static int tc_leaf(int a, int b, int c) { return a * 3 + b * 5 - c; }
+static int tc_direct(int x, int y) {
+    if (x > 0) return tc_leaf(x, y, 7);
+    return tc_leaf(-x, y + 1, 2);
+}
+
+/* 3. Power-of-2 signed division + exact pointer subtraction. */
+static int test_div_ptrdiff(void) {
+    int64_t vals[6] = { 0, 1, -1, 17, -17, -1024 };
+    int64_t sum = 0;
+    for (int i = 0; i < 6; i++) {
+        sum += vals[i] / 2;
+        sum += vals[i] / 8;
+        sum += vals[i] / 16;
+    }
+    int64_t arr[32];
+    int64_t *p0 = &arr[3];
+    int64_t *p1 = &arr[27];
+    char buf[32];
+    int64_t d1 = p1 - p0;
+    int64_t d2 = p0 - p1;
+    int64_t d3 = (&buf[19]) - (&buf[4]);
+    return (int)(sum + d1 * 10 + d2 + d3);
+}
+
+/* 4. Multi-hop inverted-guard threaded jump table + mask-bounded jtab + x27/call-save pressure. */
+static int cold_helper(int x) { return x ^ 0x5a; }
+static int run_dfa(const unsigned char *s) {
+    int st = 0, acc = 0, k1 = 3, k2 = 5, k3 = 7, k4 = 11, k5 = 13, k6 = 17, k7 = 19, k8 = 23, k9 = 29;
+    while (*s && *s != ',') {
+        unsigned char c = *s++;
+        switch (st & 7) {
+        case 0: acc += c + k1; st = (c & 7); break;
+        case 1: acc += c * 2 + k2; st = ((c + 1) & 7); break;
+        case 2: acc -= c - k3; st = ((c + 2) & 7); break;
+        case 3: acc ^= (int)c + k4; st = ((c + 3) & 7); break;
+        case 4: acc += (c >> 1) + k5; st = ((c + 4) & 7); break;
+        case 5: acc += (c & 15) + k6; st = ((c + 5) & 7); break;
+        case 6: acc += cold_helper(c) + k7; st = ((c + 6) & 7); break;
+        default: acc += k8 + k9; st = 0; break;
+        }
+    }
+    return acc + k1 + k2 + k3 + k4 + k5 + k6 + k7 + k8 + k9;
+}
+
+/* 5. Alloca remat + variadic call passing alloca pointer + fcmp branch fusion. */
+static int sum_va_ptrs(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        int *p = va_arg(ap, int *);
+        s += *p;
+    }
+    va_end(ap);
+    return s;
+}
+
+static int test_va_and_fcmp(double a, double b) {
+    int x = 11, y = 22, z = 33;
+    int s = sum_va_ptrs(3, &x, &y, &z);
+    int f = 0;
+    if (a < b) f += 1;
+    if (a <= b) f += 2;
+    if (a > b) f += 4;
+    if (a == b) f += 8;
+    if (a != b) f += 16;
+    return s * 100 + f;
+}
+
+int main(void) {
+    int m = test_mem_ops();
+    int tc = tc_direct(5, 4) + tc_direct(-3, 2);
+    int dp = test_div_ptrdiff();
+    int dfa = run_dfa((const unsigned char *)"0123456789abcdef,ignored");
+    int vf = test_va_and_fcmp(1.5, 2.5) + test_va_and_fcmp(3.0, 3.0);
+    printf("mem=%d tc=%d dp=%d dfa=%d vf=%d\n", m, tc, dp, dfa, vf);
+    return 0;
+}
