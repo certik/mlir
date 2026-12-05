@@ -334,11 +334,16 @@ static uint32_t arm64_sbfm(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms, b
     return base | ((uint32_t)(immr & 0x3f) << 16) | ((uint32_t)(imms & 0x3f) << 10)
                 | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rd & 0x1f);
 }
-// MSUB Wd, Wn, Wm, Wa  (Wd = Wa - Wn*Wm). Used to compute remainder
-// after a div: rem = a - (a/b)*b = msub(a/b, b, a).
-//   W base: 0x1B008000, X base: 0x9B008000  (Ra at bits[14:10])
+// MSUB Wd, Wn, Wm, Wa  (Wd = Wa - Wn*Wm) / MADD Wd, Wn, Wm, Wa (Wd = Wa + Wn*Wm).
+//   MSUB W base: 0x1B008000, X base: 0x9B008000  (Ra at bits[14:10])
+//   MADD W base: 0x1B000000, X base: 0x9B000000
 static uint32_t arm64_msub(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, bool sf) {
     uint32_t base = sf ? 0x9b008000u : 0x1b008000u;
+    return base | ((uint32_t)(rm & 0x1f) << 16) | ((uint32_t)(ra & 0x1f) << 10)
+                | ((uint32_t)(rn & 0x1f) << 5)  | (uint32_t)(rd & 0x1f);
+}
+static uint32_t arm64_madd(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, bool sf) {
+    uint32_t base = sf ? 0x9b000000u : 0x1b000000u;
     return base | ((uint32_t)(rm & 0x1f) << 16) | ((uint32_t)(ra & 0x1f) << 10)
                 | ((uint32_t)(rn & 0x1f) << 5)  | (uint32_t)(rd & 0x1f);
 }
@@ -919,7 +924,10 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t rm = (uint8_t)attr_i(ctx, op, MLIR_KEY_RM);
                 uint8_t ra = (uint8_t)attr_i(ctx, op, MLIR_KEY_RA);
                 bool    sf = attr_b(ctx, op, MLIR_KEY_SF);
-                emit_word(&out->code, arm64_msub(rd, rn, rm, ra, sf));
+                bool is_madd = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                emit_word(&out->code, is_madd ? arm64_madd(rd, rn, rm, ra, sf)
+                                              : arm64_msub(rd, rn, rm, ra, sf));
                 break;
             }
             case OP_TYPE_AARCH64_AND_REG: {
@@ -1016,7 +1024,11 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t sh = (uint8_t)attr_i(ctx, op, MLIR_KEY_SHIFT);
                 bool    sf = attr_b(ctx, op, MLIR_KEY_SF);
                 uint8_t ds = sf ? 64 : 32;
-                emit_word(&out->code, arm64_ubfm(rd, rn, sh, (uint8_t)(ds - 1), sf));
+                uint32_t w = MLIR_OpHasInlineI64(ctx, op)
+                    ? (uint32_t)((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 32) : 0u;
+                uint8_t imms = (w > 0 && sh + w <= ds) ? (uint8_t)(sh + w - 1u)
+                                                       : (uint8_t)(ds - 1u);
+                emit_word(&out->code, arm64_ubfm(rd, rn, sh, imms, sf));
                 break;
             }
             case OP_TYPE_AARCH64_ASR_IMM: {

@@ -1921,3 +1921,13 @@ targets = ["macho"]
 macho_backends = ["llvm"]
 tinyc_flags = ["-O2"]
 expected_stdout = "crc=34033\nw=1 0 1\ncset=30 11 40 20 1 20 50 50\nandlive=42 20 71\ncond=1 0 1 0\n"
+
+[[test]]
+name = "aarch64_o2_gep_jtab_peephole"
+# Exercise AArch64 -O2 zero-offset GEP elimination, direct-target GEP, ubfx,
+# madd, zero-frame leaf functions, NULL cbz/cbnz, rotated loops, and jump
+# tables with successor operands on case targets.
+targets = ["macho"]
+macho_backends = ["llvm"]
+tinyc_flags = ["-O2"]
+expected_stdout = "gep=106\nubfx=19310 59301\nmadd=121000000729\nleaf=100 0\njtab=43681322\n"
