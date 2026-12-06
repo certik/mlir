@@ -1979,3 +1979,16 @@ targets = ["macho"]
 macho_backends = ["llvm"]
 tinyc_flags = ["-O2"]
 expected_stdout = "f0=61 f25=75025 l1=4112 a1=430\n"
+
+[[test]]
+name = "aarch64_o2_sqlite_speed"
+# Exercise AArch64 -O2 SQLite-focused optimizations: cold-call struct-field
+# unswitching in indirect-call specialization, dead-branch alloca store
+# elimination, dead non-volatile load DCE (preserving volatile), cold-split
+# entry alloca init & call_guards tie-breaking + cold-wrapper inlining,
+# iv_widen peel-to-do-while, multi-use same-block base GEP addrfuse (tag 3/4),
+# cond_br/select jump threading, and if-convert range Form B block-local consts.
+targets = ["macho"]
+macho_backends = ["llvm"]
+tinyc_flags = ["-O2"]
+expected_stdout = "unsw=72,0,637,4 sp=500,500,512,687,-1,11 iv=40 af=1530 rg=238 dl=15\n"

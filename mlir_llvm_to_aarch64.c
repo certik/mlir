@@ -1874,21 +1874,36 @@ static bool addrfuse_match(MLIR_Context *ctx, MLIR_ValueHandle ptr, unsigned sz,
             byte_const += cst * (int64_t)stride;
         }
     }
-    // Walk through single-use pure-constant base GEPs (e.g. `&ci->u.l.trap`,
-    // `&ra[2].tt_`) when the combined offset still fits the addressing mode.
+    // Walk through pure-constant base GEPs (e.g. `&ci->u.l.trap`, `&ra[2].tt_`,
+    // or a same-block multi-use struct payload GEP `p1 + 16`) when the combined
+    // offset still fits the addressing mode.
     if (n_dyn == 0 && (chain_uc != NULL || chain_af != NULL)) {
         int nch = 0;
+        MLIR_BlockHandle gop_blk = MLIR_GetOpParentBlock(ctx, gop);
         while (nch < 4) {
             MLIR_ValueHandle ob = MLIR_INVALID_HANDLE;
             int64_t ooff = 0;
+            bool stop_after = false;
             if (chain_uc) {
                 int32_t uc1 = 0;
-                if (!sm_get(chain_uc, *base, &uc1) || uc1 != 1) break;
+                if (!sm_get(chain_uc, *base, &uc1) || uc1 < 1) break;
+                if (!gep_pure_const_off(ctx, *base, &ob, &ooff)) break;
+                if (uc1 > 1) {
+                    MLIR_OpHandle bop = MLIR_GetValueDefiningOp(ctx, *base);
+                    if (!bop || MLIR_GetOpParentBlock(ctx, bop) != gop_blk) break;
+                    if (ooff < 0 || (ooff % 8) != 0 || (uint64_t)ooff / 8u > 4095u) break;
+                    stop_after = true;
+                }
             } else {
                 int32_t tg = 0;
-                if (!sm_get(chain_af, *base, &tg) || tg != 2) break;
+                if (!sm_get(chain_af, *base, &tg) || (tg != 2 && tg != 3 && tg != 4)) break;
+                if (tg == 3 || tg == 4) {
+                    MLIR_OpHandle bop = MLIR_GetValueDefiningOp(ctx, *base);
+                    if (!bop || MLIR_GetOpParentBlock(ctx, bop) != gop_blk) break;
+                    stop_after = true;
+                }
+                if (!gep_pure_const_off(ctx, *base, &ob, &ooff)) break;
             }
-            if (!gep_pure_const_off(ctx, *base, &ob, &ooff)) break;
             int64_t comb = byte_const + ooff;
             if (comb < 0 || (comb % (int64_t)sz) != 0 || (uint64_t)comb / sz > 4095u)
                 break;
@@ -1896,6 +1911,7 @@ static bool addrfuse_match(MLIR_Context *ctx, MLIR_ValueHandle ptr, unsigned sz,
             nch++;
             *base = ob;
             byte_const = comb;
+            if (stop_after) break;
         }
         if (n_chained_out) *n_chained_out = nch;
     }
@@ -1947,13 +1963,13 @@ static bool emit_addrfuse_access(LowerCtx *L, MLIR_BlockHandle blk,
                                  MLIR_ValueHandle res, unsigned sz, bool store) {
     if (!L->addrfuse) return false;
     int32_t tag;
-    if (!sm_get(L->addrfuse, ptr, &tag)) return false;
+    if (!sm_get(L->addrfuse, ptr, &tag) || (tag != 1 && tag != 3)) return false;
     MLIR_Context *ctx = L->ctx;
     MLIR_ValueHandle base, idx;
     int64_t imm;
     unsigned shift;
     bool sxtw;
-    if (!addrfuse_match(ctx, ptr, sz, NULL, L->addrfuse, &base, &idx, &imm, &shift, &sxtw, NULL, NULL)) {
+    if (!addrfuse_match(ctx, ptr, sz, NULL, tag == 3 ? NULL : L->addrfuse, &base, &idx, &imm, &shift, &sxtw, NULL, NULL)) {
         fprintf(stderr, "llvm->aarch64: addrfuse decode failed in '%.*s'\n",
                 (int)L->sym.size, L->sym.str);
         L->ok = false;
@@ -4785,11 +4801,11 @@ bool a64_addrfuse_uses(MLIR_Context *ctx, MLIR_OpHandle op, SlotMap *addrfuse,
     }
     if (P == MLIR_INVALID_HANDLE) return false;
     int32_t tag;
-    if (!sm_get(addrfuse, P, &tag) || tag != 1) return false;
+    if (!sm_get(addrfuse, P, &tag) || (tag != 1 && tag != 3)) return false;
     int64_t imm;
     unsigned shift;
     bool sxtw;
-    return addrfuse_match(ctx, P, sz, NULL, addrfuse, base, idx, &imm, &shift, &sxtw, NULL, NULL);
+    return addrfuse_match(ctx, P, sz, NULL, tag == 3 ? NULL : addrfuse, base, idx, &imm, &shift, &sxtw, NULL, NULL);
 }
 
 
@@ -9929,9 +9945,9 @@ static void layout_a64_blocks(MLIR_Context *ctx, MLIR_RegionHandle reg, string f
         }
         free(q); free(hot_reach);
     }
-    // Multi-hop (up to 3) preheader detection for small functions: blocks entering a short
-    // inner loop (including peeled iteration-0 check/body preheaders), preferring shorter
-    // distance to the loop so fast paths fall straight through into the loop.
+    // Multi-hop (up to 5) preheader detection for small functions: blocks entering a short
+    // inner loop (including peeled iteration-0 check/body/do-while preheaders), preferring
+    // shorter distance to the loop so fast paths fall straight through into the loop.
     if (nb <= 256) {
         for (size_t b = 1; b < nb; b++) {
             if (cold[b] || is_self_loop[b]) continue;
@@ -9953,7 +9969,7 @@ static void layout_a64_blocks(MLIR_Context *ctx, MLIR_RegionHandle reg, string f
                 }
             }
         }
-        for (uint8_t dist = 2; dist <= 3; dist++) {
+        for (uint8_t dist = 2; dist <= 5; dist++) {
             for (size_t b = 1; b < nb; b++) {
                 if (cold[b] || is_self_loop[b] || leads_to_loop[b]) continue;
                 size_t no = MLIR_GetBlockNumOps(ctx, blks[b]);
@@ -10467,6 +10483,85 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
     bool do_addrfuse = do_fuse && !getenv("TINYC_NO_ADDRFUSE");
     if (do_addrfuse) {
         int nfold = 0;
+        // Multi-use pure-constant-offset GEP fusion (runs before single-use chaining so
+        // `tag = 3` is recorded prior to `tag = 4` since `sm_put` is insert-only):
+        // - If ALL uses are compatible loads/stores (`okc == c`), fold into every
+        //   access and drop the GEP (`tag = 1, skip = 1`).
+        // - If SOME uses are same-block loads/stores (`0 < okc < c`) and the GEP is
+        //   an 8-byte-aligned positive offset (`ooff % 8 == 0`), keep the GEP for its
+        //   non-memory uses (`skip = 0`) while still folding `[%base, #ooff]` into
+        //   its same-block loads/stores (`tag = 3`), cutting pointer-chase latency!
+        SlotMap af_ok_cnt = {0}; af_ok_cnt.arena = MLIR_GetArenaAllocator(ctx);
+        SlotMap af_borrow_bad = {0}; af_borrow_bad.arena = MLIR_GetArenaAllocator(ctx);
+        for (size_t b = 0; b < n_blocks; b++) {
+            MLIR_BlockHandle sb = MLIR_GetRegionBlock(ctx, src_region, b);
+            size_t no = MLIR_GetBlockNumOps(ctx, sb);
+            for (size_t i = 0; i < no; i++) {
+                MLIR_OpHandle o = MLIR_GetBlockOp(ctx, sb, i);
+                MLIR_OpType opn_ty = MLIR_GetOpType(ctx, o);
+                MLIR_ValueHandle P = MLIR_INVALID_HANDLE; unsigned vsz = 0;
+                if (opn_ty == OP_TYPE_LLVM_LOAD && MLIR_GetOpNumOperands(ctx, o) >= 1) {
+                    P = MLIR_GetOpOperand(ctx, o, 0);
+                    vsz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, o, 0)));
+                } else if (opn_ty == OP_TYPE_LLVM_STORE && MLIR_GetOpNumOperands(ctx, o) >= 2) {
+                    P = MLIR_GetOpOperand(ctx, o, 1);
+                    if (MLIR_GetOpOperand(ctx, o, 0) == P) { sm_put(&af_borrow_bad, P, 1); continue; }
+                    vsz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, o, 0)));
+                }
+                if (P == MLIR_INVALID_HANDLE) continue;
+                int32_t st = 0;
+                if (sm_get(&memfuse, P, &st) || sm_get(&gfuse, P, &st) ||
+                    sm_get(&skip, P, &st) || sm_get(&addrfuse, P, &st))
+                    continue;
+                int32_t c;
+                if (!sm_get(&uc, P, &c) || c < 2) continue;
+                MLIR_OpHandle pop = MLIR_GetValueDefiningOp(ctx, P);
+                if (!pop || MLIR_GetOpParentBlock(ctx, pop) != sb) sm_put(&af_borrow_bad, P, 1);
+                MLIR_ValueHandle base, idx; int64_t imm; unsigned shift; bool sxtw;
+                if (!addrfuse_match(ctx, P, vsz, NULL, NULL, &base, &idx, &imm, &shift, &sxtw, NULL, NULL)) {
+                    sm_put(&af_borrow_bad, P, 1);
+                    continue;
+                }
+                if (idx != MLIR_INVALID_HANDLE) { sm_put(&af_borrow_bad, P, 1); continue; }
+                int32_t hr;
+                if (sm_get(&memspine, base, &st) && !sm_get(&rm, base, &hr)) {
+                    sm_put(&af_borrow_bad, P, 1);
+                    continue;
+                }
+                uc_inc(&af_ok_cnt, P);
+            }
+        }
+        for (size_t b = 0; b < n_blocks; b++) {
+            MLIR_BlockHandle sb = MLIR_GetRegionBlock(ctx, src_region, b);
+            size_t no = MLIR_GetBlockNumOps(ctx, sb);
+            for (size_t i = 0; i < no; i++) {
+                MLIR_OpHandle o = MLIR_GetBlockOp(ctx, sb, i);
+                if (MLIR_GetOpType(ctx, o) != OP_TYPE_LLVM_GEP || MLIR_GetOpNumResults(ctx, o) != 1)
+                    continue;
+                MLIR_ValueHandle P = MLIR_GetOpResult(ctx, o, 0);
+                int32_t c = 0, okc = 0, dmy = 0;
+                if (!sm_get(&af_ok_cnt, P, &okc) || !sm_get(&uc, P, &c) || c < 2) continue;
+                if (okc == c) {
+                    sm_put(&addrfuse, P, 1);
+                    sm_put(&memspine, P, 1);
+                    sm_put(&skip, P, 1);
+                    nfold++;
+                } else if (okc > 0 && !sm_get(&af_borrow_bad, P, &dmy)) {
+                    MLIR_ValueHandle ob = MLIR_INVALID_HANDLE;
+                    int64_t ooff = 0;
+                    if (gep_pure_const_off(ctx, P, &ob, &ooff) &&
+                        ooff >= 0 && (ooff % 8) == 0 && (uint64_t)ooff / 8u <= 4095u) {
+                        int32_t hr = 0, st2 = 0;
+                        if (!(sm_get(&memspine, ob, &st2) && !sm_get(&rm, ob, &hr))) {
+                            sm_put(&addrfuse, P, 3);
+                            nfold++;
+                        }
+                    }
+                }
+            }
+        }
+        // Single-use GEP fusion (with optional chaining through single-use or same-block
+        // multi-use pure-constant base GEPs).
         for (size_t b = 0; b < n_blocks; b++) {
             MLIR_BlockHandle sb = MLIR_GetRegionBlock(ctx, src_region, b);
             size_t no = MLIR_GetBlockNumOps(ctx, sb);
@@ -10484,7 +10579,7 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                 if (P == MLIR_INVALID_HANDLE) continue;
                 int32_t st;
                 if (sm_get(&memfuse, P, &st) || sm_get(&gfuse, P, &st) ||
-                    sm_get(&skip, P, &st))
+                    sm_get(&skip, P, &st) || sm_get(&addrfuse, P, &st))
                     continue;
                 int32_t c;
                 if (!sm_get(&uc, P, &c) || c != 1) continue;
@@ -10509,65 +10604,18 @@ static MLIR_OpHandle select_func_cfg(MLIR_Context *ctx, MLIR_OpHandle fn,
                 sm_put(&memspine, P, 1);
                 sm_put(&skip, P, 1);
                 for (int ci = 0; ci < nch; ci++) {
-                    sm_put(&addrfuse, chained[ci], 2);
-                    sm_put(&memspine, chained[ci], 1);
-                    sm_put(&skip, chained[ci], 1);
+                    int32_t cuc = 0;
+                    if (sm_get(&uc, chained[ci], &cuc) && cuc == 1) {
+                        sm_put(&addrfuse, chained[ci], 2);
+                        sm_put(&memspine, chained[ci], 1);
+                        sm_put(&skip, chained[ci], 1);
+                    } else {
+                        int32_t prev_tg = 0;
+                        if (!sm_get(&addrfuse, chained[ci], &prev_tg))
+                            sm_put(&addrfuse, chained[ci], 4);
+                    }
                 }
                 nfold++;
-            }
-        }
-        // Multi-use pure-constant-offset GEP fusion: when a constant-offset
-        // `llvm.getelementptr %base, #off` (e.g. `&p->field` used by load+store
-        // in `p->field++` or LICM-hoisted field pointers) is used EXCLUSIVELY as
-        // the pointer operand of loads/stores whose scaled immediate mode accepts
-        // `[%base, #off]`, fold it into every load/store and drop the GEP + live reg.
-        SlotMap af_ok_cnt = {0}; af_ok_cnt.arena = MLIR_GetArenaAllocator(ctx);
-        for (size_t b = 0; b < n_blocks; b++) {
-            MLIR_BlockHandle sb = MLIR_GetRegionBlock(ctx, src_region, b);
-            size_t no = MLIR_GetBlockNumOps(ctx, sb);
-            for (size_t i = 0; i < no; i++) {
-                MLIR_OpHandle o = MLIR_GetBlockOp(ctx, sb, i);
-                MLIR_OpType opn_ty = MLIR_GetOpType(ctx, o);
-                MLIR_ValueHandle P = MLIR_INVALID_HANDLE; unsigned vsz = 0;
-                if (opn_ty == OP_TYPE_LLVM_LOAD && MLIR_GetOpNumOperands(ctx, o) >= 1) {
-                    P = MLIR_GetOpOperand(ctx, o, 0);
-                    vsz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, o, 0)));
-                } else if (opn_ty == OP_TYPE_LLVM_STORE && MLIR_GetOpNumOperands(ctx, o) >= 2) {
-                    P = MLIR_GetOpOperand(ctx, o, 1);
-                    if (MLIR_GetOpOperand(ctx, o, 0) == P) continue;
-                    vsz = a64_type_size(ctx, MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, o, 0)));
-                }
-                if (P == MLIR_INVALID_HANDLE) continue;
-                int32_t st;
-                if (sm_get(&memfuse, P, &st) || sm_get(&gfuse, P, &st) ||
-                    sm_get(&skip, P, &st) || sm_get(&addrfuse, P, &st))
-                    continue;
-                int32_t c;
-                if (!sm_get(&uc, P, &c) || c < 2) continue;
-                MLIR_ValueHandle base, idx; int64_t imm; unsigned shift; bool sxtw;
-                if (!addrfuse_match(ctx, P, vsz, NULL, NULL, &base, &idx, &imm, &shift, &sxtw, NULL, NULL))
-                    continue;
-                if (idx != MLIR_INVALID_HANDLE) continue;
-                int32_t hr;
-                if (sm_get(&memspine, base, &st) && !sm_get(&rm, base, &hr)) continue;
-                uc_inc(&af_ok_cnt, P);
-            }
-        }
-        for (size_t b = 0; b < n_blocks; b++) {
-            MLIR_BlockHandle sb = MLIR_GetRegionBlock(ctx, src_region, b);
-            size_t no = MLIR_GetBlockNumOps(ctx, sb);
-            for (size_t i = 0; i < no; i++) {
-                MLIR_OpHandle o = MLIR_GetBlockOp(ctx, sb, i);
-                if (MLIR_GetOpType(ctx, o) != OP_TYPE_LLVM_GEP || MLIR_GetOpNumResults(ctx, o) != 1)
-                    continue;
-                MLIR_ValueHandle P = MLIR_GetOpResult(ctx, o, 0);
-                int32_t c = 0, okc = 0;
-                if (sm_get(&af_ok_cnt, P, &okc) && sm_get(&uc, P, &c) && okc == c && c >= 2) {
-                    sm_put(&addrfuse, P, 1);
-                    sm_put(&memspine, P, 1);
-                    sm_put(&skip, P, 1);
-                    nfold++;
-                }
             }
         }
         if (nfold && getenv("TINYC_ADDRFUSE_LOG"))
