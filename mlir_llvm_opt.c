@@ -3916,6 +3916,43 @@ static void constfold_func(MLIR_Context *ctx, MLIR_OpHandle fn) {
                     i++; continue;
                 }
 
+                // Zero-offset `llvm.getelementptr base, 0, ...` -> `base`.
+                if (ot == OP_TYPE_LLVM_GEP && MLIR_GetOpNumOperands(ctx, op) >= 1 &&
+                    MLIR_GetOpNumResults(ctx, op) == 1) {
+                    MLIR_AttributeHandle ria = MLIR_GetOpAttr(ctx, op, MLIR_KEY_RAW_CONSTANT_INDICES);
+                    if (ria != MLIR_INVALID_HANDLE) {
+                        size_t dsz = MLIR_GetAttributeDenseSize(ctx, ria);
+                        if (dsz > 0 && dsz <= 64) {
+                            int32_t cidx[64];
+                            size_t n_idx = MLIR_GetAttributeDenseI32(ctx, ria, cidx, 64);
+                            size_t op_i = 1;
+                            size_t n_ops = MLIR_GetOpNumOperands(ctx, op);
+                            bool all_zero = (n_idx == dsz);
+                            for (size_t k = 0; k < n_idx && all_zero; k++) {
+                                if (cidx[k] == (int32_t)0x80000000) {
+                                    int64_t cv = 0;
+                                    if (op_i >= n_ops ||
+                                        !cf_get_int_const(ctx, MLIR_GetOpOperand(ctx, op, op_i++), &cv, NULL) ||
+                                        cv != 0)
+                                        all_zero = false;
+                                } else if (cidx[k] != 0) {
+                                    all_zero = false;
+                                }
+                            }
+                            if (all_zero) {
+                                MLIR_ValueHandle base = MLIR_GetOpOperand(ctx, op, 0);
+                                MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
+                                if (MLIR_GetValueType(ctx, res) == MLIR_GetValueType(ctx, base)) {
+                                    MLIR_ReplaceAllUsesOfValue(ctx, res, base);
+                                    MLIR_EraseOp(ctx, op);
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Post-increment `gep(p, const) ; load(p)` -> `load(p) ; gep(p, const)`
                 // so `p` dies at the gep and can coalesce with `p_next` (e.g. `*(pc++)`).
                 if (ot == OP_TYPE_LLVM_GEP && i + 1 < MLIR_GetBlockNumOps(ctx, bk)) {

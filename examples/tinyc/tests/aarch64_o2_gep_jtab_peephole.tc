@@ -1,0 +1,102 @@
+extern int printf(const char *fmt, ...);
+
+struct Inner { int a; int b; };
+struct Outer { struct Inner in; int tag; };
+
+// Zero-offset GEP chains + direct-target constant-index GEP.
+static int gep_chain(struct Outer *p, int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        struct Inner *ip = &p->in;
+        int *ap = &ip->a;
+        s += *ap + p->in.b + p->tag;
+        p = p + 1;
+    }
+    return s;
+}
+
+// UBFX (lsr+and, asr+and, live shift result, shift+width boundary).
+static unsigned ubfx_cases(unsigned x, int sx) {
+    unsigned a = (x >> 7) & 0xffu;
+    unsigned b = (x >> 16) & 0xffu;
+    int c = (sx >> 8) & 0xff;
+    // Live shift result must keep the shift.
+    unsigned sh = x >> 4;
+    unsigned d = (sh & 0xfu) + (sh & 0xff00u);
+    // Boundary: shift + width == 32.
+    unsigned e = (x >> 24) & 0xffu;
+    // Signed shift with width extending past sign bit (sh + w > 32 -> must not ubfx).
+    int f = (sx >> 28) & 0xff;
+    return a + b * 3u + (unsigned)c * 5u + d + e * 7u + (unsigned)(f & 0xff);
+}
+
+// MADD (32-bit, 64-bit, live mul result, mul+mul).
+static long long madd_cases(int a, int b, int c, long long x, long long y, long long z) {
+    int m1 = a + b * c;
+    int prod = b * c;
+    int m2 = prod + prod;         // 2*prod, not madd
+    int m3 = (prod + a) + prod;   // live prod
+    long long m4 = x + y * z;
+    return (long long)m1 + (long long)m2 + (long long)m3 + m4;
+}
+
+// Zero-frame leaf function + NULL pointer cbz/cbnz + rotated loop.
+struct Node { int v; struct Node *next; };
+static int leaf_list_sum(struct Node *p) {
+    int s = 0;
+    while (p != (struct Node *)0) {
+        s += p->v;
+        p = p->next;
+    }
+    return s;
+}
+
+// Dense 12-case switch with phi/successor operands on multiple case targets.
+static int jtab_phi(const int *ops, int n) {
+    int acc = 1;
+    int extra = 0;
+    for (int i = 0; i < n; i++) {
+        int v = ops[i];
+        int add = 0;
+        switch (v) {
+        case 0:  add = 10; extra += 1; break;
+        case 1:  add = 20; break;
+        case 2:  add = 30; extra += 2; break;
+        case 3:  add = 40; break;
+        case 4:  add = 50; extra += 3; break;
+        case 5:  add = 60; break;
+        case 6:  add = 70; extra += 4; break;
+        case 7:  add = 80; break;
+        case 8:  add = 90; extra += 5; break;
+        case 9:  add = 100; break;
+        case 10: add = 110; extra += 6; break;
+        case 11: add = 120; break;
+        default: add = -7; extra += 9; break;
+        }
+        acc = acc * 3 + add + extra;
+    }
+    return acc;
+}
+
+int main(void) {
+    struct Outer arr[4];
+    for (int i = 0; i < 4; i++) {
+        arr[i].in.a = i * 3 + 1;
+        arr[i].in.b = i * 5 + 2;
+        arr[i].tag  = i + 10;
+    }
+    printf("gep=%d\n", gep_chain(arr, 4));
+    printf("ubfx=%u %u\n", ubfx_cases(0x12345678u, -0x01234567), ubfx_cases(0xdeadbeefu, 0x00abcdef));
+    printf("madd=%lld\n", madd_cases(7, 11, 13, 1000000000LL, 300000LL, 400000LL));
+
+    struct Node nodes[4];
+    for (int i = 0; i < 4; i++) {
+        nodes[i].v = (i + 1) * 10;
+        nodes[i].next = (i < 3) ? &nodes[i + 1] : (struct Node *)0;
+    }
+    printf("leaf=%d %d\n", leaf_list_sum(&nodes[0]), leaf_list_sum((struct Node *)0));
+
+    int seq[14] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1};
+    printf("jtab=%d\n", jtab_phi(seq, 14));
+    return 0;
+}
