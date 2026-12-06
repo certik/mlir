@@ -1969,3 +1969,13 @@ targets = ["macho"]
 macho_backends = ["llvm"]
 tinyc_flags = ["-O2"]
 expected_stdout = "mem=1 div=14691663942453395184 ind=3602 sc=624845760 lp=3587 ar=-1337 lf=11218411664738194070 sp=1,-2,-1,80,83 tc=252 dom=101011 cls=969403732 rev=4600413897 wrap=573\n"
+
+[[test]]
+name = "aarch64_o2_self_rec_inline"
+# Exercise 4-level self-recursive inlining for small pure single-self-call
+# recursive functions (both post-TRE accumulator recursion like fib and direct
+# pure linear recursion with 1 or 2 arguments).
+targets = ["macho"]
+macho_backends = ["llvm"]
+tinyc_flags = ["-O2"]
+expected_stdout = "f0=61 f25=75025 l1=4112 a1=430\n"
