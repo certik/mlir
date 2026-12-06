@@ -1,0 +1,200 @@
+#include <stdio.h>
+#include <stdint.h>
+
+/* 1. Cold-call struct-field unswitching in indirect-call specialization
+ *    + dead-branch alloca store elimination (`bCached = 0`). */
+typedef struct {
+    int nKeyField;
+    int bias;
+} KeyInfo;
+
+typedef struct SorterCtx SorterCtx;
+struct SorterCtx {
+    KeyInfo *pKeyInfo;
+    int (*xCompare)(SorterCtx *, int, int, int *);
+};
+
+static int g_tie_calls = 0;
+
+static int tie_break(SorterCtx *p, int a, int b) {
+    g_tie_calls++;
+    return (a & 3) - (b & 3) + p->pKeyInfo->bias;
+}
+
+static int cmp_int_key(SorterCtx *p, int a, int b, int *pbCached) {
+    if (a != b) {
+        *pbCached = 0;
+        return (a < b) ? -1 : 1;
+    }
+    if (p->pKeyInfo->nKeyField <= 1) {
+        return 0;
+    }
+    *pbCached = 1;
+    return tie_break(p, a, b);
+}
+
+static int run_sorter_cmp(SorterCtx *p, const int *xs, const int *ys, int n) {
+    int acc = 0;
+    int bCached = 0;
+    for (int i = 0; i < n; i++) {
+        int r = p->xCompare(p, xs[i], ys[i], &bCached);
+        acc = acc * 3 + r;
+    }
+    return acc + bCached * 17;
+}
+
+/* 2. split_cold_slowpath_func with entry slow_alloca constant init store,
+ *    call_guards tie-breaking, and inline_cold_split_wrappers. */
+typedef struct {
+    int freeblock;
+    int top;
+    int min_top;
+    int used;
+} FakePage;
+
+static int g_slow_slots = 0;
+
+static int slow_find_slot(FakePage *pg, int n, int *pExtra) {
+    g_slow_slots++;
+    *pExtra += pg->freeblock;
+    pg->used += n + *pExtra;
+    return pg->top - n;
+}
+
+static int slow_defrag(FakePage *pg, int n, int *pExtra) {
+    g_slow_slots += 10;
+    *pExtra += 5;
+    pg->top = 1000 - n;
+    pg->used += *pExtra;
+    return pg->top;
+}
+
+static int alloc_space_like(FakePage *pg, int n) {
+    int extra = 0;
+    if (!pg) return -1;
+    if (n <= 0) return -2;
+    if (pg->freeblock != 0) {
+        return slow_find_slot(pg, n, &extra);
+    }
+    if (pg->top - n < pg->min_top) {
+        return slow_defrag(pg, n, &extra);
+    }
+    pg->top -= n;
+    pg->used += n;
+    return pg->top;
+}
+
+static int insert_cell_wrapper(FakePage *pg, int n) {
+    int off = alloc_space_like(pg, n);
+    if (off < 0) return off;
+    return off + pg->used;
+}
+
+/* 3. iv_widen_func peel-to-do-while scan loop (n = 0, 1, 2, 5). */
+static int scan_cmp(const unsigned char *a, const unsigned char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+
+/* 4. Multi-use same-block base GEP borrowing (addrfuse tag=3/4)
+ *    + select(c, -1, 1) threading + range-merge Form B block-local consts. */
+typedef struct {
+    uint64_t h0;
+    uint64_t h1;
+    unsigned char payload[16];
+} RecBuf;
+
+static int cmp_rec_header(const RecBuf *r1, const RecBuf *r2) {
+    const unsigned char *p1 = (const unsigned char *)r1 + 16;
+    const unsigned char *p2 = (const unsigned char *)r2 + 16;
+    unsigned char k1 = p1[1];
+    unsigned char k2 = p2[1];
+    unsigned char n1 = p1[0];
+    unsigned char n2 = p2[0];
+    int res;
+    if (k1 == k2) {
+        const unsigned char *d1 = p1 + n1;
+        const unsigned char *d2 = p2 + n2;
+        res = (int)d1[0] - (int)d2[0];
+    } else {
+        int diff = (int)k1 - (int)k2;
+        res = (diff & 0x80) ? -1 : 1;
+    }
+    if (res <= 0) return res - 10;
+    return res + 10;
+}
+
+static int range_classify(int op) {
+    if (op >= 10 && op <= 20) return 7;
+    if (op >= 30 && op <= 35) return 9;
+    if (op == 42) return 11;
+    return 3;
+}
+
+/* 5. Volatile vs non-volatile dead loads (volatile must NOT be eliminated). */
+static int test_dead_loads(volatile int *vp, const int *np, int n) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) {
+        int dead_nv = np[i];
+        int dead_v = *vp;
+        (void)dead_nv;
+        (void)dead_v;
+        sum += i;
+    }
+    return sum;
+}
+
+int main(void) {
+    /* Test 1: nKeyField == 1 (unswitched) and nKeyField == 2 (fallback tie-break). */
+    int xs[6] = { 1, 5, 5, 9, 2, 7 };
+    int ys[6] = { 1, 3, 5, 12, 2, 7 };
+    KeyInfo ki1 = { 1, 2 };
+    KeyInfo ki2 = { 2, 2 };
+    SorterCtx sc1 = { &ki1, cmp_int_key };
+    SorterCtx sc2 = { &ki2, cmp_int_key };
+    int r1 = run_sorter_cmp(&sc1, xs, ys, 6);
+    int t1 = g_tie_calls;
+    int r2 = run_sorter_cmp(&sc2, xs, ys, 6);
+    int t2 = g_tie_calls;
+
+    /* Test 2: split_cold_slowpath_func fast leaf + both slow paths. */
+    FakePage pg = { 0, 500, 100, 0 };
+    int sp1 = insert_cell_wrapper(&pg, 40);
+    int sp2 = insert_cell_wrapper(&pg, 60);
+    pg.freeblock = 12;
+    int sp3 = insert_cell_wrapper(&pg, 20);
+    pg.freeblock = 0;
+    int sp4 = insert_cell_wrapper(&pg, 450);
+    int sp5 = insert_cell_wrapper(0, 10);
+
+    /* Test 3: iv_widen_func peel-to-do-while across n = 0, 1, 2, 5. */
+    unsigned char a[5] = { 10, 20, 30, 40, 50 };
+    unsigned char b[5] = { 10, 20, 30, 40, 50 };
+    unsigned char c0[5] = { 11, 20, 30, 40, 50 };
+    unsigned char c1[5] = { 10, 25, 30, 40, 50 };
+    unsigned char c4[5] = { 10, 20, 30, 40, 44 };
+    int iv = scan_cmp(a, b, 0) + scan_cmp(a, b, 1) * 2 + scan_cmp(a, c0, 1) * 3
+           + scan_cmp(a, b, 2) * 5 + scan_cmp(a, c1, 2) * 7
+           + scan_cmp(a, b, 5) * 11 + scan_cmp(a, c4, 5) * 13;
+
+    /* Test 4: addrfuse tag=3/4 + select threading + range Form B. */
+    RecBuf rb1 = { 1, 2, { 4, 3, 0, 0, 77, 0 } };
+    RecBuf rb2 = { 3, 4, { 4, 3, 0, 0, 70, 0 } };
+    RecBuf rb3 = { 5, 6, { 4, 9, 0, 0, 10, 0 } };
+    int af = cmp_rec_header(&rb1, &rb2) * 100
+           + cmp_rec_header(&rb2, &rb1) * 10
+           + cmp_rec_header(&rb1, &rb3)
+           + cmp_rec_header(&rb3, &rb1);
+    int rg = 0;
+    for (int k = 0; k < 50; k++) rg += range_classify(k);
+
+    /* Test 5: volatile vs non-volatile dead loads. */
+    volatile int vslot = 99;
+    int dl = test_dead_loads(&vslot, xs, 6);
+
+    printf("unsw=%d,%d,%d,%d sp=%d,%d,%d,%d,%d,%d iv=%d af=%d rg=%d dl=%d\n",
+           r1, t1, r2, t2, sp1, sp2, sp3, sp4, sp5, g_slow_slots, iv, af, rg, dl);
+    return 0;
+}

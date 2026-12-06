@@ -64,10 +64,15 @@ typedef struct { MLIR_OpHandle op; MLIR_ValueHandle res; } DceItem;
 
 typedef struct { DceItem *v; size_t n, cap; } DceList;
 
-// Queue `op` if it can be erased at all (one result, pure).
+// Queue `op` if it can be erased at all (one result, pure or non-volatile load).
 static void dce_push(MLIR_Context *ctx, DceList *wl, MLIR_OpHandle op) {
     if (op == MLIR_INVALID_HANDLE) return;
-    if (MLIR_GetOpNumResults(ctx, op) != 1 || !MLIR_OpHasTrait(ctx, op, MLIR_T_PURE)) return;
+    if (MLIR_GetOpNumResults(ctx, op) != 1) return;
+    if (!MLIR_OpHasTrait(ctx, op, MLIR_T_PURE)) {
+        if (!(MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_LOAD &&
+              MLIR_GetOpNumAttributes(ctx, op) == 0))
+            return;
+    }
     if (wl->n == wl->cap) {
         wl->cap = wl->cap ? wl->cap * 2 : 256;
         wl->v = (DceItem *)realloc(wl->v, wl->cap * sizeof(DceItem));
