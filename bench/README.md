@@ -154,3 +154,70 @@ Four design choices eliminated the overhead:
    At default `-O0`, `x64_peephole`, `mem2reg`, global linear-scan RA, XMM RA, jump-table analysis, and all LLVM IR passes in `mlir_llvm_opt.c` are skipped. The `-O0` path simply emits `x64.*` ops into the hot reusable block and streams them straight to bytes.
 4. **Tighter `-O0` instruction selection:**
    Direct `alloca_slot` `[rbp - off]` loads/stores, constant-offset GEP folding, and `LEA_SIB` emit fewer `x64.*` ops and fewer machine bytes at `-O0` than the pre-dialect backend did (which also improved `-O0` runtime on Lua from 2.99s → 2.63s and SQLite from 1.44s → 1.33s), offsetting the small remaining cost of the intermediate `x64.*` pass.
+
+## 5. Simple Runtime Benchmarks (macOS / AArch64): `bench/simple/`
+
+`bench/simple/` is a small, self-contained runtime-comparison suite for the
+`tinyc` **Mach-O backends on Apple Silicon** (`bench_opt.py` above targets
+the Linux x86-64 ELF backend). It contains four tiny kernels:
+
+| Kernel       | What it exercises                                |
+|---|---|
+| `collatz`    | integer control flow, `%` / `/`                   |
+| `matmul`     | 120x120 double matmul, 200 reps (FLOPs)          |
+| `particles`  | 20k particles x 2k steps, double math + `__builtin_sqrt` |
+| `primes`     | sieve of Eratosthenes to 5e6, 20 rounds          |
+
+Run everything with (after `pixi run build_tinyc_native_opt`):
+
+```bash
+python3 bench/simple/bench_simple.py --runs 7            # llvm backend (default)
+python3 bench/simple/bench_simple.py --tinyc-backend=wasm # wasm-lifting backend
+```
+
+The runner generates one unity TU per program (benchmark + corec +
+corec-stdlib, no libc), compiles it with `tinyc -O2 --emit=macho` and with
+`clang -O3 -march=native` (plus a `-ffast-math` clang build, since tinyc
+`-O2`'s vecdot pass reassociates FP reductions the way `-ffast-math` lets
+clang do), verifies stdout is identical across builds, then reports median
+wall times of 1 warmup + N timed runs. Recorded numbers and analysis live in
+[`bench/simple/RESULTS.md`](simple/RESULTS.md).
+
+### tinyc Mach-O backends on macOS
+
+`--emit=macho` has two backends, selected with `--macho-backend=`:
+
+- **`llvm`** (fast, benchmark default): the dedicated
+  `llvm -> AArch64 -> Mach-O` pipeline (`mlir_llvm_to_aarch64.c` ->
+  `mlir_aarch64_asm.c` -> `mlir_aarch64_to_macho.c`), native LP64/Darwin,
+  and the only path that runs `mlir_llvm_vecdot`.
+- **`wasm`** (driver default, matches `TINYC_MACHO_BACKEND` default in
+  `run_tinyc_tests.py`): routes through the wasm pipeline and lifts the
+  module to native code; ~4-47x slower than `llvm` on the kernels above and
+  produces much larger binaries (embeds the wasm image).
+
+Note `-O3` is accepted but identical to `-O2` (the driver only branches on
+`opt_level >= 2`).
+
+### Compiling a single program by hand
+
+tinyc compiles one translation unit and has no libc, so the TU must bundle
+the program + corec + corec-stdlib + `corec/platform/platform_macos.c`.
+Quoted `#include`s resolve relative to the *including file's directory*
+first, then the `-I` dirs — so the corec includes are written relative to
+the `-I` roots. See [`bench/simple/myprog.unity.c`](simple/myprog.unity.c)
+for a ready-made example (uses `platform_macos.c`'s `PLATFORM_SKIP_ENTRY`
+plus a synthesized `main` wrapper, mirroring the
+`TINYC_MACHO_BACKEND=llvm` path in `run_tinyc_tests.py`):
+
+```bash
+./tinyc_native_opt -O2 --emit=macho --macho-backend=llvm \
+    -I corec-stdlib/stdlib -I corec-stdlib/corec \
+    -o collatz bench/simple/myprog.unity.c
+./collatz
+```
+
+For the `wasm` backend instead, drop `PLATFORM_SKIP_ENTRY` / the `main`
+wrapper and include `platform/platform_wasm.c` (its `_start` ->
+`app_main` flow is lifted to native syscalls) — that is exactly what
+`bench_simple.py --tinyc-backend=wasm` generates.
