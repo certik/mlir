@@ -176,6 +176,14 @@ static inline bool ra_is_const(const RegTarget *T, MLIR_Context *c, MLIR_OpHandl
 static inline bool ra_is_folded(const RegTarget *T, MLIR_Context *c, MLIR_OpHandle o) {
     return T->memspine != NULL && a64_is_spine(c, o, T->memspine);
 }
+static inline bool ra_is_real_call(const RegTarget *T, MLIR_Context *c, MLIR_OpHandle o) {
+    if (MLIR_GetOpType(c, o) != OP_TYPE_LLVM_CALL) return false;
+    if (T->inline_calls) {
+        int32_t dummy = 0;
+        if (sm_get_fast(T->inline_calls, (MLIR_ValueHandle)o, &dummy)) return false;
+    }
+    return true;
+}
 static inline bool ra_memfuse(const RegTarget *T, MLIR_Context *c, MLIR_OpHandle o,
                               MLIR_ValueHandle *b, MLIR_ValueHandle *i) {
     return T->memfuse != NULL && a64_memfuse_uses(c, o, T->memfuse, b, i);
@@ -389,7 +397,7 @@ uint32_t mlir_regalloc_fast(MLIR_Context *ctx, MLIR_RegionHandle reg,
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
             if (MLIR_GetOpNumRegions(ctx, op) > 0) return RA_BAIL;
             MLIR_OpType oty = MLIR_GetOpType(ctx, op);
-            if (oty == OP_TYPE_LLVM_CALL) has_call = 1;
+            if (ra_is_real_call(T, ctx, op)) has_call = 1;
             else if (oty == OP_TYPE_LLVM_ALLOCA) {
                 if (g_ra_fast_allocas_n == g_ra_fast_allocas_cap) {
                     size_t nc = g_ra_fast_allocas_cap ? g_ra_fast_allocas_cap * 2 : 32;
@@ -753,7 +761,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
             if (MLIR_GetOpNumRegions(ctx, op) > 0) return RA_BAIL;
             MLIR_OpType oty = MLIR_GetOpType(ctx, op);
-            if (oty == OP_TYPE_LLVM_CALL) {
+            if (ra_is_real_call(T, ctx, op)) {
                 if (first_call[b] == UINT32_MAX) first_call[b] = (uint32_t)i;
                 if (n_calls_tot == call_pos_cap) {
                     size_t ncap = call_pos_cap * 2;
@@ -771,12 +779,13 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                          oty == OP_TYPE_LLVM_MLIR_ZERO ||
                          oty == OP_TYPE_LLVM_MLIR_NULL) &&
                         ra_is_const(T, ctx, op);
-            bool is_remat_x64 = T->remat_alloca &&
-                                (oty == OP_TYPE_LLVM_ALLOCA ||
-                                 oty == OP_TYPE_LLVM_MLIR_UNDEF ||
-                                 oty == OP_TYPE_LLVM_MLIR_ZERO ||
-                                 oty == OP_TYPE_LLVM_MLIR_NULL ||
-                                 (oty == OP_TYPE_LLVM_MLIR_ADDRESSOF && n_blocks > 64));
+            bool is_remat_x64 = (T->remat_alloca &&
+                                 (oty == OP_TYPE_LLVM_ALLOCA ||
+                                  oty == OP_TYPE_LLVM_MLIR_UNDEF ||
+                                  oty == OP_TYPE_LLVM_MLIR_ZERO ||
+                                  oty == OP_TYPE_LLVM_MLIR_NULL ||
+                                  (oty == OP_TYPE_LLVM_MLIR_ADDRESSOF && n_blocks > 64))) ||
+                                (T->remat_alloca_only && oty == OP_TYPE_LLVM_ALLOCA);
             bool is_skip_res = false;
             if (T->remat_skip && MLIR_GetOpNumResults(ctx, op) == 1) {
                 int32_t dummy = 0;
@@ -875,7 +884,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                     succ_idx[sc++] = ti;
                     if (ti <= (uint32_t)b) {
                         has_backedge = true;
-                        if (hdr_in[ti] < 16u) hdr_in[ti]++;
+                        if (hdr_in[ti] < 255u) hdr_in[ti]++;
                         if ((int32_t)b > hdr_max_b[ti]) hdr_max_b[ti] = (int32_t)b;
                     }
                 }
@@ -1072,12 +1081,57 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         } \
     } while (0)
 
+        // Propagate dispatch-header hotness along the short call-free in-loop
+        // dispatch spine (e.g. `hdr -> if (unlikely_trap) { cold } -> dispatch_join`
+        // in luaV_execute, or `hdr -> guard1 -> guard2 -> dispatch` in sqlite3VdbeExec).
+        uint8_t *disp_hot = NULL;
+        if (hdr_in && loop_depth && succ_off && succ_idx) {
+            bool any_disp = false;
+            for (size_t b = 0; b < n_blocks; b++) {
+                if (hdr_in[b] >= 8u) { any_disp = true; break; }
+            }
+            if (any_disp) {
+                disp_hot = (uint8_t *)calloc(n_blocks, 1);
+                uint32_t *in_deg = (uint32_t *)calloc(n_blocks, sizeof(uint32_t));
+                if (disp_hot && in_deg) {
+                    for (uint32_t e = 0; e < succ_off[n_blocks]; e++)
+                        in_deg[succ_idx[e]]++;
+                    for (size_t b = 0; b < n_blocks; b++)
+                        if (hdr_in[b] >= 8u) disp_hot[b] = 1;
+                    for (int hop = 0; hop < 3; hop++) {
+                        for (size_t u = 0; u < n_blocks; u++) {
+                            if (!disp_hot[u]) continue;
+                            uint32_t cands[2];
+                            int nc_s = 0;
+                            for (uint32_t e = succ_off[u]; e < succ_off[u + 1]; e++) {
+                                uint32_t s = succ_idx[e];
+                                if (s <= (uint32_t)u) continue;
+                                if (loop_depth[s] == 0) continue;
+                                if (call_off[s] < call_off[s + 1]) continue;
+                                if (nc_s < 2) cands[nc_s] = s;
+                                nc_s++;
+                            }
+                            if (nc_s == 1) {
+                                disp_hot[cands[0]] = 1;
+                            } else if (nc_s == 2) {
+                                bool j0 = in_deg[cands[0]] >= 2u;
+                                bool j1 = in_deg[cands[1]] >= 2u;
+                                if (j0 && !j1) disp_hot[cands[0]] = 1;
+                                else if (j1 && !j0) disp_hot[cands[1]] = 1;
+                            }
+                        }
+                    }
+                }
+                free(in_deg);
+            }
+        }
         for (size_t b = 0; b < n_blocks; b++) {
             MLIR_BlockHandle bk = blk_h[b];
             uint32_t op_pos = block_first[b];
             uint64_t w = loop_depth ? A64_USE_WEIGHT_AT(loop_depth[b]) : 1ull;
             if (hdr_in) {
                 uint32_t hi = hdr_in[b];
+                if (disp_hot && disp_hot[b] && hi < 8u) hi = 8u;
                 if (hi < 8u && b > 0 && hdr_in[b - 1] >= 8u) hi = hdr_in[b - 1];
                 if (hi < 8u && b > 1 && hdr_in[b - 2] >= 8u) hi = hdr_in[b - 2];
                 if (hi >= 8u) w *= 256ull;
@@ -1142,12 +1196,17 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
                         if (RA_VMAP_GET(ra_unwrap_remat_skip(ctx, T, MLIR_GetOpSuccessorOperand(ctx, term, s, k)), &vi))
                             RA_RECORD_USE(vi, b, up, w);
                         uint32_t avi;
-                        if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &avi) &&
-                            up < first_pos[avi]) first_pos[avi] = up;
+                        if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, succ, k), &avi)) {
+                            if (up < first_pos[avi]) first_pos[avi] = up;
+                            if (disp_hot && disp_hot[b] && succ != bk &&
+                                MLIR_GetBlockNumArgs(ctx, succ) <= 4u)
+                                weight[avi] += w;
+                        }
                     }
                 }
             }
         }
+        free(disp_hot);
     #undef RA_RECORD_USE
     }
 
@@ -1323,7 +1382,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             MLIR_BlockHandle bk = blk_h[b];
             size_t no = MLIR_GetBlockNumOps(ctx, bk);
             for (size_t i = 0; i < no; i++) {
-                if (MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, bk, i)) == OP_TYPE_LLVM_CALL)
+                if (ra_is_real_call(T, ctx, MLIR_GetBlockOp(ctx, bk, i)))
                     is_call[op_pos] = 1;
                 op_pos++;
             }
@@ -1588,6 +1647,52 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         }
     }
 
+    // --- 3e. ABI register hints (AArch64: entry params x0..x7, call args x0..x7,
+    //         call result x0, indirect callee x8 so it doesn't collide with x0..x7). ---
+    int8_t *pref_pk = NULL;
+    if (T->abi_hints && T->ncaller >= 9 && nv > 0) {
+        pref_pk = (int8_t *)malloc(nv_sz * sizeof(int8_t));
+        if (pref_pk) {
+            memset(pref_pk, -1, nv_sz * sizeof(int8_t));
+            size_t n_ep = n_entry_args < 8 ? n_entry_args : 8;
+            for (size_t i = 0; i < n_ep; i++) {
+                uint32_t vi;
+                if (RA_VMAP_GET(MLIR_GetBlockArg(ctx, blk_h[0], i), &vi) && !crosses[vi])
+                    pref_pk[vi] = (int8_t)i;
+            }
+            for (size_t b = 0; b < n_blocks; b++) {
+                MLIR_BlockHandle bk = blk_h[b];
+                size_t no = MLIR_GetBlockNumOps(ctx, bk);
+                for (size_t oi = 0; oi < no; oi++) {
+                    MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, oi);
+                    if (!ra_is_real_call(T, ctx, op)) continue;
+                    bool is_ind = (MLIR_GetOpAttr(ctx, op, MLIR_KEY_CALLEE) == MLIR_INVALID_HANDLE &&
+                                   MLIR_GetOpAttr(ctx, op, MLIR_KEY_CALLEE_NAME) == MLIR_INVALID_HANDLE);
+                    size_t nop = MLIR_GetOpNumOperands(ctx, op);
+                    size_t ab = is_ind ? 1u : 0u;
+                    if (is_ind && nop > 0) {
+                        uint32_t vf;
+                        if (RA_VMAP_GET(MLIR_GetOpOperand(ctx, op, 0), &vf) &&
+                            !crosses[vf] && pref_pk[vf] < 0)
+                            pref_pk[vf] = 8;
+                    }
+                    for (size_t k = 0; ab + k < nop && k < 8u; k++) {
+                        uint32_t va;
+                        if (RA_VMAP_GET(MLIR_GetOpOperand(ctx, op, ab + k), &va) &&
+                            !crosses[va] && pref_pk[va] < 0)
+                            pref_pk[va] = (int8_t)k;
+                    }
+                    if (MLIR_GetOpNumResults(ctx, op) == 1) {
+                        uint32_t vr;
+                        if (RA_VMAP_GET(MLIR_GetOpResult(ctx, op, 0), &vr) &&
+                            !crosses[vr] && pref_pk[vr] < 0)
+                            pref_pk[vr] = 0;
+                    }
+                }
+            }
+        }
+    }
+
     // --- 4. Linear scan over the pool, loop-weighted eviction. ---
     uint32_t *order = (uint32_t *)ra_bump(mbuf, &moff, nv_sz * sizeof(uint32_t));
     for (uint32_t i = 0; i < nv; i++) order[i] = i;
@@ -1684,7 +1789,12 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
             for (size_t a = 0; a < nact; a++) {
                 if (act_vi[a] != (uint32_t)vV) continue;
                 if (act_end[a] != fp) break;   // not a clean death
-                if (callee_only && act_pk[a] < T->ncaller) break; // reg class
+                if (callee_only && act_pk[a] < T->ncaller) {
+                    if (!(is_dispatch_loop && T->call_save_mask && !env->linear_crosses &&
+                          ((~(busy_mask | hole_busy_mask)) & callee_mask) == 0 &&
+                          weight[vi] > call_cross_w[vi] / 16ull))
+                        break;
+                }
                 if (hole_busy_mask & (1u << act_pk[a])) break;
                 uint8_t pk = act_pk[a];
                 home_pk[vi] = (int8_t)pk;        // inherit V's physical register
@@ -1696,11 +1806,18 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         uint32_t avail = (~(busy_mask | hole_busy_mask)) & (callee_only ? callee_mask : pool_mask);
         if (avail) {
             uint32_t found = ra_ctz64((uint64_t)avail);
+            bool picked_hint = false;
             if (has_hints && hint_src[vi] >= 0) {
                 int8_t hpk = home_pk[hint_src[vi]];
                 if (hpk >= 0 && (avail & (1u << (uint32_t)hpk)) &&
-                    (callee_only || hpk < T->ncaller || n_calls_tot == 0))
+                    (callee_only || hpk < T->ncaller || n_calls_tot == 0)) {
                     found = (uint32_t)hpk;
+                    picked_hint = true;
+                }
+            }
+            if (!picked_hint && !callee_only && pref_pk && pref_pk[vi] >= 0) {
+                uint32_t ppk = (uint32_t)pref_pk[vi];
+                if (avail & (1u << ppk)) found = ppk;
             }
             busy_mask |= (1u << found);
             act_vi[nact] = vi; act_end[nact] = lu; act_pk[nact] = (uint8_t)found; nact++;
@@ -1807,6 +1924,7 @@ uint32_t mlir_regalloc_global(MLIR_Context *ctx, MLIR_RegionHandle reg,
         }
     }
 
+    free(pref_pk);
     // --- 4.0b. Post-linear-scan exact bitset spill-rescue pass ---
     // Linear scan uses contiguous intervals [first_pos..last_use], which over-estimates
     // interference across mutually-exclusive switch/branch paths (e.g. luaV_execute,
@@ -2822,7 +2940,7 @@ uint32_t mlir_regalloc_cfg(MLIR_Context *ctx, MLIR_RegionHandle reg,
         for (size_t i = 0; i < no; i++) {
             MLIR_OpHandle op = MLIR_GetBlockOp(ctx, bk, i);
             bool is_term = (i + 1 == no);
-            bool is_call = MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_CALL;
+            bool is_call = ra_is_real_call(T, ctx, op);
             // A folded spine op (zext/add/inttoptr) emits no code: its operand
             // reads must NOT extend liveness. The fused load/store re-registers
             // base+idx as live uses at its own position (below).
@@ -2919,7 +3037,7 @@ uint32_t mlir_regalloc_cfg(MLIR_Context *ctx, MLIR_RegionHandle reg,
         size_t no = MLIR_GetBlockNumOps(ctx, bk);
         size_t ncall = 0;
         for (size_t i = 0; i < no; i++)
-            if (MLIR_GetOpType(ctx, MLIR_GetBlockOp(ctx, bk, i)) == OP_TYPE_LLVM_CALL)
+            if (ra_is_real_call(T, ctx, MLIR_GetBlockOp(ctx, bk, i)))
                 callpos[ncall++] = (int32_t)i;
         if (ncall == 0) continue;
         for (size_t vi = 0; vi < nv; vi++) {

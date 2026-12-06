@@ -471,7 +471,9 @@ static bool finalize_macho(MachineModule *mm,
             uint32_t src_pc = efs[i].text_off + r->fn_off;
             int32_t  rel    = (int32_t)dst_pc - (int32_t)src_pc;
             int32_t  imm26  = rel >> 2;
-            uint32_t insn   = arm64_bl(imm26);
+            bool     is_tail = (efs[i].code.data[r->fn_off + 3] & 0x80u) == 0;
+            uint32_t insn   = is_tail ? (0x14000000u | ((uint32_t)imm26 & 0x03ffffffu))
+                                      : arm64_bl(imm26);
             efs[i].code.data[r->fn_off + 0] = (uint8_t)(insn      );
             efs[i].code.data[r->fn_off + 1] = (uint8_t)(insn >>  8);
             efs[i].code.data[r->fn_off + 2] = (uint8_t)(insn >> 16);
