@@ -5426,23 +5426,24 @@ static void spec_indirect_loop_module(MLIR_Context *ctx, MLIR_BlockHandle mb) {
         for (size_t a = 0; a < na; a++) entry_args[a] = MLIR_GetBlockArg(ctx, blks[0], a);
 
         // Clone specialized variants + unmodified fallback.
-        char spec_names_buf[3][48];
+        char spec_names_buf[3 * 48];
         string spec_names[3];
         for (size_t k = 0; k <= nt; k++) {
+            char *sbuf = &spec_names_buf[k * 48];
             uint32_t sid = g_spec_id++;
             int nlen = 0;
             if (k < nt) {
-                memcpy(spec_names_buf[k], "__spec_ind_", 11);
+                memcpy(sbuf, "__spec_ind_", 11);
                 nlen = 11;
             } else {
-                memcpy(spec_names_buf[k], "__spec_ind_fb_", 14);
+                memcpy(sbuf, "__spec_ind_fb_", 14);
                 nlen = 14;
             }
             char digs[16]; int nd = 0;
             do { digs[nd++] = (char)('0' + (sid % 10u)); sid /= 10u; } while (sid > 0);
-            while (nd > 0) spec_names_buf[k][nlen++] = digs[--nd];
-            spec_names_buf[k][nlen] = '\0';
-            spec_names[k].str = spec_names_buf[k];
+            while (nd > 0) sbuf[nlen++] = digs[--nd];
+            sbuf[nlen] = '\0';
+            spec_names[k].str = sbuf;
             spec_names[k].size = (size_t)nlen;
 
             if (k < nt) {
@@ -7471,7 +7472,7 @@ static bool dom_get_ic(MLIR_Context *ctx, MLIR_ValueHandle v, int64_t *out, uint
         val = MLIR_GetAttributeInteger(ctx, va);
     } else return false;
     if (w < 64) val = (int64_t)((uint64_t)val & ((1ull << w) - 1ull));
-    *out = val;
+    if (out) *out = val;
     if (out_w) *out_w = w;
     return true;
 }
@@ -7691,7 +7692,7 @@ static bool cf_get_int_const(MLIR_Context *ctx, MLIR_ValueHandle v, int64_t *out
         return false;
     }
     if (w < 64) val = (int64_t)((uint64_t)val & ((1ull << w) - 1ull));
-    *out = val;
+    if (out) *out = val;
     if (out_w) *out_w = w;
     return true;
 }

@@ -745,8 +745,13 @@ static void l2r_promote_region(MLIR_Context *ctx, MLIR_RegionHandle region, size
                 continue;
             }
             L2R_ERASE(op);
-            // Creating phis may insert zero consts into this block.
-            nops = MLIR_GetBlockNumOps(ctx, blk);
+            // Creating phis may insert zero consts at index 0 of this block,
+            // shifting subsequent ops right by `new_nops - nops`.
+            size_t new_nops = MLIR_GetBlockNumOps(ctx, blk);
+            if (new_nops > nops) {
+                j += new_nops - nops;
+                nops = new_nops;
+            }
         }
     }
     // ---- Trivial-phi elimination + materialisation (skipped if no phis) ----
