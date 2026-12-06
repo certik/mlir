@@ -1,0 +1,87 @@
+extern int printf(const char *fmt, ...);
+
+struct Leaf { long long val; signed char sc; short sh; };
+struct Wrap { int pad[4]; struct Leaf lf; };
+
+// MOVN, mul by -1, 0 - x, ldrsb/ldrsh (imm + regoff), chained constant GEP.
+static long long neg_sext_gep(struct Wrap *w, const signed char *sb, const short *sh, int n) {
+    long long acc = -1LL;
+    int m1 = -1;
+    for (int i = 0; i < n; i++) {
+        int b = sb[i];
+        int h = sh[i];
+        int neg_b = 0 - b;
+        int mul_h = h * m1;
+        acc += (long long)neg_b + (long long)mul_h;
+    }
+    acc += (long long)w->lf.sc + (long long)w->lf.sh + w->lf.val;
+    return acc;
+}
+
+// Direct icmp->select fusion (1/0, 0/1, zero-reg, intervening add).
+static int select_cases(int a, int b, int x, int y) {
+    int c1 = (a < b) ? 1 : 0;
+    int c2 = (a == b) ? 0 : 1;
+    int c3 = (a > b) ? x : 0;
+    int sum = x + y;
+    int c4 = (a <= b) ? sum : y;
+    return c1 * 1000 + c2 * 100 + c3 * 10 + c4;
+}
+
+// 6-case jump table + threaded dispatch loop + nonneg32 sxtw elision.
+static int threaded_vm(const unsigned *code, int *regs) {
+    int pc = 0;
+    int trap = 0;
+    int steps = 0;
+    for (;;) {
+        if (trap) {
+            trap = 0;
+            steps += 100;
+        }
+        unsigned ins = code[pc++];
+        unsigned op = ins & 0x7fu;
+        unsigned ra = (ins >> 7) & 0xffu;
+        unsigned rb = (ins >> 16) & 0xffu;
+        int imm = (int)(ins >> 24);
+        switch (op) {
+        case 0: regs[ra] = imm; break;
+        case 1: regs[ra] = regs[ra] + regs[rb]; break;
+        case 2: regs[ra] = regs[ra] - imm; break;
+        case 3: regs[ra] = regs[ra] * regs[rb]; break;
+        case 4: if (regs[ra] > 0) pc -= imm; break;
+        case 5: trap = 1; break;
+        case 6: return regs[ra] + steps;
+        default: return -999;
+        }
+        steps++;
+    }
+}
+
+int main(void) {
+    struct Wrap w;
+    w.lf.val = 1000LL;
+    w.lf.sc = -12;
+    w.lf.sh = -300;
+    signed char sb[4] = {-128, -1, 0, 127};
+    short sh[4] = {-32768, -1, 1, 32767};
+    printf("neg=%lld\n", neg_sext_gep(&w, sb, sh, 4));
+
+    printf("sel=%d %d %d\n",
+           select_cases(1, 5, 7, 3),
+           select_cases(5, 5, 7, 3),
+           select_cases(9, 5, 7, 3));
+
+    // Program: r0=10, r1=3, r2=0; loop: r2+=r1, r0-=1, if r0>0 goto loop; trap; return r2
+    unsigned code[8];
+    code[0] = 0u | (0u << 7) | (10u << 24);
+    code[1] = 0u | (1u << 7) | (3u << 24);
+    code[2] = 0u | (2u << 7) | (0u << 24);
+    code[3] = 1u | (2u << 7) | (1u << 16);
+    code[4] = 2u | (0u << 7) | (1u << 24);
+    code[5] = 4u | (0u << 7) | (3u << 24);
+    code[6] = 5u;
+    code[7] = 6u | (2u << 7);
+    int regs[4] = {0, 0, 0, 0};
+    printf("vm=%d\n", threaded_vm(code, regs));
+    return 0;
+}

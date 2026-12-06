@@ -83,16 +83,22 @@ static uint32_t arm64_csel(uint8_t rd, uint8_t rn, uint8_t rm,
                 | (((uint32_t)cond & 0xfu) << 12)
                 | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rd & 0x1f);
 }
+// MOVN Rd, #imm16, LSL #(hw*16)
+static uint32_t arm64_movn(uint8_t rd, uint16_t imm16, uint8_t hw, bool sf) {
+    uint32_t base = sf ? 0x92800000u : 0x12800000u;
+    return base | ((uint32_t)(hw & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u);
+}
 // B  imm26 ; PC-relative (imm26 holds byte_offset / 4, sign-extended).
 static uint32_t arm64_adr(uint8_t rd, int32_t imm) {
     uint32_t u = (uint32_t)imm;
     uint32_t immlo = u & 3u;
     uint32_t immhi = (u >> 2) & 0x7ffffu;
-    return 0x10000000u | immlo | (immhi << 5) | (rd & 31u);
+    return 0x10000000u | (immlo << 29) | (immhi << 5) | (rd & 31u);
 }
-// LDRSW Xt, [Xn, Xm, LSL #2]
+// LDRSW Xt, [Xn, Wm, UXTW #2] — zero-extends index (safe for 32-bit and 64-bit
+// indices bounded to 0..511 by the jump-table guard).
 static uint32_t arm64_ldrsw_reg_lsl2(uint8_t rt, uint8_t rn, uint8_t rm) {
-    return 0xb8a07800u | ((uint32_t)(rm & 31u) << 16) |
+    return 0xb8a05800u | ((uint32_t)(rm & 31u) << 16) |
            ((uint32_t)(rn & 31u) << 5) | (rt & 31u);
 }
 static uint32_t arm64_br(uint8_t rn) {
@@ -190,6 +196,12 @@ static uint32_t arm64_ldrb_imm(uint8_t rt, uint8_t rn, uint16_t off_bytes) {
     return 0x39400000u | (((uint32_t)off_bytes & 0xfffu) << 10)
                        | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rt & 0x1f);
 }
+// LDRSB Wt/Xt, [Xn, #pimm] (1-byte sign-extend load, unscaled imm12).
+static uint32_t arm64_ldrsb_imm(uint8_t rt, uint8_t rn, uint16_t off_bytes, bool sf) {
+    uint32_t base = sf ? 0x39800000u : 0x39c00000u;
+    return base | (((uint32_t)off_bytes & 0xfffu) << 10)
+                | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rt & 0x1f);
+}
 // STRH Wt, [Xn, #pimm]  (2-byte store, imm12 scaled by 2).
 static uint32_t arm64_strh_imm(uint8_t rt, uint8_t rn, uint16_t off_bytes) {
     return 0x79000000u | (((uint32_t)(off_bytes >> 1) & 0xfffu) << 10)
@@ -199,6 +211,12 @@ static uint32_t arm64_strh_imm(uint8_t rt, uint8_t rn, uint16_t off_bytes) {
 static uint32_t arm64_ldrh_imm(uint8_t rt, uint8_t rn, uint16_t off_bytes) {
     return 0x79400000u | (((uint32_t)(off_bytes >> 1) & 0xfffu) << 10)
                        | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rt & 0x1f);
+}
+// LDRSH Wt/Xt, [Xn, #pimm] (2-byte sign-extend load, imm12 scaled by 2).
+static uint32_t arm64_ldrsh_imm(uint8_t rt, uint8_t rn, uint16_t off_bytes, bool sf) {
+    uint32_t base = sf ? 0x79800000u : 0x79c00000u;
+    return base | (((uint32_t)(off_bytes >> 1) & 0xfffu) << 10)
+                | ((uint32_t)(rn & 0x1f) << 5) | (uint32_t)(rt & 0x1f);
 }
 // ---- register-offset loads/stores: <op> Rt, [Xn, Wm, UXTW #0] -------
 // Rm carries a wasm i32 linear-memory index. It must be treated as a
@@ -241,11 +259,11 @@ static uint32_t arm64_strb_reg(uint8_t rt, uint8_t rn, uint8_t rm) {
 //   str w0,[x1,w2,sxtw #2] = b822c820, ldr x0,[x1,w2,sxtw #3] = f862d820.
 static uint32_t arm64_ldst_regoff(uint8_t rt, uint8_t rn, uint8_t rm,
                                   unsigned size, unsigned shift, bool sxtw,
-                                  bool store) {
+                                  bool store, bool sext, bool sf) {
     uint32_t sz = size == 1 ? 0u : size == 2 ? 1u : size == 4 ? 2u : 3u;
     uint32_t option = sxtw ? 6u : 3u;
     uint32_t S = shift ? 1u : 0u;
-    uint32_t opc = store ? 0u : 1u;
+    uint32_t opc = store ? 0u : sext ? (sf ? 2u : 3u) : 1u;
     return (sz << 30)
          | (0x7u << 27)
          | (opc << 22)
@@ -643,7 +661,10 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint16_t im = (uint16_t)attr_i(ctx, op, MLIR_KEY_IMM16);
                 uint8_t hw  = (uint8_t)attr_i(ctx, op, MLIR_KEY_HW);
                 bool   sf   = attr_b(ctx, op, MLIR_KEY_SF);
-                emit_word(&out->code, arm64_movz(rd, im, hw, sf));
+                bool is_movn = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                emit_word(&out->code, is_movn ? arm64_movn(rd, im, hw, sf)
+                                              : arm64_movz(rd, im, hw, sf));
                 break;
             }
             case OP_TYPE_AARCH64_MOVK: {
@@ -780,7 +801,11 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t  rt = (uint8_t)attr_i(ctx, op, MLIR_KEY_RT);
                 uint8_t  rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint16_t of = (uint16_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
-                emit_word(&out->code, arm64_ldrb_imm(rt, rn, of));
+                bool sext = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                bool sf = attr_b(ctx, op, MLIR_KEY_SF);
+                emit_word(&out->code, sext ? arm64_ldrsb_imm(rt, rn, of, sf)
+                                           : arm64_ldrb_imm(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_STRH_IMM: {
@@ -794,7 +819,11 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t  rt = (uint8_t)attr_i(ctx, op, MLIR_KEY_RT);
                 uint8_t  rn = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint16_t of = (uint16_t)attr_i(ctx, op, MLIR_KEY_OFF_BYTES);
-                emit_word(&out->code, arm64_ldrh_imm(rt, rn, of));
+                bool sext = MLIR_OpHasInlineI64(ctx, op) &&
+                    ((((uint64_t)MLIR_GetOpInlineI64(ctx, op) >> 31) & 1u) != 0);
+                bool sf = attr_b(ctx, op, MLIR_KEY_SF);
+                emit_word(&out->code, sext ? arm64_ldrsh_imm(rt, rn, of, sf)
+                                           : arm64_ldrh_imm(rt, rn, of));
                 break;
             }
             case OP_TYPE_AARCH64_LDR_W_REG: {
@@ -844,18 +873,22 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t rt = (uint8_t)(v & 31u);
                 uint8_t rn = (uint8_t)((v >> 6) & 31u);
                 uint8_t rm = (uint8_t)((v >> 12) & 31u);
-                bool sxtw = ((v >> 18) & 63u) != 0;
+                unsigned r3 = (unsigned)((v >> 18) & 63u);
+                bool sxtw = (r3 & 1u) != 0;
+                bool sext = (r3 & 2u) != 0;
                 unsigned shift = (unsigned)((v >> 24) & 63u);
+                bool sf = ((v >> 30) & 1u) != 0;
                 bool store = ((v >> 31) & 1u) != 0;
                 unsigned size = (unsigned)(v >> 32);
                 unsigned expect = size == 1 ? 0u : size == 2 ? 1u : size == 4 ? 2u : 3u;
                 if ((size != 1 && size != 2 && size != 4 && size != 8) ||
-                    (shift != 0 && shift != expect)) {
+                    (shift != 0 && shift != expect) ||
+                    (sext && (store || (size != 1 && size != 2)))) {
                     fprintf(stderr, "aarch64->macho: bad ldst_regoff size %u shift %u\n",
                             size, shift);
                     return false;
                 }
-                emit_word(&out->code, arm64_ldst_regoff(rt, rn, rm, size, shift, sxtw, store));
+                emit_word(&out->code, arm64_ldst_regoff(rt, rn, rm, size, shift, sxtw, store, sext, sf));
                 break;
             }
             case OP_TYPE_AARCH64_STP_X:
@@ -1119,6 +1152,17 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 uint8_t idx = (uint8_t)attr_i(ctx, op, MLIR_KEY_RN);
                 uint32_t span = (uint32_t)attr_i(ctx, op, MLIR_KEY_IMM12);
                 size_t ns = MLIR_GetOpNumSuccessors(ctx, op);
+                if (span == 0 && ns == 1) {
+                    // Shared jump-table reference: adr x16, <owner table>
+                    uint32_t adr_off = (uint32_t)out->code.len;
+                    emit_word(&out->code, arm64_adr(16, 0));
+                    ef_add_jt(out, adr_off, 0xFFFFFFFFu,
+                              MLIR_GetOpSuccessor(ctx, op, 0));
+                    emit_word(&out->code, arm64_ldrsw_reg_lsl2(17, 16, idx));
+                    emit_word(&out->code, arm64_add_reg(16, 16, 17, true));
+                    emit_word(&out->code, arm64_br(16));
+                    break;
+                }
                 if (span < 2 || span > 512 || ns != span) {
                     fprintf(stderr, "aarch64: bad jump table\n");
                     return false;
@@ -1129,6 +1173,8 @@ bool emit_aarch64_func(MLIR_Context *ctx, MLIR_OpHandle fn, MachineFunc *out) {
                 emit_word(&out->code, arm64_add_reg(16, 16, 17, true));
                 emit_word(&out->code, arm64_br(16));
                 uint32_t base = (uint32_t)out->code.len;
+                // Record table-owner directory entry for shared JTAB clones.
+                ef_add_jt(out, 0xFFFFFFFFu, base, blk);
                 for (uint32_t k = 0; k < span; k++) {
                     uint32_t slot = (uint32_t)out->code.len;
                     emit_word(&out->code, 0);
@@ -1601,6 +1647,31 @@ bool patch_branches(MachineFunc *e) {
         }
         for (size_t i = 0; i < e->n_jt && ok; i++) {
             MachineJTabSlot *s = &e->jt[i];
+            if (s->fn_off == 0xFFFFFFFFu) continue; // table-base directory entry
+            if (s->base_off == 0xFFFFFFFFu) {
+                // Shared JTAB reference: patch `adr x16, <table_base - adr_off>`.
+                int dir = -1;
+                for (size_t k = 0; k < e->n_jt; k++) {
+                    if (e->jt[k].fn_off == 0xFFFFFFFFu && e->jt[k].target == s->target) {
+                        dir = (int)k; break;
+                    }
+                }
+                if (dir < 0) {
+                    fprintf(stderr, "aarch64: shared jump table owner missing\n");
+                    ok = false;
+                    break;
+                }
+                uint32_t base = NEWOFF(e->jt[dir].base_off);
+                uint32_t adr_off = NEWOFF(s->fn_off);
+                int32_t diff = (int32_t)base - (int32_t)adr_off;
+                if (diff < -1048576 || diff > 1048575) {
+                    fprintf(stderr, "aarch64: shared jump table out of ADR range (%d)\n", diff);
+                    ok = false;
+                    break;
+                }
+                a64_write_word(e, adr_off, arm64_adr(16, diff));
+                continue;
+            }
             int idx = -1;
             for (size_t k = 0; k < e->n_bp; k++)
                 if (e->bp[k].blk == s->target) { idx = (int)k; break; }
