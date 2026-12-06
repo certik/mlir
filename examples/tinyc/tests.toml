@@ -1953,3 +1953,19 @@ targets = ["macho"]
 macho_backends = ["llvm"]
 tinyc_flags = ["-O2"]
 expected_stdout = "mem=1 tc=50 dp=-473 dfa=1019 vf=13229\n"
+
+[[test]]
+name = "aarch64_o2_slice4"
+# Exercise AArch64 -O2 Slice 4 optimizations: overlapping memmove, dynamic
+# non-zero memset, zero-loop lt4 memcpy, 32/64-bit magic div/rem + fusion,
+# indirect-call loop specialization with mid-loop mutation guard, scalar memcpy
+# mem2reg, union-sound load_cse, non-escaped global LICM + cond-preheader
+# ADDRESSOF hoist/pinning, early-exit iv_widen peel, multi-lane movn/movz,
+# MADD/MSUB + 4x reduction + cneg + 2-var if-conversion, stack-only leaf frame
+# elision (no_fp_lr) + nargs>8 fallback, pure-guard slowpath splitting, cold
+# void tail outlining, indirect tail calls, dom_edge_icmp polarity, non-loop
+# small switches, ANDS+b.ne, rev/rev16/sxth/sxtb, and single-call-site inlining.
+targets = ["macho"]
+macho_backends = ["llvm"]
+tinyc_flags = ["-O2"]
+expected_stdout = "mem=1 div=14691663942453395184 ind=3602 sc=624845760 lp=3587 ar=-1337 lf=11218411664738194070 sp=1,-2,-1,80,83 tc=252 dom=101011 cls=969403732 rev=4600413897 wrap=573\n"

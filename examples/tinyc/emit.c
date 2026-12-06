@@ -6341,9 +6341,6 @@ static void emit_stmt(E *e, Scope *sc, Stmt *st) {
                 sy->sdef = sd;
                 MLIR_TypeHandle st_ty = find_struct_type(e, sd);
                 sy->addr = emit_alloca(e, st_ty);
-                int32_t *prefix = arena_new_array(e->arena, int32_t, 1);
-                prefix[0] = 0;
-                emit_struct_zero(e, sy->addr, st_ty, sd, prefix, 1);
                 if (st->expr) {
                     // Struct rhs from a struct-returning call: `S x = f(...)`.
                     if (st->expr->kind == EX_CALL) {
@@ -6373,6 +6370,9 @@ static void emit_stmt(E *e, Scope *sc, Stmt *st) {
                         EMIT_ERR(e, "struct initializer must be a "
                                     "matching compound literal");
                     } else {
+                        int32_t *prefix = arena_new_array(e->arena, int32_t, 1);
+                        prefix[0] = 0;
+                        emit_struct_zero(e, sy->addr, st_ty, sd, prefix, 1);
                         size_t n = st->expr->extra->args.size;
                         if (n > sd->fields.size) {
                             EMIT_ERR(e, "too many initializers");

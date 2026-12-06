@@ -206,6 +206,104 @@ static size_t l2r_alloca_index(M *m, MLIR_ValueHandle v) {
     return (size_t)-1;
 }
 
+static uint32_t l2r_scalar_bytes(MLIR_Context *ctx, MLIR_TypeHandle ty) {
+    MLIR_TypeKind tk = MLIR_GetTypeKind(ctx, ty);
+    if (tk == MLIR_TYPE_KIND_INTEGER) {
+        uint32_t w = MLIR_GetTypeWidth(ctx, ty);
+        if (w == 8) return 1;
+        if (w == 16) return 2;
+        if (w == 32) return 4;
+        if (w == 64) return 8;
+        return 0;
+    }
+    if (tk == MLIR_TYPE_KIND_FLOAT) {
+        uint32_t w = MLIR_GetTypeWidth(ctx, ty);
+        return (w == 32) ? 4 : (w == 64 ? 8 : 0);
+    }
+    if (tk == MLIR_TYPE_KIND_LLVM_POINTER) return 8;
+    return 0;
+}
+
+static bool l2r_is_memcpy_of_size(MLIR_Context *ctx, MLIR_OpHandle op, uint32_t want_sz) {
+    MLIR_OpType t = MLIR_GetOpType(ctx, op);
+    if (t != OP_TYPE_LLVM_CALL && t != OP_TYPE_FUNC_CALL) return false;
+    if (MLIR_GetOpNumOperands(ctx, op) != 3) return false;
+    MLIR_AttributeHandle ca = MLIR_GetOpAttr(ctx, op, MLIR_KEY_CALLEE);
+    if (!ca) ca = MLIR_GetOpAttr(ctx, op, MLIR_KEY_CALLEE_NAME);
+    if (!ca) return false;
+    string cn = MLIR_GetAttributeString(ctx, ca);
+    if (cn.size && cn.str[0] == '@') { cn.str++; cn.size--; }
+    bool is_mc = (cn.size == 6 && memcmp(cn.str, "memcpy", 6) == 0) ||
+                 (cn.size == 11 && memcmp(cn.str, "base_memcpy", 11) == 0);
+    if (!is_mc) return false;
+    if (MLIR_GetOpOperand(ctx, op, 0) == MLIR_GetOpOperand(ctx, op, 1)) return false;
+    if (MLIR_GetOpNumResults(ctx, op) == 1 &&
+        MLIR_GetValueFirstUse(ctx, MLIR_GetOpResult(ctx, op, 0)) != MLIR_INVALID_HANDLE)
+        return false;
+    MLIR_ValueHandle szv = MLIR_GetOpOperand(ctx, op, 2);
+    MLIR_OpHandle szd = MLIR_GetValueDefiningOp(ctx, szv);
+    if (szd == MLIR_INVALID_HANDLE || MLIR_GetOpType(ctx, szd) != OP_TYPE_LLVM_MLIR_CONSTANT)
+        return false;
+    MLIR_AttributeHandle va = MLIR_GetOpAttr(ctx, szd, MLIR_KEY_VALUE);
+    if (!va) return false;
+    return MLIR_GetAttributeInteger(ctx, va) == (int64_t)want_sz;
+}
+
+static void l2r_rewrite_scalar_memcpy(MLIR_Context *ctx, MLIR_RegionHandle region,
+                                      size_t na, MLIR_ValueHandle *alloca_res,
+                                      MLIR_TypeHandle *elemty) {
+    if (!MLIR_HasContextDefUseTracking(ctx)) return;
+    for (size_t ai = 0; ai < na; ai++) {
+        uint32_t esz = l2r_scalar_bytes(ctx, elemty[ai]);
+        if (esz == 0) continue;
+        MLIR_OpHandle mcs[16];
+        size_t nmc = 0;
+        bool ok_all = true;
+        for (MLIR_UseHandle u = MLIR_GetValueFirstUse(ctx, alloca_res[ai]);
+             u != MLIR_INVALID_HANDLE; u = MLIR_GetUseNext(ctx, u)) {
+            MLIR_OpHandle op = MLIR_GetUseOwner(ctx, u);
+            size_t k = MLIR_GetUseOperandIndex(ctx, u);
+            MLIR_BlockHandle ob = MLIR_GetOpParentBlock(ctx, op);
+            if (ob == MLIR_INVALID_HANDLE || MLIR_GetBlockParentRegion(ctx, ob) != region) {
+                ok_all = false; break;
+            }
+            MLIR_OpType t = MLIR_GetOpType(ctx, op);
+            if (t == OP_TYPE_LLVM_LOAD && k == 0 &&
+                MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, op, 0)) == elemty[ai]) continue;
+            if (t == OP_TYPE_LLVM_STORE && k == 1 &&
+                MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, op, 0)) == elemty[ai]) continue;
+            if ((k == 0 || k == 1) && l2r_is_memcpy_of_size(ctx, op, esz) && nmc < 16) {
+                mcs[nmc++] = op;
+                continue;
+            }
+            ok_all = false; break;
+        }
+        if (!ok_all || nmc == 0) continue;
+        MLIR_LocationHandle loc = l2r_unkloc(ctx);
+        for (size_t m = 0; m < nmc; m++) {
+            MLIR_OpHandle mc = mcs[m];
+            MLIR_BlockHandle blk = MLIR_GetOpParentBlock(ctx, mc);
+            MLIR_ValueHandle dst = MLIR_GetOpOperand(ctx, mc, 0);
+            MLIR_ValueHandle src = MLIR_GetOpOperand(ctx, mc, 1);
+            MLIR_OpSpec lsp; memset(&lsp, 0, sizeof(lsp));
+            lsp.type = OP_TYPE_LLVM_LOAD;
+            lsp.operands = &src; lsp.n_operands = 1;
+            lsp.result_types = &elemty[ai]; lsp.n_results = 1;
+            lsp.loc = loc;
+            MLIR_OpHandle ld = MLIR_CreateOpFromSpec(ctx, &lsp);
+            MLIR_InsertOpBefore(ctx, blk, ld, mc);
+            MLIR_ValueHandle sops[2] = { MLIR_GetOpResult(ctx, ld, 0), dst };
+            MLIR_OpSpec ssp; memset(&ssp, 0, sizeof(ssp));
+            ssp.type = OP_TYPE_LLVM_STORE;
+            ssp.operands = sops; ssp.n_operands = 2;
+            ssp.loc = loc;
+            MLIR_OpHandle st = MLIR_CreateOpFromSpec(ctx, &ssp);
+            MLIR_InsertOpBefore(ctx, blk, st, mc);
+            MLIR_EraseOp(ctx, mc);
+        }
+    }
+}
+
 // Recursively mark allocas as non-promotable when their pointer escapes.
 // An alloca is promotable only if every use of its result is a TOP-LEVEL
 // (direct child of the function region) llvm.load (operand 0) or llvm.store
@@ -486,6 +584,7 @@ static void l2r_promote_region(MLIR_Context *ctx, MLIR_RegionHandle region, size
     uint8_t blk_flags_stk[256];
     uint8_t *blk_flags = NULL;
     if (tracked) {
+        l2r_rewrite_scalar_memcpy(ctx, region, na, alloca_res, m.elemty);
         blk_flags = nb <= 256 ? blk_flags_stk : (uint8_t *)malloc(nb);
         memset(blk_flags, 0, nb);
         for (size_t ai = 0; ai < na; ai++) {
@@ -646,8 +745,13 @@ static void l2r_promote_region(MLIR_Context *ctx, MLIR_RegionHandle region, size
                 continue;
             }
             L2R_ERASE(op);
-            // Creating phis may insert zero consts into this block.
-            nops = MLIR_GetBlockNumOps(ctx, blk);
+            // Creating phis may insert zero consts at index 0 of this block,
+            // shifting subsequent ops right by `new_nops - nops`.
+            size_t new_nops = MLIR_GetBlockNumOps(ctx, blk);
+            if (new_nops > nops) {
+                j += new_nops - nops;
+                nops = new_nops;
+            }
         }
     }
     // ---- Trivial-phi elimination + materialisation (skipped if no phis) ----
@@ -828,6 +932,8 @@ typedef struct {
     MLIR_TypeHandle  *a_elem;    // aggregate element type
     MLIR_TypeHandle  *a_ptrty;   // alloca result type (!llvm.ptr)
     bool             *a_split;   // still splittable
+    bool             *a_direct0; // has direct load/store of zero-offset scalar leaf
+    MLIR_ValueHandle *a_d0val;   // scalar alloca for direct field-0 accesses
     // per-alloca list of created (path -> scalar) for dedup
     int              *a_nfield;
     int32_t          *a_fpath;   // flat: entry e occupies [e*SROA_MAX_PATH ..]
@@ -880,6 +986,79 @@ static bool sroa_leaf_type(MLIR_Context *ctx, MLIR_TypeHandle agg, const int32_t
     return true;
 }
 
+// Walk index 0 repeatedly through nested structs/arrays until reaching a
+// scalar leaf. Sets *out_leaf and *out_len (total path length including the
+// leading element-0 index, so >= 2). Returns false if empty or too deep.
+static bool sroa_zero_leaf_type(MLIR_Context *ctx, MLIR_TypeHandle agg,
+                                MLIR_TypeHandle *out_leaf, int *out_len) {
+    MLIR_TypeHandle cur = agg;
+    int len = 1;
+    while (len < SROA_MAX_PATH) {
+        MLIR_TypeKind tk = MLIR_GetTypeKind(ctx, cur);
+        if (tk == MLIR_TYPE_KIND_LLVM_STRUCT) {
+            if (MLIR_GetTypeLLVMStructNumFields(ctx, cur) == 0) return false;
+            cur = MLIR_GetTypeLLVMStructField(ctx, cur, 0);
+            len++;
+        } else if (tk == MLIR_TYPE_KIND_LLVM_ARRAY) {
+            if (MLIR_GetTypeNumElements(ctx, cur) == 0) return false;
+            cur = MLIR_GetTypeElement(ctx, cur);
+            len++;
+        } else {
+            break;
+        }
+    }
+    MLIR_TypeKind fk = MLIR_GetTypeKind(ctx, cur);
+    if (len < 2 || fk == MLIR_TYPE_KIND_LLVM_STRUCT || fk == MLIR_TYPE_KIND_LLVM_ARRAY)
+        return false;
+    *out_leaf = cur;
+    *out_len = len;
+    return true;
+}
+
+// Resolve a constant GEP on an aggregate alloca of type `agg` into a canonical
+// index path rooted at `agg`. Handles GEPs whose elem_type is `agg` directly OR
+// a zero-offset nested aggregate subtype (created when constfold eliminates an
+// outer zero-offset `gep %Outer, %alloca, 0, 0`).
+static bool sroa_resolve_gep(MLIR_Context *ctx, MLIR_OpHandle op, MLIR_TypeHandle agg,
+                             int32_t *out_path, int *out_len, MLIR_TypeHandle *out_leaf) {
+    MLIR_AttributeHandle ria = MLIR_GetOpAttr(ctx, op, MLIR_KEY_RAW_CONSTANT_INDICES);
+    if (ria == MLIR_INVALID_HANDLE) return false;
+    int32_t raw[SROA_MAX_PATH];
+    int nraw = 0;
+    if (!sroa_parse_indices(ctx, ria, raw, SROA_MAX_PATH, &nraw)) return false;
+    if (nraw < 2 || raw[0] != 0) return false;
+
+    int prefix = 0;
+    MLIR_AttributeHandle ea = MLIR_GetOpAttr(ctx, op, MLIR_KEY_ELEM_TYPE);
+    if (ea != MLIR_INVALID_HANDLE) {
+        MLIR_TypeHandle get = MLIR_GetAttributeTypeValue(ctx, ea);
+        MLIR_TypeHandle cur = agg;
+        while (cur != get) {
+            MLIR_TypeKind tk = MLIR_GetTypeKind(ctx, cur);
+            if (tk == MLIR_TYPE_KIND_LLVM_STRUCT &&
+                MLIR_GetTypeLLVMStructNumFields(ctx, cur) > 0) {
+                cur = MLIR_GetTypeLLVMStructField(ctx, cur, 0);
+                prefix++;
+            } else if (tk == MLIR_TYPE_KIND_LLVM_ARRAY &&
+                       MLIR_GetTypeNumElements(ctx, cur) > 0) {
+                cur = MLIR_GetTypeElement(ctx, cur);
+                prefix++;
+            } else {
+                return false;
+            }
+            if (prefix + nraw > SROA_MAX_PATH) return false;
+        }
+    }
+    int tot = prefix + nraw;
+    if (tot > SROA_MAX_PATH) return false;
+    out_path[0] = 0;
+    for (int i = 0; i < prefix; i++) out_path[1 + i] = 0;
+    for (int i = 1; i < nraw; i++) out_path[prefix + i] = raw[i];
+    if (!sroa_leaf_type(ctx, agg, out_path, tot, out_leaf)) return false;
+    *out_len = tot;
+    return true;
+}
+
 static size_t sroa_aidx(S *s, MLIR_ValueHandle v) {
     uintptr_t a;
     if (hmap_get(&s->aidx, (uintptr_t)v, &a)) return (size_t)a;
@@ -906,17 +1085,12 @@ static void sroa_scan_uses(S *s, MLIR_BlockHandle blk, bool nested) {
                 for (size_t k = 1; k < no; k++)
                     if (sroa_aidx(s, MLIR_GetOpOperand(s->ctx, op, k)) != (size_t)-1)
                         s->a_split[sroa_aidx(s, MLIR_GetOpOperand(s->ctx, op, k))] = false;
-                MLIR_AttributeHandle ria = MLIR_GetOpAttr(s->ctx, op, MLIR_KEY_RAW_CONSTANT_INDICES);
                 int32_t idx[SROA_MAX_PATH]; int nidx = 0;
-                bool okpath = ria != MLIR_INVALID_HANDLE &&
-                    sroa_parse_indices(s->ctx, ria,
-                                       idx, SROA_MAX_PATH, &nidx);
                 MLIR_TypeHandle leaf = MLIR_INVALID_HANDLE;
                 // A constant-only GEP has exactly one operand (the base); every
                 // index lives in rawConstantIndices. Dynamic indices add operands.
-                bool allconst = (no == 1) && okpath;
-                bool good = allconst &&
-                    sroa_leaf_type(s->ctx, s->a_elem[ai], idx, nidx, &leaf);
+                bool good = (no == 1) &&
+                    sroa_resolve_gep(s->ctx, op, s->a_elem[ai], idx, &nidx, &leaf);
                 if (!good) { s->a_split[ai] = false; continue; }
                 if (s->ng == s->gcap) {
                     s->gcap = s->gcap ? s->gcap * 2 : 256;
@@ -933,6 +1107,37 @@ static void sroa_scan_uses(S *s, MLIR_BlockHandle blk, bool nested) {
                 g->valid = true;
                 hmap_put(&s->gidx, (uintptr_t)g->res, (uintptr_t)s->ng);
                 s->ng++;
+                continue;
+            }
+        }
+        // Direct load/store of the zero-offset scalar leaf (produced when
+        // constfold eliminates `gep %Struct, %alloca, 0, 0`).
+        if (!nested && t == OP_TYPE_LLVM_LOAD && no == 1) {
+            size_t ai = sroa_aidx(s, MLIR_GetOpOperand(s->ctx, op, 0));
+            if (ai != (size_t)-1) {
+                MLIR_TypeHandle zl = MLIR_INVALID_HANDLE; int zlen = 0;
+                if (sroa_zero_leaf_type(s->ctx, s->a_elem[ai], &zl, &zlen) &&
+                    MLIR_GetValueType(s->ctx, MLIR_GetOpResult(s->ctx, op, 0)) == zl) {
+                    s->a_direct0[ai] = true;
+                } else {
+                    s->a_split[ai] = false;
+                }
+                continue;
+            }
+        }
+        if (!nested && t == OP_TYPE_LLVM_STORE && no == 2) {
+            size_t ai_val = sroa_aidx(s, MLIR_GetOpOperand(s->ctx, op, 0));
+            size_t ai_ptr = sroa_aidx(s, MLIR_GetOpOperand(s->ctx, op, 1));
+            if (ai_val != (size_t)-1) s->a_split[ai_val] = false;
+            if (ai_ptr != (size_t)-1) {
+                MLIR_TypeHandle zl = MLIR_INVALID_HANDLE; int zlen = 0;
+                if (ai_val == (size_t)-1 &&
+                    sroa_zero_leaf_type(s->ctx, s->a_elem[ai_ptr], &zl, &zlen) &&
+                    MLIR_GetValueType(s->ctx, MLIR_GetOpOperand(s->ctx, op, 0)) == zl) {
+                    s->a_direct0[ai_ptr] = true;
+                } else {
+                    s->a_split[ai_ptr] = false;
+                }
                 continue;
             }
         }
@@ -1052,13 +1257,25 @@ static void sroa_rewrite(S *s, MLIR_BlockHandle blk) {
         MLIR_OpHandle op = MLIR_GetBlockOp(s->ctx, blk, j);
         MLIR_OpType t = MLIR_GetOpType(s->ctx, op);
         if (t == OP_TYPE_LLVM_LOAD) {
-            size_t gi = sroa_gidx(s, MLIR_GetOpOperand(s->ctx, op, 0));
+            MLIR_ValueHandle ptr = MLIR_GetOpOperand(s->ctx, op, 0);
+            size_t gi = sroa_gidx(s, ptr);
             if (gi != (size_t)-1 && s->geps[gi].scalar != MLIR_INVALID_HANDLE)
                 MLIR_SetOpOperand(s->ctx, op, 0, s->geps[gi].scalar);
+            else {
+                size_t ai = sroa_aidx(s, ptr);
+                if (ai != (size_t)-1 && s->a_d0val[ai] != MLIR_INVALID_HANDLE)
+                    MLIR_SetOpOperand(s->ctx, op, 0, s->a_d0val[ai]);
+            }
         } else if (t == OP_TYPE_LLVM_STORE && MLIR_GetOpNumOperands(s->ctx, op) >= 2) {
-            size_t gi = sroa_gidx(s, MLIR_GetOpOperand(s->ctx, op, 1));
+            MLIR_ValueHandle ptr = MLIR_GetOpOperand(s->ctx, op, 1);
+            size_t gi = sroa_gidx(s, ptr);
             if (gi != (size_t)-1 && s->geps[gi].scalar != MLIR_INVALID_HANDLE)
                 MLIR_SetOpOperand(s->ctx, op, 1, s->geps[gi].scalar);
+            else {
+                size_t ai = sroa_aidx(s, ptr);
+                if (ai != (size_t)-1 && s->a_d0val[ai] != MLIR_INVALID_HANDLE)
+                    MLIR_SetOpOperand(s->ctx, op, 1, s->a_d0val[ai]);
+            }
         }
         size_t nr = MLIR_GetOpNumRegions(s->ctx, op);
         for (size_t r = 0; r < nr; r++) {
@@ -1107,29 +1324,35 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
                 s.a_res   = malloc(s.acap * sizeof(*s.a_res));
                 s.a_size  = malloc(s.acap * sizeof(*s.a_size));
                 s.a_elem  = malloc(s.acap * sizeof(*s.a_elem));
-                s.a_ptrty = malloc(s.acap * sizeof(*s.a_ptrty));
-                s.a_split = malloc(s.acap * sizeof(*s.a_split));
+                s.a_ptrty   = malloc(s.acap * sizeof(*s.a_ptrty));
+                s.a_split   = malloc(s.acap * sizeof(*s.a_split));
+                s.a_direct0 = malloc(s.acap * sizeof(*s.a_direct0));
+                s.a_d0val   = malloc(s.acap * sizeof(*s.a_d0val));
                 hmap_init(&s.aidx, 32);
                 hmap_init(&s.gidx, 128);
             } else if (s.na == s.acap) {
                 s.acap <<= 1;
-                s.a_op    = realloc(s.a_op,    s.acap * sizeof(*s.a_op));
-                s.a_blk   = realloc(s.a_blk,   s.acap * sizeof(*s.a_blk));
-                s.a_res   = realloc(s.a_res,   s.acap * sizeof(*s.a_res));
-                s.a_size  = realloc(s.a_size,  s.acap * sizeof(*s.a_size));
-                s.a_elem  = realloc(s.a_elem,  s.acap * sizeof(*s.a_elem));
-                s.a_ptrty = realloc(s.a_ptrty, s.acap * sizeof(*s.a_ptrty));
-                s.a_split = realloc(s.a_split, s.acap * sizeof(*s.a_split));
+                s.a_op      = realloc(s.a_op,      s.acap * sizeof(*s.a_op));
+                s.a_blk     = realloc(s.a_blk,     s.acap * sizeof(*s.a_blk));
+                s.a_res     = realloc(s.a_res,     s.acap * sizeof(*s.a_res));
+                s.a_size    = realloc(s.a_size,    s.acap * sizeof(*s.a_size));
+                s.a_elem    = realloc(s.a_elem,    s.acap * sizeof(*s.a_elem));
+                s.a_ptrty   = realloc(s.a_ptrty,   s.acap * sizeof(*s.a_ptrty));
+                s.a_split   = realloc(s.a_split,   s.acap * sizeof(*s.a_split));
+                s.a_direct0 = realloc(s.a_direct0, s.acap * sizeof(*s.a_direct0));
+                s.a_d0val   = realloc(s.a_d0val,   s.acap * sizeof(*s.a_d0val));
             }
             size_t ai = s.na++;
             MLIR_ValueHandle res = MLIR_GetOpResult(ctx, op, 0);
-            s.a_op[ai]    = op;
-            s.a_blk[ai]   = blk;
-            s.a_res[ai]   = res;
-            s.a_size[ai]  = MLIR_GetOpOperand(ctx, op, 0);
-            s.a_elem[ai]  = et;
-            s.a_ptrty[ai] = MLIR_GetValueType(ctx, res);
-            s.a_split[ai] = true;
+            s.a_op[ai]      = op;
+            s.a_blk[ai]     = blk;
+            s.a_res[ai]     = res;
+            s.a_size[ai]    = MLIR_GetOpOperand(ctx, op, 0);
+            s.a_elem[ai]    = et;
+            s.a_ptrty[ai]   = MLIR_GetValueType(ctx, res);
+            s.a_split[ai]   = true;
+            s.a_direct0[ai] = false;
+            s.a_d0val[ai]   = MLIR_INVALID_HANDLE;
             hmap_put(&s.aidx, (uintptr_t)res, (uintptr_t)ai);
         }
     }
@@ -1140,6 +1363,9 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
     if (tracked) {
         // Phase 1 (O(uses)): classify direct uses of each aggregate alloca.
         for (size_t ai = 0; ai < s.na; ai++) {
+            MLIR_TypeHandle zleaf = MLIR_INVALID_HANDLE;
+            int zlen = 0;
+            bool has_zleaf = sroa_zero_leaf_type(ctx, s.a_elem[ai], &zleaf, &zlen);
             for (MLIR_UseHandle u = MLIR_GetValueFirstUse(ctx, s.a_res[ai]);
                  u != MLIR_INVALID_HANDLE; u = MLIR_GetUseNext(ctx, u)) {
                 MLIR_OpHandle op = MLIR_GetUseOwner(ctx, u);
@@ -1147,14 +1373,12 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
                 MLIR_BlockHandle ob = MLIR_GetOpParentBlock(ctx, op);
                 bool nested = (ob == MLIR_INVALID_HANDLE ||
                                MLIR_GetBlockParentRegion(ctx, ob) != region);
-                if (!nested && k == 0 && MLIR_GetOpType(ctx, op) == OP_TYPE_LLVM_GEP &&
+                MLIR_OpType ot = MLIR_GetOpType(ctx, op);
+                if (!nested && k == 0 && ot == OP_TYPE_LLVM_GEP &&
                     MLIR_GetOpNumOperands(ctx, op) == 1) {
-                    MLIR_AttributeHandle ria = MLIR_GetOpAttr(ctx, op, MLIR_KEY_RAW_CONSTANT_INDICES);
                     int32_t idx[SROA_MAX_PATH]; int nidx = 0;
                     MLIR_TypeHandle leaf = MLIR_INVALID_HANDLE;
-                    bool good = ria != MLIR_INVALID_HANDLE &&
-                        sroa_parse_indices(ctx, ria, idx, SROA_MAX_PATH, &nidx) &&
-                        sroa_leaf_type(ctx, s.a_elem[ai], idx, nidx, &leaf);
+                    bool good = sroa_resolve_gep(ctx, op, s.a_elem[ai], idx, &nidx, &leaf);
                     if (!good) { s.a_split[ai] = false; break; }
                     if (s.ng == s.gcap) {
                         s.gcap = s.gcap ? s.gcap * 2 : 256;
@@ -1170,6 +1394,12 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
                     for (int pi = 0; pi < nidx; pi++) g->path[pi] = idx[pi];
                     g->valid = true;
                     s.ng++;
+                } else if (!nested && has_zleaf && ot == OP_TYPE_LLVM_LOAD && k == 0 &&
+                           MLIR_GetValueType(ctx, MLIR_GetOpResult(ctx, op, 0)) == zleaf) {
+                    s.a_direct0[ai] = true;
+                } else if (!nested && has_zleaf && ot == OP_TYPE_LLVM_STORE && k == 1 &&
+                           MLIR_GetValueType(ctx, MLIR_GetOpOperand(ctx, op, 0)) == zleaf) {
+                    s.a_direct0[ai] = true;
                 } else {
                     s.a_split[ai] = false;
                     break;
@@ -1216,6 +1446,8 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
         int *cnt = calloc(s.na, sizeof(int));
         for (size_t gi = 0; gi < s.ng; gi++)
             if (s.geps[gi].valid) cnt[s.geps[gi].ai]++;
+        for (size_t ai = 0; ai < s.na; ai++)
+            if (s.a_split[ai] && s.a_direct0[ai]) cnt[ai]++;
         int off = 0;
         for (size_t ai = 0; ai < s.na; ai++) { s.a_foff[ai] = off; off += cnt[ai]; }
         free(cnt);
@@ -1231,22 +1463,41 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
         if (!g->valid || !s.a_split[g->ai]) { g->scalar = MLIR_INVALID_HANDLE; continue; }
         g->scalar = sroa_field_alloca(&s, g->ai, g->path, g->plen, g->leaf);
     }
+    for (size_t ai = 0; ai < s.na; ai++) {
+        if (!s.a_split[ai] || !s.a_direct0[ai]) continue;
+        MLIR_TypeHandle zleaf = MLIR_INVALID_HANDLE;
+        int zlen = 0;
+        if (sroa_zero_leaf_type(ctx, s.a_elem[ai], &zleaf, &zlen)) {
+            int32_t zpath[SROA_MAX_PATH];
+            for (int k = 0; k < zlen; k++) zpath[k] = 0;
+            s.a_d0val[ai] = sroa_field_alloca(&s, ai, zpath, zlen, zleaf);
+        }
+    }
 
     if (tracked) {
         for (size_t gi = 0; gi < s.ng; gi++) {
             if (s.geps[gi].scalar != MLIR_INVALID_HANDLE)
                 MLIR_ReplaceAllUsesOfValue(ctx, s.geps[gi].res, s.geps[gi].scalar);
         }
+        // Erase dead field GEPs first so remaining uses of split allocas are
+        // strictly the direct field-0 loads/stores.
+        for (size_t gi = 0; gi < s.ng; gi++) {
+            SroaGep *g = &s.geps[gi];
+            if (g->valid && s.a_split[g->ai]) MLIR_EraseOp(ctx, g->op);
+        }
+        for (size_t ai = 0; ai < s.na; ai++) {
+            if (s.a_split[ai] && s.a_d0val[ai] != MLIR_INVALID_HANDLE)
+                MLIR_ReplaceAllUsesOfValue(ctx, s.a_res[ai], s.a_d0val[ai]);
+        }
     } else {
         for (size_t bi = 0; bi < nb; bi++)
             sroa_rewrite(&s, MLIR_GetRegionBlock(ctx, region, bi));
+        for (size_t gi = 0; gi < s.ng; gi++) {
+            SroaGep *g = &s.geps[gi];
+            if (g->valid && s.a_split[g->ai]) MLIR_EraseOp(ctx, g->op);
+        }
     }
 
-    // Erase now-dead field GEPs, then the split aggregate allocas.
-    for (size_t gi = 0; gi < s.ng; gi++) {
-        SroaGep *g = &s.geps[gi];
-        if (g->valid && s.a_split[g->ai]) MLIR_EraseOp(ctx, g->op);
-    }
     for (size_t ai = 0; ai < s.na; ai++)
         if (s.a_split[ai]) MLIR_EraseOp(ctx, s.a_op[ai]);
 
@@ -1255,6 +1506,7 @@ static bool sroa_region(MLIR_Context *ctx, MLIR_RegionHandle region,
 done:
     free(s.a_op); free(s.a_blk); free(s.a_res); free(s.a_size);
     free(s.a_elem); free(s.a_ptrty); free(s.a_split);
+    free(s.a_direct0); free(s.a_d0val);
     free(s.geps);
     hmap_free(&s.aidx); hmap_free(&s.gidx);
     return saw_any_alloca;
