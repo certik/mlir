@@ -1,87 +1,90 @@
-m D l d l c l c o
-m ~ D f o
-m M l D ~ f o
-m 0 M ~ o
-m 1 M 0 h o
-m 2 1 1 e o
-m 4 2 2 e o
-m 8 4 4 e o
-m A 8 2 e o
-m B 8 8 e o
-m C B 8 e o
-m E B B e o
-m F E 8 e o
-m G E B e o
-m S l G e i l d j d l c l G e c o
-m O i D j S o
-m L j D 8 e i c o
-m # m L l 8 e c l C e c 8 e d l C e c B e d 0 l B e d o
-l C e # ?  l B e # @  8 # ^  B # "  0 # '
-m L j D ^ e i c o
-m # m L l ^ e c ? c ^ e d ? c " e d ' @ d o
-0 # 0  1 # 1  2 # 2  4 # 4  8 # 8  A # A  B # B  C # C  E # E  F # F  G # G  M # M
-m H l 8 e o
-m , H c d H c 8 e H d o
-m I A l C e c C e d o
-m ( L b , H c 0 , o I
-m ) H c S d o I
-m J j c i o
-m U L J , H c 0 , S H c S d o I
-m { H c o I
-m [ L b , H c 0 , S o I
-m ] L J , , H c S d o I
-m - ~ 1 e e o
-m = - ( 0 n ) 1 o
-m Z ( 0 n ) 1 o
-m & f ~ o
-m 5 D e D e D e D e D e o
-m u g g g g g g g g o
-8 1 - # 7
-8 5 1 - # X
-m r D 7 & S 7 ~ & c S { D [ 1 - S u S ] a X & o
-m \ { l E e c D 1 e l E e d r A = Z [ ] o I
+k k d k c k c k d k c k c f f g k d k c k c f g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g k d k c k c e k d k c k c e k d k c k c e k d l k c l 8 d k c l 8 k c e d
+l k c k d l k c l P d k c l P 8 e d
+k 8 e 8 e c k d P l L d k c l L 8 e d
+k k d k c k c k d k c k c f f k d P l M d k c l M 8 e d
+M M f k d P l 0 d k c l 0 8 e d
+M g M g f k d P l K d k c l K 8 e d
+K g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g g  k d P l 1 d k c l 1 8 e d
+1 1 e k d P l 2 d k c l 2 8 e d
+2 2 e k d P l 4 d k c l 4 8 e d
+8 2 e k d P l A d k c l A 8 e d
+8 8 e k d P l B d k c l B 8 e d
+B 8 e k d P l C d k c l C 8 e d
+B B e k d P l E d k c l E 8 e d
+E 8 e k d P l F d k c l F 8 e d
+E B e k d P l G d k c l G 8 e d
+k E e E e k d P l H d k c l H 8 e d
+H 8 e k d P l X d k c l X 8 e d
+E E e k d k c k c e k d k c k c e k d k c k c e k d k c k c e k d k c k c e k d P l U d k c l U 8 e d
+H E e E e H d
+L l , d H c l , 8 e d l H H c d H c 8 e H d l c H c d H c 8 e H d l d H c d H c 8 e H d l H H c d H c 8 e H d l c H c d H c 8 e H d l 8 H c d H c 8 e H d l e H c d H c 8 e H d l H H c d H c 8 e H d l d H c d H c 8 e H d l m H c d H c 8 e H d
+L l D d H c l D 8 e d l k , l d , l k , l c , l k , l c , l m ,
+L l S d H c l S 8 e d l k , l G , l e , l h , l k , l d , l i , l d , l k , l c , l k , l G , l e , l c , l m ,
+L l O d H c l O 8 e d l h , l D , l i , l S , l m ,
+L l ~ d H c l ~ 8 e d l D , l f , l m ,
+L l - d H c l - 8 e d l ~ , l 1 , l e , l e , l m ,
+L l r d H c l r 8 e d l i , l D , l 8 , l e , l h , l c , l m ,
+L l J d H c l J 8 e d l i , l c , l h , l m ,
+L l Q d H c l Q 8 e d l m , l m ,
+L l ! d H c l ! 8 e d l r , l Q , l 8 , l e , l c , l d , l Q , l m ,
+L l = d H c l = 8 e d l - , l b , H c C e , l 0 , l m , l 1 , l m ,
+L l o d H c l o 8 e d l l , l D , l X , l d , l L , l O , l d , l H , l c , l S , l 8 , l e , l d , H c l l , l D , l r , l q , l = , l b , H c 0 , l a , l r , l m , l , , l m , H c S d l D , l U , l e , l c , l b , H c 0 , l ! , l J , O , H c S d l , , l J , , 
+o I 1 X c U e d q
+o ( r b , H c 0 , q I
+o ) H c S d q I
+o N r J , H c 0 , S H c S d q I
+o { H c q I
+o [ r b , H c 0 , S q I
+o ] r J , , H c S d q I
+o Z ( 0 m ) 1 q
+o & f ~ q
+o 5 D e D e D e D e D e q
+o u g g g g g g g g q
+o 7 8 1 - q
+o Y 8 5 1 - q
+o v D 7 & S 7 ~ & c S { D [ 1 - S u S ] a Y & q
+o \ { k 8 e c D 1 e k 8 e d v A = Z [ ] q I
 
 \ ------------------------------------------------------------ 1-char -> multi-char Forth
-\ The lines above define the minimum 1-char Forth on top of the kernel's 15
-\ primitives (a..o: drop 0branch @ ! + nand u2/ < >r r> sys vars : exit ;):
-\   D dup  S swap  O over  L lit  , compile  I immediate  # constant
-\   ( if  U else  ) then  { begin  [ while  ] repeat  - = Z(0=) & and
-\   5 shl5  u shr8  r c@ (aligned @ + shift)  \ comment
+\ The lines above bootstrapped a 1-char compiler (o : .. q ;, I immediate,
+\ ( if N else ) then, { begin [ while ] repeat, \ comment, v c@) from the
+\ kernel's 13 interpret-only primitives (a..m: drop 0branch @ ! + nand u2/
+\ >r r> sys vars next exit).
 \ Next we bootstrap a multi-character hash-table Forth (using DJB2 h*33+c and
-\ shift-add decimal n*10+d, so no * or / is needed yet) and switch to it.
+\ shift-add decimal n*10+d) and switch to it.
 
-M M g - # K                                     \ K = 0x8000000000000000
-m W S K e S K e h o                             \ u< ( a b -- a<u b )
-m * D e D D e D e e o                           \ mul10 ( n -- n*10 )
-m $ D 5 e o                                     \ mul33 ( h -- h*33 )
-l E E e B e e # Y                               \ Y = V+80 (scratch cells)
-m Q n o                                         \ 1-cell stub for execute
-m ! L Q B e c d Q o                             \ execute ( xt -- )
-l F e c 4 5 5 e # T                             \ T = dict + 4096 (65536-slot hash table)
-2 5 5 5 1 - # %                                 \ % = 0xffff (hash mask)
-m V Y F e c o                                   \ V = multi-char vars (V2)
+o t u u u u q                                   \ shr32
+o s u u q                                       \ shr16
+o y t s u g g g g g g g q                       \ 0< ( x -- bit63 )
+o * D e D D e D e e q                           \ mul10 ( n -- n*10 )
+o $ D 5 e q                                     \ mul33 ( h -- h*33 )
+k E E e B e e  k d P l W d k c l W 8 e d        \ W = V+80 (scratch cells for w)
+k 4 5 5 5 5 e 4 5 5 e  k d P l T d k c l T 8 e d \ T = dict + 4096 (65536-slot hash table)
+2 5 5 5 1 -  k d P l % d k c l % 8 e d          \ % = 0xffff (hash mask)
+o V W F e c q                                   \ V = multi-char vars (V2)
 
 \ w ( -- xt ): read next whitespace-delimited word from V+24 (src), hash with
-\ DJB2 (h*33+c) into T, and parse decimal value into Y+8 (Y+16 = non-digit flag).
-m w V C e c { D r D Z ( a a 0 S 0 0 k ) E 1 e W [ 1 e ]
-    0 Y d 0 Y 8 e d 0 Y B e d
-    { D r D E S h [ D Y c $ e Y d G - D Y 8 e c * e Y 8 e d A W Z ( 1 Y B e d ) 1 e ]
+\ DJB2 (h*33+c) into T (32-byte slots: [0 code][8 body][16 hash][24 flag]),
+\ and parse decimal value into W+8 (W+16 = non-digit flag).
+o w V C e c { D v D Z ( a a 0 S 0 0 j ) E 1 e - y [ 1 e ]
+    0 W d 0 W 8 e d 0 W B e d
+    { D v D E S - y [ D W c $ e W d G - D W 8 e c * e W 8 e d D y ( 1 W B e d ) A - y Z ( 1 W B e d ) 1 e ]
     a 1 e V C e d
-    Y c % & 5 T e { D c D Y c = Z [ D Z ( a Y c O d n ) a E e ] a o
+    W c % & 5 T e { D B e c D W c = Z [ D Z ( a W c O B e d m ) a E e ] a q
 
-\ Multi-char : and ;, P (register 1-char word into hash table), and outer loop R.
-m : w L D 8 e c O 8 e d V c O B e d D V B e d A V 8 e d a o
-m ; L n V c d V c 8 e V d 0 V 8 e d o
-m P w O 8 e c O 8 e d S B e c S B e d o
-m R { 1 [ w D 8 e c Z ( Y B e c ( 0 E E e E e 8 e 4 e 2 e 1 e 0 0 k ) L l 8 e c O 8 e d Y 8 e c O B e d )
-          V 8 e c O C e c S h ( V c d V c 8 e V d U ! ) ] o
+\ Multi-char : and ;, p (register 1-char word into hash table), and outer loop R.
+o : w L O d V c O 8 e d D V B e d A V 8 e d a q
+o ; r m V c d V c 8 e V d 0 V 8 e d q
+o p w O c O d S 8 e c S 8 e d q
+o R { 1 [ w D c Z ( W B e c ( 0 E E e E e 8 e 4 e 2 e 1 e 0 0 j ) P O d W 8 e c O 8 e d )
+          V 8 e c O C e c S - y ( V c d V c 8 e V d N ! ) ] q
 
 \ Initialize V2 (128 bytes at here), register primitives, and enter multi-char Forth R.
-m _ H c Y F e d H c 4 5 e H d H c V d 0 V 8 e d l E e c V C e d
-    L a P L b P L c P L d P L r P L e P L f P L g P L & P L h P L i P L j P L k P L V P L : P L n P
-    L ; w D i O 8 e c O 8 e d S B e c S B e d A j C e d R o
+o _ H c W F e d H c 4 5 e H d H c V d 0 V 8 e d k 8 e c V C e d
+    r a p r b p r c p r d p r v p r e p r f p r g p r & p r y p r h p r i p r j p r V p r : p r m p
+    r ; w D h O c O d S 8 e c S 8 e d A i C e d R q
 
-_ drop 0branch @ ! c@ + nand u2/ and < >r r> sys vars : exit ;
+_ drop 0branch @ ! c@ + nand u2/ and 0< >r r> sys vars : exit ;
 
 : dup vars 32 + ! vars 32 + @ vars 32 + @ ;
 : swap vars 32 + ! vars 40 + ! vars 32 + @ vars 40 + @ ;
@@ -101,11 +104,16 @@ _ drop 0branch @ ! c@ + nand u2/ and < >r r> sys vars : exit ;
 : = - if 0 exit then 1 ;
 : 0= if 0 exit then 1 ;
 : or not swap not nand ;
-: abs dup 0 < if negate then ;
 : \ vars 24 + @ 1 - c@ 10 = if exit then vars 24 + @ 1 + vars 24 + ! \ ; immediate
 
-\ ------------------------------------------------------------ software c!, * and /
-\ Synthesized from @, !, +, nand, u2/ and < so the seed0 kernel stays at 15 words.
+\ ------------------------------------------------------------ software <, c!, * and /
+\ Synthesized from @, !, +, nand, u2/ and 0< so the seed0 kernel stays at 13 words.
+
+: <                                             \ ( a b -- a<b ) signed
+  over 0< over 0< = if - 0< exit then
+  drop 0< ;
+
+: abs dup 0< if negate then ;
 
 : 8shl dup + dup + dup + dup + dup + dup + dup + dup + ;
 
@@ -133,7 +141,7 @@ _ drop 0branch @ ! c@ + nand u2/ and < >r r> sys vars : exit ;
   drop swap drop ;
 
 : /                                             \ ( a b -- a/b ) signed, rounding towards 0
-  over 0 < over 0 < = 0= >r                     \ save sign on return stack
+  over 0< over 0< = 0= >r                       \ save sign on return stack
   abs vars 48 + !                               \ ub = |b|
   abs vars 56 + !                               \ ua = |a|
   0 vars 64 + !                                 \ q = 0
@@ -141,7 +149,7 @@ _ drop 0branch @ ! c@ + nand u2/ and < >r r> sys vars : exit ;
   64 vars 80 + !                                \ 64-bit restoring division
   begin vars 80 + @ while
     vars 80 + @ 1 - vars 80 + !
-    vars 72 + @ dup + vars 56 + @ 0 < or vars 72 + !
+    vars 72 + @ dup + vars 56 + @ 0< or vars 72 + !
     vars 56 + @ dup + vars 56 + !
     vars 64 + @ dup + vars 64 + !
     vars 72 + @ vars 48 + @ u< 0= if
@@ -180,7 +188,7 @@ _ drop 0branch @ ! c@ + nand u2/ and < >r r> sys vars : exit ;
 : variable : lit lit , here 16 + , lit exit , 0 , 0 state ! ;
 : constant : lit lit , , lit exit , 0 state ! ;
 : go exit ;                         \ execute runs xt from go's first cell
-: execute ( xt -- ) lit go 16 + @ ! go ;
+: execute ( xt -- ) lit go 8 + @ ! go ;
 : alloc ( n -- a ) 5 swap 0 0 sys ;
 : slurp ( path -- buf ) 3 swap 0 0 sys 16777216 alloc dup >r
   begin over over >r >r 1 r> r> 1048576 sys dup 0 swap < while + repeat
@@ -240,7 +248,7 @@ variable syms
 
 \ ---------------------------------------------------------------- code
 variable kp                         \ the constant words of lit,
-: lit, ( n -- ) kp @ 16 + ! kp @ dup , lit 0 8 + @ swap 8 + ! kp @ 24 + kp ! ;
+: lit, ( n -- ) kp @ 8 + ! kp @ dup , lit 0 @ swap ! kp @ 16 + kp ! ;
 : mark ( -- a ) here 0 , ;          \ a cell to be patched
 : resolve ( a -- ) here swap ! ;
 
@@ -248,7 +256,7 @@ variable kp                         \ the constant words of lit,
                                     \ changes the earlier uses too)
 \ call: NAME ( e , e ) with tk at (; the arguments go on the stack
 : call ( e -- ) next begin tk @ 41 = 0= while expr tk @ 44 = if next then repeat
-  next 8 + , ;
+  next 16 + , ;
 \ unary: a number, 'c', a string, ( e ), a variable or a call
 : unary
   tk @ 1 = tk @ 2 = or if tv @ lit, next exit then
@@ -287,7 +295,7 @@ variable fe
   swap 8 + dup lit, lit @ , lit >r , swap if 0 lit, then lit, lit ! , ;
 : restore nsv @ begin dup while 1 - dup 8 * sv @ + @ 8 + lit r> , lit, lit ! , repeat drop ;
 : fixrets rets @ begin dup while dup @ swap here swap ! repeat drop ;
-: docol lit docol 8 + @ ;
+: docol lit docol @ ;
 \ fn: after TYPE NAME, with tk at ( : a prototype or a function
 : fn ( e -- ) fe ! 0 nsv ! 0 rets ! next
   0 begin tk @ 41 = 0= while next tv @ sym swap 1 + next tk @ 44 = if next then repeat
@@ -305,7 +313,7 @@ variable fe
 : st ( a v -- v ) dup >r swap ! r> ;
 : stb ( a v -- v ) dup >r swap c! r> ;
 : noop ;
-: alias ( xt e -- ) over 8 + @ over 16 + ! swap 16 + @ swap 24 + ! ;
+: alias ( xt e -- ) over @ over 16 + ! swap 8 + @ swap 24 + ! ;
 : builtins lit @ kld sym alias lit st kst sym alias lit c@ kldb sym alias
   lit stb kstb sym alias lit noop kS sym alias lit sys ksys sym alias ;
 
@@ -314,5 +322,5 @@ variable fe
 : main ( argv -- )
   4194304 alloc syms ! 65536 alloc sv ! 4194304 alloc kp ! builtins
   8 + dup kargv sym 8 + ! @ slurp p ! next top
-  kstart sym 8 + execute 0 swap 0 0 sys ;
+  kstart sym 16 + execute 0 swap 0 0 sys ;
 main
