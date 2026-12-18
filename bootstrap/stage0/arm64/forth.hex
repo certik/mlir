@@ -3,104 +3,168 @@
 # byte. The code is listed instruction by instruction with its offset (from
 # the start of the kernel) and assembly, with the labels and comments of
 # forth.s; a branch also shows the offset it goes to.
-# forth.s -- minimal 11-word interpret-only 1-char Forth kernel (aarch64).
+# forth.s -- fast minimal 1-char Forth kernel of seed0 (aarch64).
 #
-# Runs a Forth program (stage1/t.fs), which bootstraps 0branch, a compiler,
-# a full multi-char Forth, and a T compiler. Entered by the loader with
-# x0 = argc-1, x1 = &argv[1], x2 = host table, x3 = FILE.
+# Runs a Forth program (stage1/t.fs), which bootstraps a full multi-char
+# Forth and compiles a T program. Entered by the loader with x0 = argc-1,
+# x1 = &argv[1], x2 = host table, x3 = FILE.
 #
-# Every word is a single byte c at dict + 16 * c ([0 code] [8 body]).
-# The 11 primitives are 'a'..'k':
-#   a drop  b dup  c @  d !  e +  f nand  g u2/  h >r  i r>  j sys  k exit
-# Data stack starts with ( argv V ), where V = FILE + 8 MiB:
-#   [V+8] src, [V+16] Ldocol, [V+24] &xt, [V+32] Linterp; dict = V + 4 MiB.
+# Every word is a single printable ASCII character c at dict + 32 * c
+# (32-byte record: [0 code] [8 body] [16 unused/hash] [24 flag]).
+# The 19 primitives are consecutive letters 'a'..'s':
+#   a drop  b dup  c 0branch  d @  e !  f c@  g c!  h +  i nand
+#   j *  k /  l <  m >r  n r>  o sys  p vars  q :  r exit  s ; (immediate)
 #
 # Registers: x0 TOS, x20 data stack, sp return stack (16-byte slots),
-# x19 ip, x23 V, x24 dict, x28 host table.
+# x19 ip, x23 vars (0 here, 8 state, 16 latest, 24 src, 32..63 free, 64 thread),
+# x24 dict (V + 4 MiB), x26 xt of exit, x27 Ldocol, x28 host table, x14 = 10.
 #Lforth:     ; offset 0x0000
 fc 03 02 aa                                      # 0000:     mov     x28, x2             // host table
-77 00 60 91                                      # 0004:     add     x23, x3, #0x800, lsl #12
-f8 02 50 91                                      # 0008:     add     x24, x23, #1024, lsl #12
-f4 02 70 91                                      # 000c:     add     x20, x23, #3072, lsl #12
-81 8e 1f f8                                      # 0010:     str     x1, [x20, #-8]!     // push argv
-e0 03 17 aa                                      # 0014:     mov     x0, x23             // TOS = V
-bb 02 00 10                                      # 0018:     adr     x27, Ldocol (-> 006c)
-e3 ee 00 a9                                      # 001c:     stp     x3, x27, [x23, #8]  // [V+8] = src = FILE, [V+16] = Ldocol
-e1 82 00 91                                      # 0020:     add     x1, x23, #32        // [V+24] = V+32, [V+32] = Linterp
-22 01 00 10                                      # 0024:     adr     x2, Linterp (-> 0048)
-e1 8a 01 a9                                      # 0028:     stp     x1, x2, [x23, #24]
-95 06 00 10                                      # 002c:     adr     x21, Soffsets (-> 00fc)
-01 43 18 91                                      # 0030:     add     x1, x24, #('a' * 16)
-#Linit:      ; offset 0x0034
-a5 16 40 38                                      # 0034:     ldrb    w5, [x21], #1
-85 00 00 34                                      # 0038:     cbz     w5, Linterp (-> 0048)
-64 0b 05 8b                                      # 003c:     add     x4, x27, x5, lsl #2
-24 04 01 f8                                      # 0040:     str     x4, [x1], #16
-fc ff ff 17                                      # 0044:     b       Linit (-> 0034)
-#Linterp:    ; offset 0x0048
-f0 06 40 f9                                      # 0048:     ldr     x16, [x23, #8]      // read next byte from src (no whitespace skip)
-09 16 40 38                                      # 004c:     ldrb    w9, [x16], #1
-c9 00 00 34                                      # 0050:     cbz     w9, Lbye (-> 0068)
-f0 06 00 f9                                      # 0054:     str     x16, [x23, #8]
-08 13 09 8b                                      # 0058:     add     x8, x24, x9, lsl #4
-f3 62 00 91                                      # 005c:     add     x19, x23, #24
-09 01 40 f9                                      # 0060:     ldr     x9, [x8]
-20 01 1f d6                                      # 0064:     br      x9
-#Lbye:       ; offset 0x0068
-80 03 1f d6                                      # 0068:     br      x28
+e0 03 01 aa                                      # 0004:     mov     x0, x1              // data stack starts with argv
+77 00 60 91                                      # 0008:     add     x23, x3, #0x800, lsl #12
+f8 02 50 91                                      # 000c:     add     x24, x23, #1024, lsl #12
+f4 02 70 91                                      # 0010:     add     x20, x23, #3072, lsl #12
+e1 02 02 91                                      # 0014:     add     x1, x23, #128       // here
+e1 02 00 f9                                      # 0018:     str     x1, [x23]
+e3 0e 00 f9                                      # 001c:     str     x3, [x23, #24]      // src = FILE
+e1 22 01 91                                      # 0020:     add     x1, x23, #72        // [V+64] = V+72, [V+72] = Linterp
+a2 01 00 10                                      # 0024:     adr     x2, Linterp (-> 0058)
+e1 0a 04 a9                                      # 0028:     stp     x1, x2, [x23, #64]
+4e 01 80 d2                                      # 002c:     mov     x14, #10
+55 0c 00 10                                      # 0030:     adr     x21, Soffsets (-> 01b8)
+db 03 00 10                                      # 0034:     adr     x27, Ldocol (-> 00ac)
+01 83 30 91                                      # 0038:     add     x1, x24, #('a' * 32)
+#Linit:      ; offset 0x003c
+a5 16 40 38                                      # 003c:     ldrb    w5, [x21], #1
+85 00 00 34                                      # 0040:     cbz     w5, Linit_done (-> 0050)
+64 0b 05 8b                                      # 0044:     add     x4, x27, x5, lsl #2
+24 5c 82 a8                                      # 0048:     stp     x4, x23, [x1], #32
+fc ff ff 17                                      # 004c:     b       Linit (-> 003c)
+#Linit_done: ; offset 0x0050
+2e 80 1f f8                                      # 0050:     str     x14, [x1, #-8]      // 's' (;) is immediate (flag at +24)
+3a 00 01 d1                                      # 0054:     sub     x26, x1, #64        // 'r' (exit)
+#Linterp:    ; offset 0x0058
+0d 00 00 94                                      # 0058:     bl      Lchar               // x8 = xt of next char (-> 008c)
+e2 06 40 f9                                      # 005c:     ldr     x2, [x23, #8]       // state
+03 0d 40 f9                                      # 0060:     ldr     x3, [x8, #24]       // flag
+5f 00 03 eb                                      # 0064:     cmp     x2, x3
+88 00 00 54                                      # 0068:     b.hi    Lcompile (-> 0078)
+f3 02 01 91                                      # 006c:     add     x19, x23, #64
+09 01 40 f9                                      # 0070:     ldr     x9, [x8]
+20 01 1f d6                                      # 0074:     br      x9
+#Lcompile:   ; offset 0x0078
+e2 02 40 f9                                      # 0078:     ldr     x2, [x23]
+48 84 00 f8                                      # 007c:     str     x8, [x2], #8
+e2 02 00 f9                                      # 0080:     str     x2, [x23]
+f5 ff ff 17                                      # 0084:     b       Linterp (-> 0058)
+#
+#Lbye:       ; offset 0x0088
+80 03 1f d6                                      # 0088:     br      x28
+#
+# Lchar: read next non-space byte from src; x8 = dict + 32 * c.
+#Lchar:      ; offset 0x008c
+f0 0e 40 f9                                      # 008c:     ldr     x16, [x23, #24]
+#Lchar_skip: ; offset 0x0090
+09 16 40 38                                      # 0090:     ldrb    w9, [x16], #1
+a9 ff ff 34                                      # 0094:     cbz     w9, Lbye (-> 0088)
+3f 81 00 71                                      # 0098:     cmp     w9, #' '
+a9 ff ff 54                                      # 009c:     b.ls    Lchar_skip (-> 0090)
+f0 0e 00 f9                                      # 00a0:     str     x16, [x23, #24]
+08 17 09 8b                                      # 00a4:     add     x8, x24, x9, lsl #5
+c0 03 5f d6                                      # 00a8:     ret
 #
 # ---------------------------------------------------------------- primitives
-#Ldocol:     ; offset 0x006c
-f3 0f 1f f8                                      # 006c:     str     x19, [sp, #-16]!
-13 05 40 f9                                      # 0070:     ldr     x19, [x8, #8]
-#Lnext:      ; offset 0x0074
-68 86 40 f8                                      # 0074:     ldr     x8, [x19], #8
-09 01 40 f9                                      # 0078:     ldr     x9, [x8]
-20 01 1f d6                                      # 007c:     br      x9
-#Pdrop:      ; offset 0x0080
-80 86 40 f8                                      # 0080:     ldr     x0, [x20], #8
-fc ff ff 17                                      # 0084:     b       Lnext (-> 0074)
-#Pdup:       ; offset 0x0088
-80 8e 1f f8                                      # 0088:     str     x0, [x20, #-8]!
-fa ff ff 17                                      # 008c:     b       Lnext (-> 0074)
-#Pexit:      ; offset 0x0090
-f3 07 41 f8                                      # 0090:     ldr     x19, [sp], #16
-f8 ff ff 17                                      # 0094:     b       Lnext (-> 0074)
-#Pfetch:     ; offset 0x0098
-00 00 40 f9                                      # 0098:     ldr     x0, [x0]
-f6 ff ff 17                                      # 009c:     b       Lnext (-> 0074)
-#Pstore:     ; offset 0x00a0
-81 86 40 f8                                      # 00a0:     ldr     x1, [x20], #8
-01 00 00 f9                                      # 00a4:     str     x1, [x0]
-f6 ff ff 17                                      # 00a8:     b       Pdrop (-> 0080)
-#Padd:       ; offset 0x00ac
-81 86 40 f8                                      # 00ac:     ldr     x1, [x20], #8
-20 00 00 8b                                      # 00b0:     add     x0, x1, x0
-f0 ff ff 17                                      # 00b4:     b       Lnext (-> 0074)
-#Pnand:      ; offset 0x00b8
-81 86 40 f8                                      # 00b8:     ldr     x1, [x20], #8
-20 00 00 8a                                      # 00bc:     and     x0, x1, x0
-e0 03 20 aa                                      # 00c0:     mvn     x0, x0
-ec ff ff 17                                      # 00c4:     b       Lnext (-> 0074)
-#Pu2div:     ; offset 0x00c8
-00 fc 41 d3                                      # 00c8:     lsr     x0, x0, #1
-ea ff ff 17                                      # 00cc:     b       Lnext (-> 0074)
-#Ptor:       ; offset 0x00d0
-e0 0f 1f f8                                      # 00d0:     str     x0, [sp, #-16]!
-eb ff ff 17                                      # 00d4:     b       Pdrop (-> 0080)
-#Pfromr:     ; offset 0x00d8
+#Ldocol:     ; offset 0x00ac
+f3 0f 1f f8                                      # 00ac:     str     x19, [sp, #-16]!
+13 05 40 f9                                      # 00b0:     ldr     x19, [x8, #8]
+#Lnext:      ; offset 0x00b4
+68 86 40 f8                                      # 00b4:     ldr     x8, [x19], #8
+09 01 40 f9                                      # 00b8:     ldr     x9, [x8]
+20 01 1f d6                                      # 00bc:     br      x9
+#Pdrop:      ; offset 0x00c0
+80 86 40 f8                                      # 00c0:     ldr     x0, [x20], #8
+fc ff ff 17                                      # 00c4:     b       Lnext (-> 00b4)
+#Pdup:       ; offset 0x00c8
+80 8e 1f f8                                      # 00c8:     str     x0, [x20, #-8]!
+fa ff ff 17                                      # 00cc:     b       Lnext (-> 00b4)
+#Pexit:      ; offset 0x00d0
+f3 07 41 f8                                      # 00d0:     ldr     x19, [sp], #16
+f8 ff ff 17                                      # 00d4:     b       Lnext (-> 00b4)
+#Pconst:     ; offset 0x00d8
 80 8e 1f f8                                      # 00d8:     str     x0, [x20, #-8]!
-e0 07 41 f8                                      # 00dc:     ldr     x0, [sp], #16
-e5 ff ff 17                                      # 00e0:     b       Lnext (-> 0074)
-#Psys:       ; offset 0x00e4
-e2 03 00 aa                                      # 00e4:     mov     x2, x0
-81 02 c1 a8                                      # 00e8:     ldp     x1, x0, [x20], #16
-90 86 40 f8                                      # 00ec:     ldr     x16, [x20], #8
-90 0b 10 8b                                      # 00f0:     add     x16, x28, x16, lsl #2
-00 02 3f d6                                      # 00f4:     blr     x16
-df ff ff 17                                      # 00f8:     b       Lnext (-> 0074)
+00 05 40 f9                                      # 00dc:     ldr     x0, [x8, #8]
+f5 ff ff 17                                      # 00e0:     b       Lnext (-> 00b4)
+#P0branch:   ; offset 0x00e4
+69 86 40 f8                                      # 00e4:     ldr     x9, [x19], #8
+1f 00 00 f1                                      # 00e8:     cmp     x0, #0
+33 01 93 9a                                      # 00ec:     csel    x19, x9, x19, eq
+f4 ff ff 17                                      # 00f0:     b       Pdrop (-> 00c0)
+#Pfetch:     ; offset 0x00f4
+00 00 40 f9                                      # 00f4:     ldr     x0, [x0]
+ef ff ff 17                                      # 00f8:     b       Lnext (-> 00b4)
+#Pstore:     ; offset 0x00fc
+81 86 40 f8                                      # 00fc:     ldr     x1, [x20], #8
+01 00 00 f9                                      # 0100:     str     x1, [x0]
+ef ff ff 17                                      # 0104:     b       Pdrop (-> 00c0)
+#Pcfetch:    ; offset 0x0108
+00 00 40 39                                      # 0108:     ldrb    w0, [x0]
+ea ff ff 17                                      # 010c:     b       Lnext (-> 00b4)
+#Pcstore:    ; offset 0x0110
+81 86 40 f8                                      # 0110:     ldr     x1, [x20], #8
+01 00 00 39                                      # 0114:     strb    w1, [x0]
+ea ff ff 17                                      # 0118:     b       Pdrop (-> 00c0)
+#Padd:       ; offset 0x011c
+81 86 40 f8                                      # 011c:     ldr     x1, [x20], #8
+20 00 00 8b                                      # 0120:     add     x0, x1, x0
+e4 ff ff 17                                      # 0124:     b       Lnext (-> 00b4)
+#Pnand:      ; offset 0x0128
+81 86 40 f8                                      # 0128:     ldr     x1, [x20], #8
+20 00 00 8a                                      # 012c:     and     x0, x1, x0
+e0 03 20 aa                                      # 0130:     mvn     x0, x0
+e0 ff ff 17                                      # 0134:     b       Lnext (-> 00b4)
+#Pmul:       ; offset 0x0138
+81 86 40 f8                                      # 0138:     ldr     x1, [x20], #8
+20 7c 00 9b                                      # 013c:     mul     x0, x1, x0
+dd ff ff 17                                      # 0140:     b       Lnext (-> 00b4)
+#Pdiv:       ; offset 0x0144
+81 86 40 f8                                      # 0144:     ldr     x1, [x20], #8
+20 0c c0 9a                                      # 0148:     sdiv    x0, x1, x0
+da ff ff 17                                      # 014c:     b       Lnext (-> 00b4)
+#Plt:        ; offset 0x0150
+81 86 40 f8                                      # 0150:     ldr     x1, [x20], #8
+3f 00 00 eb                                      # 0154:     cmp     x1, x0
+e0 a7 9f 9a                                      # 0158:     cset    x0, lt
+d6 ff ff 17                                      # 015c:     b       Lnext (-> 00b4)
+#Ptor:       ; offset 0x0160
+e0 0f 1f f8                                      # 0160:     str     x0, [sp, #-16]!
+d7 ff ff 17                                      # 0164:     b       Pdrop (-> 00c0)
+#Pfromr:     ; offset 0x0168
+80 8e 1f f8                                      # 0168:     str     x0, [x20, #-8]!
+e0 07 41 f8                                      # 016c:     ldr     x0, [sp], #16
+d1 ff ff 17                                      # 0170:     b       Lnext (-> 00b4)
+#Psys:       ; offset 0x0174
+e2 03 00 aa                                      # 0174:     mov     x2, x0
+81 02 c1 a8                                      # 0178:     ldp     x1, x0, [x20], #16
+90 86 40 f8                                      # 017c:     ldr     x16, [x20], #8
+90 0b 10 8b                                      # 0180:     add     x16, x28, x16, lsl #2
+00 02 3f d6                                      # 0184:     blr     x16
+cb ff ff 17                                      # 0188:     b       Lnext (-> 00b4)
+#Pcolon:     ; offset 0x018c
+c0 ff ff 97                                      # 018c:     bl      Lchar (-> 008c)
+e2 02 40 f9                                      # 0190:     ldr     x2, [x23]
+1b 09 00 a9                                      # 0194:     stp     x27, x2, [x8]
+e8 0a 00 f9                                      # 0198:     str     x8, [x23, #16]
+ee 06 00 f9                                      # 019c:     str     x14, [x23, #8]
+c5 ff ff 17                                      # 01a0:     b       Lnext (-> 00b4)
+#Psemi:      ; offset 0x01a4
+e2 02 40 f9                                      # 01a4:     ldr     x2, [x23]
+5a 84 00 f8                                      # 01a8:     str     x26, [x2], #8
+e2 02 00 f9                                      # 01ac:     str     x2, [x23]
+ff 06 00 f9                                      # 01b0:     str     xzr, [x23, #8]
+c0 ff ff 17                                      # 01b4:     b       Lnext (-> 00b4)
 #
-#Soffsets:   ; offset 0x00fc
-05 07 0b 0d                                      # 00fc: .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
-10 13 17 19                                      # 0100: .byte   (Padd-Ldocol)/4, (Pnand-Ldocol)/4, (Pu2div-Ldocol)/4, (Ptor-Ldocol)/4
-1b 1e 09 00                                      # 0104: .byte   (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4, 0
+#Soffsets:   ; offset 0x01b8
+05 07 0e 12 14                                   # 01b8: .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
+17 19 1c 1f 23                                   # 01bd: .byte   (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4, (Padd-Ldocol)/4, (Pnand-Ldocol)/4, (Pmul-Ldocol)/4
+26 29 2d 2f 32                                   # 01c2: .byte   (Pdiv-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4
+0b 38 09 3e 00                                   # 01c7: .byte   (Pconst-Ldocol)/4, (Pcolon-Ldocol)/4, (Pexit-Ldocol)/4, (Psemi-Ldocol)/4, 0

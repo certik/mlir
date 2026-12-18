@@ -10,12 +10,12 @@ parts, kept in separate files so that each can be shared:
   * `linux-x86_64/loader.s` (200 bytes, 4 KiB static ELF64, no signature)
 * a **kernel**, which depends only on the CPU: it runs a FILE that is not an
   image. There are two per CPU, and either one bootstraps everything:
-  * `arm64/forth.s` (63 instructions, 12 bytes of data, 264 bytes total) and
-    `x86_64/forth.s` (79 instructions, 12 bytes of data, 259 bytes total): a
-    minimal 11-word branchless interpret-only 1-char Forth (`stage1/FORTH.md`).
-    T programs are run as `seed0 stage1/t.fs PROGRAM.c`: `t.fs`, which is the
-    same on every CPU, bootstraps `0branch`, a compiler, a full multi-char
-    Forth, and compiles T to threaded code. This is the default.
+  * `arm64/forth.s` (110 instructions, 20 bytes of data, 460 bytes total) and
+    `x86_64/forth.s` (132 instructions, 20 bytes of data, 480 bytes total): a
+    compact 19-word 1-char Forth (`stage1/FORTH.md`, no hash table, string
+    table, or decimal parser). T programs are run as `seed0 stage1/t.fs
+    PROGRAM.c`: `t.fs`, which is the same on every CPU, bootstraps a full
+    multi-char Forth and compiles T to threaded code. This is the default.
   * `arm64/t.s` (277 instructions, 121 bytes of data) and `x86_64/t.s`
     (1141 bytes): a T interpreter. T programs are run as `seed0 PROGRAM.c`.
 
