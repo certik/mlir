@@ -1,3 +1,60 @@
+o D n d n c n c q
+o ~ D h q
+o M n D ~ h q
+o 0 M ~ q
+o 1 M 0 j q
+o 2 1 1 g q
+o 4 2 2 g q
+o 8 4 4 g q
+o A 8 2 g q
+o B 8 8 g q
+o C B 8 g q
+o E B B g q
+o F E 8 g q
+o G E B g q
+o S n G g k n d l d n c n G g c q
+o O k D l S q
+o L l D 8 g k c q
+o # o L n 8 g c n C g c 8 g d n C g c B g d 0 n B g d q
+n C g # ?  n B g # @  8 # ^  B # "  0 # '
+o L l D ^ g k c q
+o # o L n ^ g c ? c ^ g d ? c " g d ' @ d q
+0 # 0  1 # 1  2 # 2  4 # 4  8 # 8  A # A  B # B  C # C  E # E  F # F  G # G  M # M
+o H n 8 g q
+o , H c d H c 8 g H d q
+o I A n C g c C g d q
+o ( L b , H c 0 , q I
+o ) H c S d q I
+o J l c k q
+o U L J , H c 0 , S H c S d q I
+o { H c q I
+o [ L b , H c 0 , S q I
+o ] L J , , H c S d q I
+o - ~ 1 g g q
+o = - ( 0 p ) 1 q
+o & h ~ q
+o | ~ S ~ h q
+o Z ( 0 p ) 1 q
+o N ~ 1 g q
+o X D 0 j ( N ) q
+o * D M = ( a N p ) 0 S { D [ D 1 & ( k O g l ) k S D g S l i ] a S a q
+M M i - # K
+o W S K g S K g j q
+n E E g B g g # Y
+o / O 0 j O 0 j = Z k X Y 8 g d X Y d 0 Y B g d 0 Y C g d E 2 * Y E g d { Y E g c [ Y E g c 1 - Y E g d Y C g c D g Y c 0 j | Y C g d Y c D g Y d Y B g c D g Y B g d Y C g c Y 8 g c W Z ( Y C g c Y 8 g c - Y C g d Y B g c 1 g Y B g d ) ] Y B g c l ( N ) q
+o Q p q
+o ! L Q B g c d Q q
+n F g c E E * 4 * g # T
+B B * D * D * B B * * B B * g B A 1 g * g 2 g 1 g # $
+B B * D * 1 - # %
+o V Y F g c q
+o w V C g c { D e D Z ( a a 0 S 0 0 m ) E 1 g W [ 1 g ] 0 Y d 0 Y 8 g d 0 Y B g d { D e D E S j [ D Y c $ * g Y d G - D Y 8 g c A * g Y 8 g d A W Z ( 1 Y B g d ) 1 g ] a 1 g V C g d Y c % & E * T g { D c D Y c = Z [ D Z ( a Y c O d p ) a E g ] a q
+o : w L D 8 g c O 8 g d V c O B g d D V B g d A V 8 g d a q
+o ; L p V c d V c 8 g V d 0 V 8 g d q
+o P w O 8 g c O 8 g d S B g c S B g d q
+o R { 1 [ w D 8 g c Z ( Y B g c ( 0 8 8 * E g A g 4 g 1 g 0 0 m ) L n 8 g c O 8 g d Y 8 g c O B g d ) V 8 g c O C g c S j ( V c d V c 8 g V d U ! ) ] q
+o _ H c Y F g d H c E 2 * g H d H c V d 0 V 8 g d n E g c V C g d L a P L b P L c P L d P L e P L f P L g P L * P L / P L & P L j P L k P L l P L m P L V P L : P L p P L ; w D k O 8 g c O 8 g d S B g c S B g d A l C g d R q
+_ drop 0branch @ ! c@ c! + * / and < >r r> sys vars : exit ;
 : dup vars 32 + ! vars 32 + @ vars 32 + @ ;
 : swap vars 32 + ! vars 40 + ! vars 32 + @ vars 40 + @ ;
 : lit r> dup 8 + >r @ ;

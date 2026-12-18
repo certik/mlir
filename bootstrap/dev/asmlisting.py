@@ -48,7 +48,11 @@ def text_bytes(path, arch=None):
         if arch == 'x86_64':
             subprocess.run(['as', '--64', path, '-o', obj], check=True)
             return elf_text_bytes(open(obj, 'rb').read())
-        subprocess.run(['clang', '-c', '-arch', 'arm64', path, '-o', obj], check=True)
+        cc = os.environ.get('CC', 'clang')
+        if sys.platform == 'darwin':
+            subprocess.run([cc, '-c', '-arch', 'arm64', path, '-o', obj], check=True)
+        else:
+            subprocess.run([cc, '--target=arm64-apple-darwin', '-c', path, '-o', obj], check=True)
         data = open(obj, 'rb').read()
     ncmds = struct.unpack_from('<I', data, 16)[0]
     off = 32
