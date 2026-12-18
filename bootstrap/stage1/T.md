@@ -1,10 +1,10 @@
 # T: the first language of the bootstrap
 
 T is the smallest subset of C that is still comfortable enough to write a
-compiler in. It is what the hand-written stage-0 program understands: either
-`t0` (`stage0/arm64/t0.s`, compiles T to aarch64 hex1 text) or `tint`
-(`stage0/arm64/tint.s`, interprets T). `stage1/t0.c` and `stage1/tint.c`
-are the same programs in standard C.
+compiler in. It is what the hand-written interpreter `tint`
+(`stage0/arm64/tint.s`) runs; `stage1/tint.c` is the same interpreter in
+standard C. The T programs of the bootstrap are `cc_s.c` (the L0 compiler)
+and `vm2arm.c` (VM text to aarch64 machine code).
 
 A T program is also a C program: with `#include "t.h"` at the top it
 compiles with clang, gcc or tinyc (use `-fwrapv`), and must behave the same.

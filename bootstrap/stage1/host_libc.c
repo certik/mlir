@@ -1,6 +1,7 @@
-// host_libc.c -- the VM host functions on top of libc, so that the VM
-// programs (cc_s.c, cc0.c, cc1) can also be built with an ordinary C
-// compiler. Link it with the program:  cc -o cc_s cc_s.c host_libc.c
+// host_libc.c -- the host functions on top of libc, so that cc0.c and cc1
+// can also be built with an ordinary C compiler. Link it with the program:
+//     cc -fwrapv -o cc0 cc0.c host_libc.c
+// (T programs such as cc_s.c and vm2arm.c use t.h instead.)
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>

@@ -8,7 +8,7 @@ root and no packages, only tools that ship with macOS:
 
     sh bootstrap/bootstrap.sh          # or: pixi run -e macos bootstrap_macos
 
-The whole chain runs in under a minute. Its last step checks that tinyc
+The whole chain runs in about a minute. Its last step checks that tinyc
 reproduces itself bit for bit. It also checks that the result is identical to
 the tinyc that `pixi run selfhost_tinyc_macho_llvm_stage2` builds from clang
 (diverse double compiling).
@@ -20,18 +20,17 @@ the tinyc that `pixi run selfhost_tinyc_macho_llvm_stage2` builds from clang
 | 0 | `stage0/macos-arm64/seed0.hex` + `seed0-sig.hex` (241 lines) | `sed`, `xxd`, `dd` | `seed0`, 16 KiB Mach-O | the kernel verifies the signature's page hashes |
 | 1 | `stage0/arm64/hex0.hex0` (45 instructions) | `xxd` | `hex0`, 180 bytes | hex0 reproduces itself |
 | 2 | `stage0/arm64/hex1.hex0` (123 instructions) | hex0 | `hex1`, 492 bytes | hex1 reproduces hex0 |
-| 3 | `stage0/arm64/vm.hex1` (290 instructions) | hex1 | `vm`, the bootstrap VM | |
-| 4 | `stage1/cc_s.vm` (VM text, 4.4k operations) | (vm) | the L0 compiler | cc_s compiles `cc_s.c` (850 lines of L0) into exactly `cc_s.vm` |
-| 5 | `stage1/cc0.c` (1.5k lines of L0) | cc_s | `cc0.vm`, the C0 compiler | `tests/c0_features.c` |
-| 6 | `stage2/cc1_*.c` (6.5k lines of C0) | cc0 | `cc1.vm` | |
-| 7 | `stage2/cc1_*.c` | cc1.vm | `cc1`, 258 KB native | `tests/cc1_basic.c`; cc1 compiles itself to a fixpoint |
+| 3 | `stage0/arm64/tint.hex1` (463 instructions) | hex1 | `tint`, the T interpreter, 2 KB | |
+| 4 | `stage1/cc0.c` (1.5k lines of L0) | cc_s (`stage1/cc_s.c`, 920 lines of T, run by tint) | `cc0.vm`, VM text | |
+| 5 | `cc0.vm` | vm2arm (`stage1/vm2arm.c`, 440 lines of T, run by tint), then hex1 | `cc0`, the C0 compiler, native | `tests/c0_features.c` |
+| 6 | `stage2/cc1_*.c` (6.5k lines of C0) | cc0, then vm2arm and hex1 | `cc1a`, native | |
+| 7 | `stage2/cc1_*.c` | cc1a | `cc1`, 258 KB native | `tests/cc1_basic.c`; cc1 compiles itself to a fixpoint |
 | 8 | tinyc + corec, about 100k lines of C | cc1 | `tinyc0`, a flat image run by seed0 | |
 | 9 | tinyc + corec | tinyc0 | `tinyc1`, Mach-O | |
 | 10 | tinyc + corec | tinyc1 | `tinyc2`, Mach-O | `tinyc1 == tinyc2`, and equal to the clang-bootstrapped tinyc |
 
-Everything from step 4 on is C source, apart from the 1.5k-line VM
-listing `cc_s.vm`, which is checked by recompiling it from its C source.
-Each step is a small increase in what the language can express:
+Everything after tint is C source: there is no generated code in this
+directory. Each step is a small increase in what the language can express:
 
 * **seed0** is the only real Mach-O file and the only code that knows
   about macOS. macOS on Apple silicon only runs binaries that are signed and
@@ -52,29 +51,38 @@ Each step is a small increase in what the language can express:
 * **hex1** adds labels: `:N` defines label N, and `>BN`, `>CN` and `>AN` patch
   the preceding instruction with a `b`/`bl`, `b.cond`/`cbz` or `adr` offset to
   label N. Branches no longer need hand-computed offsets.
-* **vm** is a c4-style stack machine with 31 operations and the host
-  functions (see `stage1/VM.md`). It reads its program as text: operations by
-  name, decimal numbers, numeric labels and comments. Compiler output is
-  therefore readable as it is, and the VM is the last piece of assembly code.
-  It is 290 instructions: an assembler for the text format, and one 32-byte
-  handler per operation. `stage1/vm.c` is the same machine in C.
+* **tint** is the last piece of assembly code. It interprets T
+  (`stage1/T.md`), the smallest C subset that is still comfortable to write
+  a compiler in: every value is a `long`, there are functions, globals,
+  locals, `if`/`while`/`return`, the binary operators `+ - * / & | << >> ==
+  != <` (without precedence), numbers, characters and strings, and the
+  built in functions `ld`, `st`, `ldb`, `stb` (memory) and `sys` (the host
+  functions). tint splits the program into tokens and then runs it from the
+  tokens, so it needs no code generation and knows only the 11 instructions
+  of the operators. A T program is also a C program: with `stage1/t.h` it
+  builds with clang, and `stage1/tint.c` is the same interpreter in C.
 * **cc_s** compiles L0, a small subset of C (long, char, pointers, enums,
-  if/while/return, the usual operators), to VM text. It is written in L0 and
-  compiled by itself. `stage1/cc_s.vm` is the result: every source line as a
-  comment followed by its VM code. You can audit that file against `cc_s.c`,
-  and the bootstrap checks that `cc_s.vm` reproduces itself from `cc_s.c`.
+  if/while/return, the usual operators with precedence), to VM text: a
+  c4-style stack machine with 31 operations (`stage1/VM.md`). It is written
+  in T. Its output lists every source line as a comment followed by its VM
+  code.
+* **vm2arm** translates VM text to aarch64 machine code, as hex1 text: every
+  VM operation becomes a fixed sequence of instructions. It is written in T.
+  No VM interpreter is needed, and on another architecture only vm2arm
+  changes.
 * **cc0** compiles C0 to VM text. C0 is the subset cc1 is written in: it
   adds structs, arrays, `for`, `do`, `break`, `continue`, `++`, `--`,
   compound assignments, `?:`, block-scoped declarations with initializers
   and hexadecimal numbers. It has no floats, unions, switch, function
   pointers, typedefs or initialized globals. cc0 is written in L0, so cc_s
-  compiles it.
+  compiles it, and vm2arm turns it into a native program.
 * **cc1** is a C11 compiler written in C0. It is enough for tinyc, corec and
   corec-stdlib, and it is its own assembler and linker. Its code generator
   (`cc1_gen.c`) emits a stack-machine IR whose core is the VM's op set, and a
   backend (`cc1_arm64.c`) expands the IR into aarch64 code. Another target
-  needs only another backend. cc0 compiles cc1 to `cc1.vm`, which runs on the
-  VM (in 0.1 s) and compiles cc1 again, now to native code.
+  needs only another backend. cc0 compiles cc1 to `cc1.vm`, vm2arm makes it
+  native (`cc1a`), and cc1a compiles cc1 again with cc1's own code
+  generator.
 * **tinyc0** is all of tinyc compiled by cc1. It is linked with
   `platform_bootstrap.c`, a corec platform layer on top of the six host
   functions. tinyc0 then runs the existing
@@ -92,19 +100,12 @@ enters the chain without its explanation next to it:
   `head -c ... | tail -c 4096 | shasum -a 256` commands written next to them.
 * The `.hex0` and `.hex1` files are generated from the `.s` files next to
   them (see `dev/asmlisting.py`). Every line is one instruction and its
-  source line. In `vm.hex1`, branch targets are hex1 labels rather than
+  source line. In `tint.hex1`, branch targets are hex1 labels rather than
   offsets.
-* `stage1/cc_s.vm` (1.5k lines) is the only compiler output in the chain.
-  Every L0 source line appears as a comment, followed by the VM operations
-  it compiles to. There are three independent checks:
-  1. The bootstrapped cc_s recompiles `cc_s.c` into exactly this file
-     (`bootstrap.sh`).
-  2. cc_s built by clang does the same (`dev/check_with_clang.sh`).
-  3. On the reference VM `vm.c` built by clang, `cc_s.vm` reaches the same
-     fixpoint.
-* Everything else is source code: cc_s, cc0, cc1 and tinyc. `dev/check_with_clang.sh`
-  checks that clang builds of `vm.c`, cc_s, cc0 and cc1 produce
-  byte-identical results at every step.
+* Everything else is source code: cc_s, vm2arm, cc0, cc1 and tinyc.
+  `dev/check_with_clang.sh` checks that clang builds of them, and the
+  reference interpreter `tint.c`, produce byte-identical results at every
+  step.
 
 ## The image format and calling conventions
 
@@ -113,7 +114,9 @@ enters the chain without its explanation next to it:
   entry). x2 holds the host function table: function n is at x2 + 4n, takes
   x0..x2, returns x0 (negative on error) and changes only x0..x5, x16, x30
   and the flags.
-* VM programs are described in `stage1/VM.md`.
+* VM programs are described in `stage1/VM.md`. vm2arm keeps the VM's `a`
+  in x0, its stack pointer in x26 (8-byte slots), `bp` in x29, the host
+  table in x27 and the data (moved out of the read-only code) at x28.
 * cc1 images start with `b start` followed by a 48-byte header. The header
   gives the data size, the initial data's offset and length, and the
   relocation table's offset and count. The startup code allocates the data,
@@ -156,15 +159,17 @@ The following was established by experiment (`dev/mkseed.py` produces
     stage0/macos-arm64/seed0.hex   Mach-O header + loader + host functions (generated by dev/mkseed.py from seed0.s)
     stage0/macos-arm64/seed0-sig.hex   its ad-hoc code signature
     stage0/macos-arm64/seed0.s     assembly source of seed0
-    stage0/arm64/{hex0,hex1,vm}.s  assembly sources of the OS-independent stage 0 programs
+    stage0/arm64/{hex0,hex1,tint}.s   assembly sources of the OS-independent stage 0 programs
     stage0/arm64/{hex0,hex1}.hex0  their annotated listings (dev/asmlisting.py)
-    stage0/arm64/vm.hex1           the VM's listing, with hex1 labels (dev/asmlisting.py --hex1)
+    stage0/arm64/tint.hex1         tint's listing, with hex1 labels (dev/asmlisting.py --hex1)
+    stage1/T.md                    T, the language tint runs
+    stage1/t.h                     builds a T program with an ordinary C compiler (dev only)
+    stage1/tint.c                  tint in standard C (dev only)
+    stage1/cc_s.c                  the L0 compiler, written in T
+    stage1/vm2arm.c                VM text -> aarch64 hex1 text, written in T
     stage1/VM.md                   the VM, its text format and the host functions
-    stage1/cc_s.c                  the L0 compiler, written in L0
-    stage1/cc_s.vm                 cc_s compiled by itself (verified fixpoint)
     stage1/cc0.c                   the C0 compiler, written in L0
-    stage1/vm.c                    the VM in standard C (dev only)
-    stage1/host_libc.c             the host functions on libc, to build cc_s, cc0 and cc1 with clang (dev only)
+    stage1/host_libc.c             the host functions on libc, to build cc0 and cc1 with clang (dev only)
     stage2/cc1_*.c                 the C compiler, written in C0 (concatenated in the order of bootstrap.sh)
     stage2/cc1_proto.c             generated prototypes (dev/mkproto.py)
     platform_bootstrap.c           corec platform layer on the host functions, used by tinyc0
@@ -185,21 +190,21 @@ floating point). cc_s and the VM follow Robert Swierczek's
 
 * After changing `cc1_*.c`, run `python3 dev/mkproto.py` (it regenerates
   `cc1_proto.c`) and `dev/build_cc1_host.sh` for a fast clang build.
-* After changing `cc_s.c`, run `sh dev/check_with_clang.sh --update` to
-  regenerate `stage1/cc_s.vm`, then run `bootstrap.sh` to confirm the
-  fixpoint.
+* After changing a T program (`cc_s.c`, `vm2arm.c`), build it with clang
+  (`clang -fwrapv stage1/cc_s.c`) to test it, then run `bootstrap.sh`.
 * After changing a `.s` file in stage 0, run `dev/asmlisting.py` (with
-  `--hex1` for `vm.s`) or `dev/mkseed.py`.
+  `--hex1` for `tint.s`) or `dev/mkseed.py`; `dev/hexcount.py` counts the
+  instructions and data of a listing.
 * `sh dev/check_with_clang.sh` (after `bootstrap.sh`) checks that clang-built
-  vm, cc_s, cc0 and cc1 produce byte-identical results.
+  tint, cc_s, vm2arm, cc0 and cc1 produce byte-identical results.
 
 ## Possible next steps
 
-* Shrink the hand-checked parts further: fewer instructions in the VM's
-  assembler (for example, a simpler text format for the VM, translated
-  by a program running on the VM), and a smaller L0 for cc_s.
+* Shrink tint further, and add operator precedence to T (8 instructions)
+  so that the T programs need fewer parentheses.
 * Our own `sed`/`xxd` replacements so that only seed0 and the shell come
   from the system, on every platform (including Windows).
 * Linux (x86_64 and aarch64) and Windows: write a seed0 for the OS (its
-  host functions), and for x86_64 a hex0, hex1 and VM, plus a cc1 backend.
-  Everything from cc_s up, and `platform_bootstrap.c`, stays the same.
+  host functions), and for x86_64 a hex0, hex1 and tint, a vm2x64 and a cc1
+  backend. cc_s, cc0, the rest of cc1 and `platform_bootstrap.c` stay the
+  same.

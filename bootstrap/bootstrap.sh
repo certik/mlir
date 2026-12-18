@@ -12,11 +12,12 @@
 #   stage0/macos-arm64/seed0.hex  --sed|xxd|dd->  seed0  (Mach-O: loads an image, gives it the host functions)
 #   stage0/arm64/hex0.hex0  --xxd------>  hex0    (hex -> bytes)        check: reproduces itself
 #   stage0/arm64/hex1.hex0  --hex0----->  hex1    (hex + labels)        check: reproduces hex0
-#   stage0/arm64/vm.hex1    --hex1----->  vm      (the bootstrap VM)
-#   stage1/cc_s.vm          (VM text)     cc_s    (L0 compiler)         check: cc_s(cc_s.c) == cc_s.vm
-#   stage1/cc0.c            --cc_s----->  cc0.vm  (C0 compiler)         check: tests/c0_features.c
-#   stage2/cc1_*.c          --cc0------>  cc1.vm  (C compiler, on the VM)
-#   stage2/cc1_*.c          --cc1.vm--->  cc1     (native)              check: tests, cc1 fixpoint
+#   stage0/arm64/tint.hex1  --hex1----->  tint    (interprets T, the first C subset)
+#   stage1/cc0.c            --cc_s----->  cc0.vm  (cc_s.c: L0 -> VM text, run by tint)
+#   cc0.vm                  --vm2arm--->  cc0     (vm2arm.c: VM text -> aarch64, run by tint)
+#                                                                       check: tests/c0_features.c
+#   stage2/cc1_*.c          --cc0------>  cc1.vm  --vm2arm-->  cc1a
+#   stage2/cc1_*.c          --cc1a----->  cc1     (native)              check: tests, cc1 fixpoint
 #   tinyc sources           --cc1------>  tinyc0  (flat image)
 #   tinyc sources           --tinyc0--->  tinyc1  (Mach-O)
 #   tinyc sources           --tinyc1--->  tinyc2  (Mach-O)              check: tinyc1 == tinyc2
@@ -59,20 +60,19 @@ say "hex1: assemble hex1.hex0 with hex0"
 "$SEED" "$O/hex1" < "$ARCH/hex0.hex0" > "$O/hex0.by_hex1"
 cmp "$O/hex0" "$O/hex0.by_hex1" || fail "hex1 does not reproduce hex0"
 
-say "vm: assemble vm.hex1 with hex1"
-"$SEED" "$O/hex1" < "$ARCH/vm.hex1" > "$O/vm"
-vm() { "$SEED" "$O/vm" "$@"; }
+say "tint: assemble tint.hex1 with hex1 (the T interpreter)"
+"$SEED" "$O/hex1" < "$ARCH/tint.hex1" > "$O/tint"
+# VM program -> native image: vm2arm (run by tint), then hex1
+v2a() { "$SEED" "$O/tint" "$B/stage1/vm2arm.c" < "$1" > "$2.hex1" && "$SEED" "$O/hex1" < "$2.hex1" > "$2"; }
 
 # ---------------------------------------------------------------- stage 1
-say "cc_s: check that cc_s.vm compiles cc_s.c into exactly cc_s.vm"
-vm "$B/stage1/cc_s.vm" < "$B/stage1/cc_s.c" > "$O/cc_s.vm"
-cmp "$O/cc_s.vm" "$B/stage1/cc_s.vm" || fail "cc_s.vm does not reproduce itself"
-
-say "cc0: compile stage1/cc0.c with cc_s"
-vm "$O/cc_s.vm" < "$B/stage1/cc0.c" > "$O/cc0.vm"
-vm "$O/cc0.vm" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
+say "cc0: compile stage1/cc0.c with cc_s (run by tint), translate it with vm2arm"
+"$SEED" "$O/tint" "$B/stage1/cc_s.c" < "$B/stage1/cc0.c" > "$O/cc0.vm"
+v2a "$O/cc0.vm" "$O/cc0"
+"$SEED" "$O/cc0" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
+v2a "$O/c0_features.vm" "$O/c0_features"
 set +e
-vm "$O/c0_features.vm" > "$O/c0_features.out"
+"$SEED" "$O/c0_features" > "$O/c0_features.out"
 rc=$?
 set -e
 [ "$rc" = 3 ] || fail "tests/c0_features.c: exit code $rc, expected 3"
@@ -82,11 +82,12 @@ cmp "$O/c0_features.out" "$B/tests/c0_features.expected" || fail "tests/c0_featu
 CC1_SRC="defs proto util lex pp type parse gen arm64 main"
 : > "$O/cc1_all.c"
 for f in $CC1_SRC; do cat "$B/stage2/cc1_$f.c" >> "$O/cc1_all.c"; done
-say "cc1.vm: compile stage2/cc1_*.c with cc0"
-vm "$O/cc0.vm" < "$O/cc1_all.c" > "$O/cc1.vm"
+say "cc1: compile stage2/cc1_*.c with cc0, translate with vm2arm (cc1a)"
+"$SEED" "$O/cc0" < "$O/cc1_all.c" > "$O/cc1.vm"
+v2a "$O/cc1.vm" "$O/cc1a"
 
-say "cc1: cc1.vm compiles cc1 to native code"
-vm "$O/cc1.vm" -o "$O/cc1" "$O/cc1_all.c"
+say "cc1: cc1a compiles cc1 to native code"
+"$SEED" "$O/cc1a" -o "$O/cc1" "$O/cc1_all.c"
 
 say "cc1: run tests/cc1_basic.c"
 "$SEED" "$O/cc1" -o "$O/cc1_basic" "$B/tests/cc1_basic.c"

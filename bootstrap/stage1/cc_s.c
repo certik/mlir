@@ -1,7 +1,7 @@
-// cc_s.c -- the seed C compiler: compiles L0, the C subset it is written in,
-// to the bootstrap VM (see VM.md).
+// cc_s.c -- the seed C compiler: compiles L0 to VM text (see VM.md).
+// Written in T (see T.md), so tint runs it:
 //
-//     vm cc_s.vm < PROGRAM.c > PROGRAM.vm
+//     seed0 tint cc_s.c < PROGRAM.c > PROGRAM.vm
 //
 // L0 (a subset of C; an L0 program means the same to any C compiler):
 //   * types: long, int (treated as long; use it only for main), char (signed),
@@ -18,77 +18,134 @@
 //     that fit the type); there are no ++ --, compound assignments, ?:,
 //     for, do, break, structs, arrays or initializers;
 //   * host_exit, host_read, host_write, host_open, host_close, host_alloc
-//     are the VM host functions (declare them with prototypes).
+//     are the host functions (declare them with prototypes).
+// cc0.c is written in L0.
 //
 // The code generation follows Robert Swierczek's c4: the value of the
 // expression being compiled is in the VM register a, the address of an
 // lvalue is turned into its value only when needed (rvalue()). The output
 // lists every source line as a comment followed by the VM code generated
 // for it.
+//
+// T has no types (every value is a long), no operator precedence (every
+// binary operation is parenthesized), no unary operators and no && or ||,
+// so the code uses the helpers below: get/put for symbol fields, not, gt,
+// le, ge, inr, mod.
+#include "t.h"
 
-long host_exit(long code);
-long host_read(long fd, char *buf, long n);
-long host_write(long fd, char *buf, long n);
-long host_open(char *path, long mode);
-long host_close(long fd);
-char *host_alloc(long n);
+void init();
+long not(long x);
+long gt(long a, long b);
+long le(long a, long b);
+long ge(long a, long b);
+long inr(long c, long lo, long hi);
+long mod(long a, long b);
+long get(long d, long f);
+long put(long d, long f, long v);
+void flush();
+void out(long c);
+void outs(long s);
+void outn(long n);
+void error(long msg);
+void op(long s);
+void opn(long s, long n);
+void opl(long s, long l);
+void label(long l);
+long newlabel();
+void echo();
+long isletter(long c);
+long isdig(long c);
+long litchar();
+void next();
+void expect(long t, long msg);
+long basetype();
+long stars(long t);
+long type();
+long istype();
+void rvalue();
+void binop(long s, long lev);
+void call(long d);
+void string();
+void expr(long lev);
+void stmt();
+void local(long d, long t, long v);
+void unlocal();
+void function(long d, long t);
+void enumdecl();
+void global(long d, long t);
+void program();
+void keyword(long s, long t, long c, long v);
 
-// Tokens: single characters stand for themselves, the rest is >= 128. The
-// binary operators are in the order of increasing precedence.
-enum {
-    Num = 128, Str, Id,
-    Char, Else, Enum, If, Int, Long, Return, Sizeof, Void, While,
-    Assign, Lor, Lan, Or, Xor, And, Eq, Ne, Lt, Gt, Le, Ge, Shl, Shr,
-    Add, Sub, Mul, Div, Mod, Brak
-};
-
-// Symbol table entries are arrays of NF longs.
-enum { Tk, Hash, Name, Len, Class, Type, Val, HClass, HType, HVal, Def, NF };
-
-// Symbol classes.
-enum { Glo = 1, Loc, Fun, Sys, Cst };
-
-// Types: CHAR, LONG, and pointers: type + PTR * (number of stars).
-enum { CHAR, LONG, PTR };
-
-char *src;          // the input
-char *p;            // the lexer position
+long src;           // the input
+long pp;            // the lexer position
 long line;
 long tk;            // the current token
 long ival;          // Num: its value
-char *sbuf;         // Str: its bytes
+long sbuf;          // Str: its bytes
 long slen;          // Str: its length
-long *syms;         // the symbol table
-long *id;           // Id: its symbol
+long syms;          // the symbol table
+long id;            // Id: its symbol
 long ty;            // type of the current expression
 long lv;            // 1: register a holds the address of the expression
 long nlabel;
-char *obuf;
+long obuf;
 long olen;
 long bol;           // the output is at the beginning of a line
+
+// Tokens: single characters stand for themselves, the rest is >= 128. The
+// binary operators are in the order of increasing precedence.
+long Num; long Str; long Id;
+long Char; long Else; long Enum; long If; long Int; long Long; long Return; long Sizeof; long Void; long While;
+long Assign; long Lor; long Lan; long Or; long Xor; long And; long Eq; long Ne; long Lt; long Gt; long Le; long Ge;
+long Shl; long Shr; long Add; long Sub; long Mul; long Div; long Mod; long Brak;
+// Symbol table entries are arrays of NF longs, with these fields.
+long Tk; long Hash; long Name; long Len; long Class; long Type; long Val; long HClass; long HType; long HVal; long Def; long NF;
+// Symbol classes.
+long Glo; long Loc; long Fun; long Sys; long Cst;
+// Types: CHAR, LONG, and pointers: type + PTR * (number of stars).
+long CHAR; long LONG; long PTR;
+
+void init() {
+    Num = 128; Str = 129; Id = 130;
+    Char = 131; Else = 132; Enum = 133; If = 134; Int = 135; Long = 136; Return = 137; Sizeof = 138; Void = 139; While = 140;
+    Assign = 141; Lor = 142; Lan = 143; Or = 144; Xor = 145; And = 146; Eq = 147; Ne = 148; Lt = 149; Gt = 150; Le = 151; Ge = 152;
+    Shl = 153; Shr = 154; Add = 155; Sub = 156; Mul = 157; Div = 158; Mod = 159; Brak = 160;
+    Tk = 0; Hash = 1; Name = 2; Len = 3; Class = 4; Type = 5; Val = 6; HClass = 7; HType = 8; HVal = 9; Def = 10; NF = 11;
+    Glo = 1; Loc = 2; Fun = 3; Sys = 4; Cst = 5;
+    CHAR = 0; LONG = 1; PTR = 2;
+}
+
+long not(long x) { return x == 0; }
+long gt(long a, long b) { return b < a; }
+long le(long a, long b) { return (b < a) == 0; }
+long ge(long a, long b) { return (a < b) == 0; }
+long inr(long c, long lo, long hi) { return ge(c, lo) & le(c, hi); }
+long mod(long a, long b) { return a - ((a / b) * b); }
+long get(long d, long f) { return ld(d + (8 * f)); }
+long put(long d, long f, long v) { return st(d + (8 * f), v); }
 
 void flush() {
     long n;
     long w;
     n = 0;
     while (n < olen) {
-        w = host_write(1, obuf + n, olen - n);
-        if (w <= 0) host_exit(2);
+        w = sys(2, 1, obuf + n, olen - n);
+        if (le(w, 0)) sys(0, 2, 0, 0);
         n = n + w;
     }
     olen = 0;
 }
 
 void out(long c) {
-    obuf[olen] = c;
+    stb(obuf + olen, c);
     olen = olen + 1;
-    bol = c == '\n';
+    bol = c == 10;
     if (olen == 65536) flush();
 }
 
-void outs(char *s) {
-    while (*s) {
-        out(*s);
+void outs(long s) {
+    while (ldb(s)) {
+        out(ldb(s));
         s = s + 1;
     }
 }
@@ -98,37 +155,37 @@ void outn(long n) {
         out('-');
         n = 0 - n;
     }
-    if (n >= 10) outn(n / 10);
-    out('0' + n % 10);
+    if (ge(n, 10)) outn(n / 10);
+    out('0' + mod(n, 10));
 }
 
-void error(char *msg) {
+void error(long msg) {
     flush();
-    outs("cc_s: line ");
+    outs((long)"cc_s: line ");
     outn(line);
-    outs(": ");
+    outs((long)": ");
     outs(msg);
-    out('\n');
-    host_write(2, obuf, olen);
-    host_exit(1);
+    out(10);
+    sys(2, 2, obuf, olen);
+    sys(0, 1, 0, 0);
 }
 
 // VM code: an operation, an operation with a number, with a label.
-void op(char *s) {
+void op(long s) {
     outs(s);
     out(' ');
 }
 
-void opn(char *s, long n) {
+void opn(long s, long n) {
     outs(s);
     out(' ');
     outn(n);
     out(' ');
 }
 
-void opl(char *s, long l) {
+void opl(long s, long l) {
     outs(s);
-    outs(" @");
+    outs((long)" @");
     outn(l);
     out(' ');
 }
@@ -146,38 +203,39 @@ long newlabel() {
 
 // ---------------------------------------------------------------- lexer
 
-// Copy the source line starting at p to the output as a comment.
+// Copy the source line starting at pp to the output as a comment.
 void echo() {
-    char *q;
-    q = p;
-    while (*q == ' ') q = q + 1;
-    if (*q == '\n' || *q == 0) return;
-    if (!bol) out('\n');
-    outs("# ");
-    while (*p != '\n' && *p != 0) {
-        out(*p);
-        p = p + 1;
+    long q;
+    q = pp;
+    while (ldb(q) == ' ') q = q + 1;
+    if (ldb(q) == 10) return;
+    if (ldb(q) == 0) return;
+    if (not(bol)) out(10);
+    outs((long)"# ");
+    while ((ldb(pp) != 10) & (ldb(pp) != 0)) {
+        out(ldb(pp));
+        pp = pp + 1;
     }
-    out('\n');
-    p = q;
+    out(10);
+    pp = q;
 }
 
-long isletter0(long c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+long isletter(long c) {
+    return (inr(c, 'a', 'z') | inr(c, 'A', 'Z')) | (c == '_');
 }
 
-long isdigit0(long c) {
-    return c >= '0' && c <= '9';
+long isdig(long c) {
+    return inr(c, '0', '9');
 }
 
 // One character of a character or string literal.
 long litchar() {
     long c;
-    c = *p;
-    p = p + 1;
-    if (c != '\\') return c;
-    c = *p;
-    p = p + 1;
+    c = ldb(pp);
+    pp = pp + 1;
+    if (c != 92) return c;
+    c = ldb(pp);
+    pp = pp + 1;
     if (c == 'n') return 10;
     if (c == 't') return 9;
     if (c == 'r') return 13;
@@ -186,90 +244,90 @@ long litchar() {
 }
 
 void next() {
-    char *q;
+    long q;
     long h;
     long i;
     while (1) {
-        tk = *p;
+        tk = ldb(pp);
         if (tk == 0) return;
-        p = p + 1;
-        if (tk == '\n') {
+        pp = pp + 1;
+        if (tk == 10) {
             line = line + 1;
             echo();
-        } else if (tk == '#' || (tk == '/' && *p == '/')) {
-            while (*p != 0 && *p != '\n') p = p + 1;
-        } else if (isletter0(tk)) {
-            q = p - 1;
+        } else if ((tk == '#') | ((tk == '/') & (ldb(pp) == '/'))) {
+            while ((ldb(pp) != 0) & (ldb(pp) != 10)) pp = pp + 1;
+        } else if (isletter(tk)) {
+            q = pp - 1;
             h = tk;
-            while (isletter0(*p) || isdigit0(*p)) {
-                h = (h * 147 + *p) % 1000000007;
-                p = p + 1;
+            while (isletter(ldb(pp)) | isdig(ldb(pp))) {
+                h = mod((h * 147) + ldb(pp), 1000000007);
+                pp = pp + 1;
             }
             id = syms;
-            while (id[Tk]) {
-                if (id[Hash] == h && id[Len] == p - q) {
+            while (get(id, Tk)) {
+                if ((get(id, Hash) == h) & (get(id, Len) == (pp - q))) {
                     i = 0;
-                    while (i < id[Len] && ((char *)id[Name])[i] == q[i]) i = i + 1;
-                    if (i == id[Len]) {
-                        tk = id[Tk];
+                    while ((i < get(id, Len)) & (ldb(get(id, Name) + i) == ldb(q + i))) i = i + 1;
+                    if (i == get(id, Len)) {
+                        tk = get(id, Tk);
                         return;
                     }
                 }
-                id = id + NF;
+                id = id + (8 * NF);
             }
-            id[Tk] = Id;
-            id[Hash] = h;
-            id[Name] = (long)q;
-            id[Len] = p - q;
+            put(id, Tk, Id);
+            put(id, Hash, h);
+            put(id, Name, q);
+            put(id, Len, pp - q);
             tk = Id;
             return;
-        } else if (isdigit0(tk)) {
+        } else if (isdig(tk)) {
             ival = tk - '0';
-            while (isdigit0(*p)) {
-                ival = ival * 10 + *p - '0';
-                p = p + 1;
+            while (isdig(ldb(pp))) {
+                ival = ((ival * 10) + ldb(pp)) - '0';
+                pp = pp + 1;
             }
             tk = Num;
             return;
-        } else if (tk == '\'') {
+        } else if (tk == 39) {
             ival = litchar();
-            p = p + 1;
+            pp = pp + 1;
             tk = Num;
             return;
-        } else if (tk == '"') {
+        } else if (tk == 34) {
             slen = 0;
-            while (*p != '"') {
-                if (*p == 0) error("unterminated string");
-                sbuf[slen] = litchar();
+            while (ldb(pp) != 34) {
+                if (ldb(pp) == 0) error((long)"unterminated string");
+                stb(sbuf + slen, litchar());
                 slen = slen + 1;
             }
-            p = p + 1;
+            pp = pp + 1;
             tk = Str;
             return;
         } else if (tk == '=') {
             tk = Assign;
-            if (*p == '=') { p = p + 1; tk = Eq; }
+            if (ldb(pp) == '=') { pp = pp + 1; tk = Eq; }
             return;
         } else if (tk == '!') {
-            if (*p == '=') { p = p + 1; tk = Ne; }
+            if (ldb(pp) == '=') { pp = pp + 1; tk = Ne; }
             return;
         } else if (tk == '<') {
             tk = Lt;
-            if (*p == '=') { p = p + 1; tk = Le; }
-            else if (*p == '<') { p = p + 1; tk = Shl; }
+            if (ldb(pp) == '=') { pp = pp + 1; tk = Le; }
+            else if (ldb(pp) == '<') { pp = pp + 1; tk = Shl; }
             return;
         } else if (tk == '>') {
             tk = Gt;
-            if (*p == '=') { p = p + 1; tk = Ge; }
-            else if (*p == '>') { p = p + 1; tk = Shr; }
+            if (ldb(pp) == '=') { pp = pp + 1; tk = Ge; }
+            else if (ldb(pp) == '>') { pp = pp + 1; tk = Shr; }
             return;
         } else if (tk == '|') {
             tk = Or;
-            if (*p == '|') { p = p + 1; tk = Lor; }
+            if (ldb(pp) == '|') { pp = pp + 1; tk = Lor; }
             return;
         } else if (tk == '&') {
             tk = And;
-            if (*p == '&') { p = p + 1; tk = Lan; }
+            if (ldb(pp) == '&') { pp = pp + 1; tk = Lan; }
             return;
         } else if (tk == '^') { tk = Xor; return; }
         else if (tk == '+') { tk = Add; return; }
@@ -278,11 +336,11 @@ void next() {
         else if (tk == '/') { tk = Div; return; }
         else if (tk == '%') { tk = Mod; return; }
         else if (tk == '[') { tk = Brak; return; }
-        else if (tk != ' ' && tk != '\t' && tk != '\r') return;
+        else if (((tk != ' ') & (tk != 9)) & (tk != 13)) return;
     }
 }
 
-void expect(long t, char *msg) {
+void expect(long t, long msg) {
     if (tk != t) error(msg);
     next();
 }
@@ -294,7 +352,7 @@ long basetype() {
     long t;
     t = LONG;
     if (tk == Char) t = CHAR;
-    else if (tk != Int && tk != Long && tk != Void) error("type expected");
+    else if (((tk != Int) & (tk != Long)) & (tk != Void)) error((long)"type expected");
     next();
     return t;
 }
@@ -313,60 +371,58 @@ long type() {
 }
 
 long istype() {
-    return tk == Char || tk == Int || tk == Long || tk == Void;
+    return ((tk == Char) | (tk == Int)) | ((tk == Long) | (tk == Void));
 }
 
 // Load the value of the lvalue whose address is in a.
 void rvalue() {
     if (lv) {
-        if (ty == CHAR) op("LC");
-        else op("LI");
+        if (ty == CHAR) op((long)"LC");
+        else op((long)"LI");
         lv = 0;
     }
 }
 
-void expr(long lev);
-
 // The right operand of a binary operator and the operation.
-void binop(char *s, long lev) {
+void binop(long s, long lev) {
     next();
     rvalue();
-    op("PSH");
+    op((long)"PSH");
     expr(lev);
     rvalue();
     op(s);
     ty = LONG;
 }
 
-void call(long *d) {
+void call(long d) {
     long n;
     next();
     n = 0;
     while (tk != ')') {
         expr(Assign);
         rvalue();
-        op("PSH");
+        op((long)"PSH");
         n = n + 1;
         if (tk == ',') next();
     }
     next();
-    if (d[Class] == Sys) {
+    if (get(d, Class) == Sys) {
         while (n < 3) {
-            op("IMM 0 PSH");
+            op((long)"IMM 0 PSH");
             n = n + 1;
         }
-        opn("SYS", d[Val]);
+        opn((long)"SYS", get(d, Val));
     } else {
-        if (d[Class] == 0) {
-            d[Class] = Fun;
-            d[Type] = LONG;
-            d[Val] = newlabel();
+        if (get(d, Class) == 0) {
+            put(d, Class, Fun);
+            put(d, Type, LONG);
+            put(d, Val, newlabel());
         }
-        if (d[Class] != Fun) error("not a function");
-        opl("JSR", d[Val]);
-        if (n) opn("ADJ", 8 * n);
+        if (get(d, Class) != Fun) error((long)"not a function");
+        opl((long)"JSR", get(d, Val));
+        if (n) opn((long)"ADJ", 8 * n);
     }
-    ty = d[Type];
+    ty = get(d, Type);
 }
 
 // A string literal: its bytes are placed in the code, behind a jump.
@@ -375,43 +431,51 @@ void string() {
     long l2;
     long i;
     long q;
+    long c;
     l1 = newlabel();
     l2 = newlabel();
-    opl("JMP", l2);
+    opl((long)"JMP", l2);
     label(l1);
     i = 0;
     q = 0;
     while (i < slen) {
-        if (sbuf[i] >= ' ' && sbuf[i] <= '~' && sbuf[i] != '"') {
-            if (!q) out('"');
+        c = ldb(sbuf + i);
+        if (inr(c, ' ', '~') & (c != 34)) {
+            if (not(q)) out(34);
             q = 1;
-            out(sbuf[i]);
+            out(c);
         } else {
-            if (q) op("\"");
+            if (q) {
+                out(34);
+                out(' ');
+            }
             q = 0;
-            out('\'');
-            outn(sbuf[i] & 255);
+            out(39);
+            outn(c);
             out(' ');
         }
         i = i + 1;
     }
-    if (q) op("\"");
-    while (i % 8 != 7) {
-        op("'0");
+    if (q) {
+        out(34);
+        out(' ');
+    }
+    while (mod(i, 8) != 7) {
+        op((long)"'0");
         i = i + 1;
     }
-    op("'0");
+    op((long)"'0");
     label(l2);
-    opl("IMM", l1);
+    opl((long)"IMM", l1);
     ty = CHAR + PTR;
 }
 
 void expr(long lev) {
     long t;
-    long *d;
+    long d;
     lv = 0;
     if (tk == Num) {
-        opn("IMM", ival);
+        opn((long)"IMM", ival);
         next();
         ty = LONG;
     } else if (tk == Str) {
@@ -419,161 +483,161 @@ void expr(long lev) {
         next();
     } else if (tk == Sizeof) {
         next();
-        expect('(', "( expected");
+        expect('(', (long)"( expected");
         t = type();
-        expect(')', ") expected");
-        if (t == CHAR) opn("IMM", 1);
-        else opn("IMM", 8);
+        expect(')', (long)") expected");
+        if (t == CHAR) opn((long)"IMM", 1);
+        else opn((long)"IMM", 8);
         ty = LONG;
     } else if (tk == Id) {
         d = id;
         next();
         if (tk == '(') call(d);
-        else if (d[Class] == Cst) {
-            opn("IMM", d[Val]);
+        else if (get(d, Class) == Cst) {
+            opn((long)"IMM", get(d, Val));
             ty = LONG;
-        } else if (d[Class] == Loc) {
-            opn("LEA", d[Val]);
-            ty = d[Type];
+        } else if (get(d, Class) == Loc) {
+            opn((long)"LEA", get(d, Val));
+            ty = get(d, Type);
             lv = 1;
-        } else if (d[Class] == Glo) {
-            opl("IMM", d[Val]);
-            ty = d[Type];
+        } else if (get(d, Class) == Glo) {
+            opl((long)"IMM", get(d, Val));
+            ty = get(d, Type);
             lv = 1;
         } else {
-            error("undefined variable");
+            error((long)"undefined variable");
         }
     } else if (tk == '(') {
         next();
         if (istype()) {
             t = type();
-            expect(')', ") expected");
+            expect(')', (long)") expected");
             expr(Brak);
             rvalue();
             ty = t;
         } else {
             expr(Assign);
-            expect(')', ") expected");
+            expect(')', (long)") expected");
         }
     } else if (tk == Mul) {
         next();
         expr(Brak);
         rvalue();
-        if (ty < PTR) error("bad dereference");
+        if (ty < PTR) error((long)"bad dereference");
         ty = ty - PTR;
         lv = 1;
     } else if (tk == And) {
         next();
         expr(Brak);
-        if (!lv) error("bad address-of");
+        if (not(lv)) error((long)"bad address-of");
         lv = 0;
         ty = ty + PTR;
     } else if (tk == '!') {
         next();
         expr(Brak);
         rvalue();
-        op("PSH IMM 0 EQ");
+        op((long)"PSH IMM 0 EQ");
         ty = LONG;
     } else if (tk == '~') {
         next();
         expr(Brak);
         rvalue();
-        op("PSH IMM -1 XOR");
+        op((long)"PSH IMM -1 XOR");
         ty = LONG;
     } else if (tk == Sub) {
         next();
         if (tk == Num) {
-            opn("IMM", 0 - ival);
+            opn((long)"IMM", 0 - ival);
             next();
         } else {
-            op("IMM 0 PSH");
+            op((long)"IMM 0 PSH");
             expr(Brak);
             rvalue();
-            op("SUB");
+            op((long)"SUB");
         }
         ty = LONG;
     } else {
-        error("bad expression");
+        error((long)"bad expression");
     }
     // binary operators of precedence lev or higher ("precedence climbing")
-    while (tk >= lev) {
+    while (ge(tk, lev)) {
         t = ty;
         if (tk == Assign) {
             next();
-            if (!lv) error("bad lvalue in assignment");
+            if (not(lv)) error((long)"bad lvalue in assignment");
             lv = 0;
-            op("PSH");
+            op((long)"PSH");
             expr(Assign);
             rvalue();
-            if (t == CHAR) op("SC");
-            else op("SI");
+            if (t == CHAR) op((long)"SC");
+            else op((long)"SI");
             ty = t;
         } else {
             rvalue();
             if (tk == Lor) {
                 next();
                 t = newlabel();
-                opl("BNZ", t);
+                opl((long)"BNZ", t);
                 expr(Lan);
                 rvalue();
                 label(t);
-                op("PSH IMM 0 NE");
+                op((long)"PSH IMM 0 NE");
                 ty = LONG;
             } else if (tk == Lan) {
                 next();
                 t = newlabel();
-                opl("BZ", t);
+                opl((long)"BZ", t);
                 expr(Or);
                 rvalue();
                 label(t);
-                op("PSH IMM 0 NE");
+                op((long)"PSH IMM 0 NE");
                 ty = LONG;
-            } else if (tk == Or) binop("OR", Xor);
-            else if (tk == Xor) binop("XOR", And);
-            else if (tk == And) binop("AND", Eq);
-            else if (tk == Eq) binop("EQ", Lt);
-            else if (tk == Ne) binop("NE", Lt);
-            else if (tk == Lt) binop("LT", Shl);
-            else if (tk == Gt) binop("GT", Shl);
-            else if (tk == Le) binop("LE", Shl);
-            else if (tk == Ge) binop("GE", Shl);
-            else if (tk == Shl) binop("SHL", Add);
-            else if (tk == Shr) binop("SHR", Add);
+            } else if (tk == Or) binop((long)"OR", Xor);
+            else if (tk == Xor) binop((long)"XOR", And);
+            else if (tk == And) binop((long)"AND", Eq);
+            else if (tk == Eq) binop((long)"EQ", Lt);
+            else if (tk == Ne) binop((long)"NE", Lt);
+            else if (tk == Lt) binop((long)"LT", Shl);
+            else if (tk == Gt) binop((long)"GT", Shl);
+            else if (tk == Le) binop((long)"LE", Shl);
+            else if (tk == Ge) binop((long)"GE", Shl);
+            else if (tk == Shl) binop((long)"SHL", Add);
+            else if (tk == Shr) binop((long)"SHR", Add);
             else if (tk == Add) {
                 next();
-                op("PSH");
+                op((long)"PSH");
                 expr(Mul);
                 rvalue();
-                if (t > PTR) op("PSH IMM 8 MUL");
-                op("ADD");
+                if (gt(t, PTR)) op((long)"PSH IMM 8 MUL");
+                op((long)"ADD");
                 ty = t;
             } else if (tk == Sub) {
                 next();
-                op("PSH");
+                op((long)"PSH");
                 expr(Mul);
                 rvalue();
-                if (t >= PTR && t == ty) {
-                    op("SUB");
-                    if (t > PTR) op("PSH IMM 8 DIV");
+                if (ge(t, PTR) & (t == ty)) {
+                    op((long)"SUB");
+                    if (gt(t, PTR)) op((long)"PSH IMM 8 DIV");
                     ty = LONG;
                 } else {
-                    if (t > PTR) op("PSH IMM 8 MUL");
-                    op("SUB");
+                    if (gt(t, PTR)) op((long)"PSH IMM 8 MUL");
+                    op((long)"SUB");
                     ty = t;
                 }
-            } else if (tk == Mul) binop("MUL", Brak);
-            else if (tk == Div) binop("DIV", Brak);
-            else if (tk == Mod) binop("MOD", Brak);
+            } else if (tk == Mul) binop((long)"MUL", Brak);
+            else if (tk == Div) binop((long)"DIV", Brak);
+            else if (tk == Mod) binop((long)"MOD", Brak);
             else {
                 // tk == Brak: subscript
                 next();
-                op("PSH");
+                op((long)"PSH");
                 expr(Assign);
                 rvalue();
-                expect(']', "] expected");
-                if (t > PTR) op("PSH IMM 8 MUL");
-                else if (t < PTR) error("bad subscript");
-                op("ADD");
+                expect(']', (long)"] expected");
+                if (gt(t, PTR)) op((long)"PSH IMM 8 MUL");
+                else if (t < PTR) error((long)"bad subscript");
+                op((long)"ADD");
                 ty = t - PTR;
                 lv = 1;
             }
@@ -588,16 +652,16 @@ void stmt() {
     long b;
     if (tk == If) {
         next();
-        expect('(', "( expected");
+        expect('(', (long)"( expected");
         expr(Assign);
         rvalue();
-        expect(')', ") expected");
+        expect(')', (long)") expected");
         a = newlabel();
-        opl("BZ", a);
+        opl((long)"BZ", a);
         stmt();
         if (tk == Else) {
             b = newlabel();
-            opl("JMP", b);
+            opl((long)"JMP", b);
             label(a);
             next();
             stmt();
@@ -610,13 +674,13 @@ void stmt() {
         a = newlabel();
         b = newlabel();
         label(a);
-        expect('(', "( expected");
+        expect('(', (long)"( expected");
         expr(Assign);
         rvalue();
-        expect(')', ") expected");
-        opl("BZ", b);
+        expect(')', (long)") expected");
+        opl((long)"BZ", b);
         stmt();
-        opl("JMP", a);
+        opl((long)"JMP", a);
         label(b);
     } else if (tk == Return) {
         next();
@@ -624,8 +688,8 @@ void stmt() {
             expr(Assign);
             rvalue();
         }
-        op("LEV");
-        expect(';', "; expected");
+        op((long)"LEV");
+        expect(';', (long)"; expected");
     } else if (tk == '{') {
         next();
         while (tk != '}') stmt();
@@ -635,46 +699,46 @@ void stmt() {
     } else {
         expr(Assign);
         lv = 0;
-        expect(';', "; expected");
+        expect(';', (long)"; expected");
     }
 }
 
 // ---------------------------------------------------------------- declarations
 
 // Make d a local (parameter or variable), hiding its global meaning.
-void local(long *d, long t, long v) {
-    d[HClass] = d[Class];
-    d[HType] = d[Type];
-    d[HVal] = d[Val];
-    d[Class] = Loc;
-    d[Type] = t;
-    d[Val] = v;
+void local(long d, long t, long v) {
+    put(d, HClass, get(d, Class));
+    put(d, HType, get(d, Type));
+    put(d, HVal, get(d, Val));
+    put(d, Class, Loc);
+    put(d, Type, t);
+    put(d, Val, v);
 }
 
 // At the end of a function, restore the global meaning of the locals.
 void unlocal() {
-    long *d;
+    long d;
     d = syms;
-    while (d[Tk]) {
-        if (d[Class] == Loc) {
-            d[Class] = d[HClass];
-            d[Type] = d[HType];
-            d[Val] = d[HVal];
+    while (get(d, Tk)) {
+        if (get(d, Class) == Loc) {
+            put(d, Class, get(d, HClass));
+            put(d, Type, get(d, HType));
+            put(d, Val, get(d, HVal));
         }
-        d = d + NF;
+        d = d + (8 * NF);
     }
 }
 
-void function(long *d, long t) {
+void function(long d, long t) {
     long n;
     long b;
-    long *e;
-    if (d[Class] == 0) {
-        d[Class] = Fun;
-        d[Val] = newlabel();
+    long e;
+    if (get(d, Class) == 0) {
+        put(d, Class, Fun);
+        put(d, Val, newlabel());
     }
-    if (d[Class] != Fun && d[Class] != Sys) error("not a function");
-    d[Type] = t;
+    if ((get(d, Class) != Fun) & (get(d, Class) != Sys)) error((long)"not a function");
+    put(d, Type, t);
     next();
     n = 0;
     while (tk != ')') {
@@ -682,7 +746,7 @@ void function(long *d, long t) {
         if (tk == ')') {
             n = n - 1;            // f(void)
         } else {
-            if (tk != Id) error("parameter name expected");
+            if (tk != Id) error((long)"parameter name expected");
             local(id, t, n);
             next();
         }
@@ -695,82 +759,82 @@ void function(long *d, long t) {
         unlocal();
         return;
     }
-    if (d[Class] == Sys || d[Def]) error("function defined twice");
-    d[Def] = 1;
+    if ((get(d, Class) == Sys) | get(d, Def)) error((long)"function defined twice");
+    put(d, Def, 1);
     // parameter i of n is at bp + 16 + 8 * (n - 1 - i)
     e = syms;
-    while (e[Tk]) {
-        if (e[Class] == Loc) e[Val] = 16 + 8 * (n - 1 - e[Val]);
-        e = e + NF;
+    while (get(e, Tk)) {
+        if (get(e, Class) == Loc) put(e, Val, 16 + (8 * ((n - 1) - get(e, Val))));
+        e = e + (8 * NF);
     }
-    expect('{', "{ expected");
+    expect('{', (long)"{ expected");
     n = 0;
     while (istype()) {
         b = basetype();
         while (tk != ';') {
             t = stars(b);
-            if (tk != Id) error("variable name expected");
+            if (tk != Id) error((long)"variable name expected");
             n = n + 1;
-            local(id, t, 0 - 8 * n);
+            local(id, t, 0 - (8 * n));
             next();
             if (tk == ',') next();
         }
         next();
     }
-    label(d[Val]);
-    opn("ENT", 8 * n);
+    label(get(d, Val));
+    opn((long)"ENT", 8 * n);
     while (tk != '}') stmt();
-    op("LEV");
+    op((long)"LEV");
     next();
     unlocal();
 }
 
 void enumdecl() {
     long v;
-    long *d;
+    long d;
     next();
-    expect('{', "{ expected");
+    expect('{', (long)"{ expected");
     v = 0;
     while (tk != '}') {
-        if (tk != Id) error("enum constant expected");
+        if (tk != Id) error((long)"enum constant expected");
         d = id;
         next();
         if (tk == Assign) {
             next();
-            if (tk != Num) error("number expected");
+            if (tk != Num) error((long)"number expected");
             v = ival;
             next();
         }
-        d[Class] = Cst;
-        d[Val] = v;
+        put(d, Class, Cst);
+        put(d, Val, v);
         v = v + 1;
         if (tk == ',') next();
     }
     next();
-    expect(';', "; expected");
+    expect(';', (long)"; expected");
 }
 
 // A global variable: 8 bytes of data in the code.
-void global(long *d, long t) {
-    if (d[Class]) error("defined twice");
-    d[Class] = Glo;
-    d[Type] = t;
-    d[Val] = newlabel();
-    label(d[Val]);
-    op("0");
+void global(long d, long t) {
+    if (get(d, Class)) error((long)"defined twice");
+    put(d, Class, Glo);
+    put(d, Type, t);
+    put(d, Val, newlabel());
+    label(get(d, Val));
+    op((long)"0");
 }
 
 void program() {
     long b;
     long t;
-    long *d;
+    long d;
     while (tk) {
         if (tk == Enum) {
             enumdecl();
         } else {
             b = basetype();
             t = stars(b);
-            if (tk != Id) error("name expected");
+            if (tk != Id) error((long)"name expected");
             d = id;
             next();
             if (tk == '(') {
@@ -780,75 +844,77 @@ void program() {
                 while (tk == ',') {
                     next();
                     t = stars(b);
-                    if (tk != Id) error("name expected");
+                    if (tk != Id) error((long)"name expected");
                     global(id, t);
                     next();
                 }
-                expect(';', "; expected");
+                expect(';', (long)"; expected");
             }
         }
     }
 }
 
 // Define a keyword or a host function.
-void keyword(char *s, long t, long c, long v) {
-    p = s;
+void keyword(long s, long t, long c, long v) {
+    pp = s;
     next();
-    id[Tk] = t;
-    id[Class] = c;
-    id[Type] = LONG;
-    id[Val] = v;
+    put(id, Tk, t);
+    put(id, Class, c);
+    put(id, Type, LONG);
+    put(id, Val, v);
 }
 
-int main(int argc, char **argv) {
+long start(long argc, long argv) {
     long n;
     long r;
-    long *d;
-    obuf = host_alloc(65536);
-    sbuf = host_alloc(65536);
-    syms = (long *)host_alloc(8 * NF * 65536);
-    src = host_alloc(16777216);
+    long d;
+    init();
+    obuf = sys(5, 65536, 0, 0);
+    sbuf = sys(5, 65536, 0, 0);
+    syms = sys(5, (8 * NF) * 65536, 0, 0);
+    src = sys(5, 16777216, 0, 0);
     n = 0;
     r = 1;
-    while (r > 0) {
-        r = host_read(0, src + n, 16777216 - 1 - n);
-        if (r < 0) error("read error");
+    while (gt(r, 0)) {
+        r = sys(1, 0, src + n, (16777216 - 1) - n);
+        if (r < 0) error((long)"read error");
         n = n + r;
     }
-    keyword("char", Char, 0, 0);
-    keyword("else", Else, 0, 0);
-    keyword("enum", Enum, 0, 0);
-    keyword("if", If, 0, 0);
-    keyword("int", Int, 0, 0);
-    keyword("long", Long, 0, 0);
-    keyword("return", Return, 0, 0);
-    keyword("sizeof", Sizeof, 0, 0);
-    keyword("void", Void, 0, 0);
-    keyword("while", While, 0, 0);
-    keyword("host_exit", Id, Sys, 0);
-    keyword("host_read", Id, Sys, 1);
-    keyword("host_write", Id, Sys, 2);
-    keyword("host_open", Id, Sys, 3);
-    keyword("host_close", Id, Sys, 4);
-    keyword("host_alloc", Id, Sys, 5);
-    keyword("main", Id, Fun, 1);
+    keyword((long)"char", Char, 0, 0);
+    keyword((long)"else", Else, 0, 0);
+    keyword((long)"enum", Enum, 0, 0);
+    keyword((long)"if", If, 0, 0);
+    keyword((long)"int", Int, 0, 0);
+    keyword((long)"long", Long, 0, 0);
+    keyword((long)"return", Return, 0, 0);
+    keyword((long)"sizeof", Sizeof, 0, 0);
+    keyword((long)"void", Void, 0, 0);
+    keyword((long)"while", While, 0, 0);
+    keyword((long)"host_exit", Id, Sys, 0);
+    keyword((long)"host_read", Id, Sys, 1);
+    keyword((long)"host_write", Id, Sys, 2);
+    keyword((long)"host_open", Id, Sys, 3);
+    keyword((long)"host_close", Id, Sys, 4);
+    keyword((long)"host_alloc", Id, Sys, 5);
+    keyword((long)"main", Id, Fun, 1);
     nlabel = 1;
-    outs("# generated by cc_s; run it with the bootstrap VM\n");
-    op("JSR @1 PSH IMM 0 PSH PSH SYS 0");
-    p = src;
+    outs((long)"# generated by cc_s; translate it with vm2arm");
+    out(10);
+    op((long)"JSR @1 PSH IMM 0 PSH PSH SYS 0");
+    pp = src;
     line = 1;
     echo();
     next();
     program();
     d = syms;
-    while (d[Tk]) {
-        if (d[Class] == Fun && !d[Def]) {
+    while (get(d, Tk)) {
+        if ((get(d, Class) == Fun) & not(get(d, Def))) {
             line = 0;
-            error("undefined function");
+            error((long)"undefined function");
         }
-        d = d + NF;
+        d = d + (8 * NF);
     }
-    out('\n');
+    out(10);
     flush();
     return 0;
 }

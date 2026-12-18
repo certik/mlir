@@ -48,7 +48,7 @@ static int isletter(int c) { return ((c | 32) >= 'a' && (c | 32) <= 'z') || c ==
 static int isdig(int c) { return c >= '0' && c <= '9'; }
 static int isrel(int c) { return c >= '<' && c <= '>'; }
 
-// Split the program into tokens (as t0 does).
+// Split the program into tokens.
 static void lex(char *p, Tok *o) {
     int c;
     for (;;) {

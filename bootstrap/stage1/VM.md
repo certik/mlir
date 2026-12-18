@@ -1,14 +1,12 @@
 # The bootstrap VM
 
 A small stack machine, in the spirit of Robert Swierczek's
-[c4](https://github.com/rswier/c4). It exists so that the first compilers of
-the bootstrap can be written in C and still run before any C compiler has
-been built: `cc_s` and `cc0` are compiled to VM programs, and every platform
-only needs its own copy of the VM (about 300 instructions of assembly; for
-arm64 see `stage0/arm64/vm.s`).
-
-`vm.c` implements the same machine in standard C. It is used for development
-and cross-checking only; the bootstrap itself runs `vm.s`.
+[c4](https://github.com/rswier/c4). It is the target of the first C
+compilers: `cc_s` and `cc0` compile to VM programs, written as text so that
+they can be read. No VM interpreter is needed: `vm2arm.c` (a T program, see
+`T.md`) translates every operation into a fixed sequence of aarch64
+instructions, and hex1 assembles the result. A new architecture needs only
+its own translator.
 
 ## The machine
 
@@ -61,9 +59,8 @@ from 0) is at `bp + 16 + 8 * (n - 1 - i)` and the locals are below `bp`.
 
 ### Start
 
-The VM assembles the program at some address and pushes `argc` and then
-`argv` of the program (its own `argv[0]` is the name of the `.vm` file; the
-list ends with a 0 pointer), then starts at the first word of the program.
+The program starts at its first word with `argc` and then `argv` pushed
+(`argv[0]` is the program's own image; the list ends with a 0 pointer).
 Every compiler output starts with
 
     JSR @1 PSH IMM 0 PSH PSH SYS 0
@@ -96,28 +93,32 @@ A C program declares them as
     long host_close(long fd);
     char *host_alloc(long n);
 
-`cc_s`, `cc0` and `cc1` compile calls to them into `SYS n` (on the VM) or a
-call through seed0's table (native code), and `host_libc.c` implements them
-for an ordinary C compiler.
+`cc_s` and `cc0` compile calls to them into `SYS n`, which vm2arm turns
+into a call through seed0's table; cc1 calls the table directly.
+`host_libc.c` implements them for an ordinary C compiler.
 
 ## The text format
 
-The VM reads its program as text, so that compiler output can be read and
-checked by people (compare c4's `-s` listings). Tokens are separated by
+Programs are text, so that compiler output can be read and checked by
+people (compare c4's `-s` listings). Tokens are separated by
 white space (any byte up to and including the space character):
 
 | token      | meaning |
 |------------|---------|
 | `# ...`    | a comment, up to the end of the line |
-| `:N`       | defines label `N` (`0 <= N < 2^20`) as the current address |
-| `@N`       | the 8-byte word: the address of label `N` (labels may be used before they are defined) |
-| `N`, `-N`  | the 8-byte word: decimal number `N` |
-| `'N`       | one byte: decimal number `N` |
-| `"text"`   | the bytes of `text` (no escapes; `text` cannot contain `"`) |
-| `LEA` ...  | the 8-byte word of an operation (its value is private to the VM) |
+| `:N`       | defines label `N` (`1 <= N < 2^20`) here |
+| `LEA` ...  | an operation; `@N` after it is the address of label `N` (labels may be used before they are defined) |
+| `N`, `-N`  | data: the 8-byte word, decimal number `N` |
+| `'N`       | data: one byte, decimal number `N` |
+| `"text"`   | data: the bytes of `text` (no escapes; `text` cannot contain `"`) |
 
-The compilers keep words 8-byte aligned: a string is padded with `'0`
-bytes. Example: `cc_s` compiles
+Code and data may be mixed: a string literal is placed in the code, behind
+a jump, and a global variable is a `0` word. vm2arm moves all data to
+writable memory of its own, so a label followed by data is a data label,
+which must be defined before `IMM @N` uses it. The compilers keep data
+words 8-byte aligned: a string is padded with `'0` bytes.
+
+Example: `cc_s` compiles
 
     long host_write(long fd, char *buf, long n);
     long sq(long x) { return x * x; }
@@ -139,8 +140,7 @@ the code, behind a jump.
 
 | file | what |
 |------|------|
-| `cc_s.c` | the seed compiler: L0 (a small C subset, see the file) to VM text. Written in L0. |
-| `cc_s.vm` | `cc_s.c` compiled by itself: the only compiler that is not built from source during the bootstrap. Check: `vm cc_s.vm < cc_s.c` gives `cc_s.vm` again. |
+| `cc_s.c` | the seed compiler: L0 (a small C subset, see the file) to VM text. Written in T, run by tint. |
 | `cc0.c` | C0 (the subset `cc1` is written in, see the file) to VM text. Written in L0. |
-| `vm.c` | the reference VM, in standard C |
-| `host_libc.c` | the host functions on top of libc, to build these programs with an ordinary C compiler |
+| `vm2arm.c` | VM text to aarch64 machine code (hex1 text). Written in T, run by tint. |
+| `host_libc.c` | the host functions on top of libc, to build `cc0.c` and cc1 with an ordinary C compiler |
