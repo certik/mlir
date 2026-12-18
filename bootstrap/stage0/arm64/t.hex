@@ -1,0 +1,422 @@
+# t.hex -- the T kernel of seed0 for aarch64, from t.s. The loader
+# (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
+# byte. The code is listed instruction by instruction with its offset (from
+# the start of the kernel) and assembly, with the labels and comments of
+# t.s; a branch also shows the offset it goes to.
+# t.s -- the T kernel of seed0 (aarch64): interprets a T program (see
+# stage1/T.md). The loader (stage0/<os>/loader.s) jumps to its first byte
+# when FILE is not an image, with x0 = argc - 1, x1 = &argv[1] (argv[0] is
+# FILE), x2 = the host function table and x3 = FILE (see stage0/README.md).
+# It calls start(), with argv set to x1, and exits with its result.
+#
+# The program is first split into tokens of 16 bytes: the kind (1 number
+# or string, 3 name, else the character) and the value: the number, the
+# address of the string, the symbol of the name, for { the address of the
+# matching } token, and for other characters the token's own address. ==
+# is two = tokens.
+#
+# A name is known only by a hash of its characters, which picks its
+# symbol: a 16-byte slot (2^24 of them) holding the value (of a variable)
+# and the position (of a function: its name token). The position of a name
+# is set every time it appears at the top level, so it ends up at the
+# function's definition. Variables use shallow binding: a call swaps the
+# values of the parameter and local symbols with the arguments (and, for
+# the locals, whatever is next on the stack), and swaps them back on return.
+#
+# The first tokens are the names start ld st ldb stb S sys long if else
+# while return argv, then ( ): keyword k is recognized by comparing the
+# symbol of a name with the value of token k, [x21 + 16 * k + 8], and the
+# built in functions by their positions, tokens 1 to 6.
+#
+# Memory: the program at x3 (less than 1 MiB), the tokens from x3 + 1 MiB,
+# the symbols from x3 + 160 MiB, all in the loader's 1 GiB.
+#
+# Registers: x19 the current token (the next character while splitting),
+# x20 the end of the tokens, x21 the first token, x24 the symbols, x15 the
+# symbol of long, x28 the host table, x29 the frame of the running
+# function:
+#     [x29] the function, [x29 + 8] the token after the call,
+#     [x29 + 16] the outer x29 and x30,
+#     [x29 - 16 * (i + 1)] argument i, then the local variables.
+# `return` goes to Lreturned with the statements' frames still on the
+# stack; Lcall_ret discards them.
+#Ltint:      ; offset 0x0000
+fc 03 02 aa                                      # 0000:     mov     x28, x2             // the host table
+ee 03 01 aa                                      # 0004:     mov     x14, x1             // for argv
+4b 01 80 d2                                      # 0008:     mov     x11, #10
+6c 36 80 d2                                      # 000c:     mov     x12, #0x1b3         // the hash: h = h * 0x100000001b3 + c
+0c 20 c0 f2                                      # 0010:     movk    x12, #0x100, lsl #32
+74 00 44 91                                      # 0014:     add     x20, x3, #0x100, lsl #12    // the tokens: x3 + 1 MiB
+f5 03 14 aa                                      # 0018:     mov     x21, x20
+78 60 0b 8b                                      # 001c:     add     x24, x3, x11, lsl #24       // the symbols: x3 + 160 MiB
+93 23 00 10                                      # 0020:     adr     x19, Snames         // the first tokens (-> 0490)
+0a 00 00 94                                      # 0024:     bl      Llex (-> 004c)
+af 3e 40 f9                                      # 0028:     ldr     x15, [x21, #120]    // long
+a0 66 40 f9                                      # 002c:     ldr     x0, [x21, #200]     // argv
+0e 00 00 f9                                      # 0030:     str     x14, [x0]
+f3 03 03 aa                                      # 0034:     mov     x19, x3             // the program
+05 00 00 94                                      # 0038:     bl      Llex (-> 004c)
+b3 42 03 91                                      # 003c:     add     x19, x21, #208      // exit(start ( ))
+a0 06 40 f9                                      # 0040:     ldr     x0, [x21, #8]
+76 00 00 94                                      # 0044:     bl      Lcall (-> 021c)
+80 03 1f d6                                      # 0048:     br      x28
+#
+# ---------------------------------------------------------------- tokens
+# Llex: split the text at x19 (up to a 0 byte) into tokens at x20. The
+# stack holds the open { tokens; x26 is sp at the top level.
+#Llex:       ; offset 0x004c
+fe 0f 1f f8                                      # 004c:     str     x30, [sp, #-16]!
+fa 03 00 91                                      # 0050:     mov     x26, sp
+#Llex_next:  ; offset 0x0054
+60 02 40 39                                      # 0054:     ldrb    w0, [x19]
+40 08 00 34                                      # 0058:     cbz     w0, Llex_end (-> 0160)
+73 06 00 91                                      # 005c:     add     x19, x19, #1
+1f 80 00 71                                      # 0060:     cmp     w0, #' '            // white space
+89 ff ff 54                                      # 0064:     b.ls    Llex_next (-> 0054)
+1f bc 00 71                                      # 0068:     cmp     w0, #'/'            // a // comment, up to the new line
+01 01 00 54                                      # 006c:     b.ne    Ltoken (-> 008c)
+61 02 40 39                                      # 0070:     ldrb    w1, [x19]
+3f bc 00 71                                      # 0074:     cmp     w1, #'/'
+a1 00 00 54                                      # 0078:     b.ne    Ltoken (-> 008c)
+#Lcomment:   ; offset 0x007c
+60 16 40 38                                      # 007c:     ldrb    w0, [x19], #1
+1f 28 00 71                                      # 0080:     cmp     w0, #10
+c1 ff ff 54                                      # 0084:     b.ne    Lcomment (-> 007c)
+f3 ff ff 17                                      # 0088:     b       Llex_next (-> 0054)
+#Ltoken:     ; offset 0x008c
+29 00 80 d2                                      # 008c:     mov     x9, #1              // a number
+0a c0 00 51                                      # 0090:     sub     w10, w0, #'0'
+5f 29 00 71                                      # 0094:     cmp     w10, #10
+63 02 00 54                                      # 0098:     b.lo    Lnumber (-> 00e4)
+1f 9c 00 71                                      # 009c:     cmp     w0, #39             // 'c'
+00 03 00 54                                      # 00a0:     b.eq    Lchar (-> 0100)
+1f 88 00 71                                      # 00a4:     cmp     w0, #'"'
+20 03 00 54                                      # 00a8:     b.eq    Lstring (-> 010c)
+2f 00 00 94                                      # 00ac:     bl      Lidchar (-> 0168)
+a3 03 00 54                                      # 00b0:     b.lo    Lname (-> 0124)
+e9 03 00 aa                                      # 00b4:     mov     x9, x0              // another character
+ea 03 14 aa                                      # 00b8:     mov     x10, x20
+1f ec 01 71                                      # 00bc:     cmp     w0, #'{'
+61 00 00 54                                      # 00c0:     b.ne    Ltoken_close (-> 00cc)
+f4 0f 1f f8                                      # 00c4:     str     x20, [sp, #-16]!
+05 00 00 14                                      # 00c8:     b       Lstore (-> 00dc)
+#Ltoken_close: ; offset 0x00cc
+1f f4 01 71                                      # 00cc:     cmp     w0, #'}'            // the { token gets this token's address
+61 00 00 54                                      # 00d0:     b.ne    Lstore (-> 00dc)
+e1 07 41 f8                                      # 00d4:     ldr     x1, [sp], #16
+34 04 00 f9                                      # 00d8:     str     x20, [x1, #8]
+#Lstore:     ; offset 0x00dc
+89 2a 81 a8                                      # 00dc:     stp     x9, x10, [x20], #16
+dd ff ff 17                                      # 00e0:     b       Llex_next (-> 0054)
+#Lnumber:    ; offset 0x00e4
+60 02 40 39                                      # 00e4:     ldrb    w0, [x19]
+00 c0 00 51                                      # 00e8:     sub     w0, w0, #'0'
+1f 28 00 71                                      # 00ec:     cmp     w0, #10
+62 ff ff 54                                      # 00f0:     b.hs    Lstore (-> 00dc)
+4a 01 0b 9b                                      # 00f4:     madd    x10, x10, x11, x0
+73 06 00 91                                      # 00f8:     add     x19, x19, #1
+fa ff ff 17                                      # 00fc:     b       Lnumber (-> 00e4)
+#Lchar:      ; offset 0x0100
+6a 02 40 39                                      # 0100:     ldrb    w10, [x19]
+73 0a 00 91                                      # 0104:     add     x19, x19, #2
+f5 ff ff 17                                      # 0108:     b       Lstore (-> 00dc)
+#Lstring:    ; offset 0x010c
+ea 03 13 aa                                      # 010c:     mov     x10, x19
+#Lstring_char: ; offset 0x0110
+60 16 40 38                                      # 0110:     ldrb    w0, [x19], #1
+1f 88 00 71                                      # 0114:     cmp     w0, #'"'
+c1 ff ff 54                                      # 0118:     b.ne    Lstring_char (-> 0110)
+7f f2 1f 38                                      # 011c:     strb    wzr, [x19, #-1]     // the string ends here
+ef ff ff 17                                      # 0120:     b       Lstore (-> 00dc)
+#Lname:      ; offset 0x0124
+ea 03 00 aa                                      # 0124:     mov     x10, x0
+#Lname_char: ; offset 0x0128
+60 02 40 39                                      # 0128:     ldrb    w0, [x19]
+0f 00 00 94                                      # 012c:     bl      Lidchar (-> 0168)
+82 00 00 54                                      # 0130:     b.hs    Lname_end (-> 0140)
+4a 01 0c 9b                                      # 0134:     madd    x10, x10, x12, x0
+73 06 00 91                                      # 0138:     add     x19, x19, #1
+fb ff ff 17                                      # 013c:     b       Lname_char (-> 0128)
+#Lname_end:  ; offset 0x0140
+41 7d 0c 9b                                      # 0140:     mul     x1, x10, x12        // the symbol: slot (h * 0x100000001b3) >> 40
+21 fc 68 d3                                      # 0144:     lsr     x1, x1, #40
+0a 13 01 8b                                      # 0148:     add     x10, x24, x1, lsl #4
+69 00 80 d2                                      # 014c:     mov     x9, #3
+ff 63 3a eb                                      # 0150:     cmp     sp, x26             // at the top level: this is its position
+41 fc ff 54                                      # 0154:     b.ne    Lstore (-> 00dc)
+54 05 00 f9                                      # 0158:     str     x20, [x10, #8]
+e0 ff ff 17                                      # 015c:     b       Lstore (-> 00dc)
+#Llex_end:   ; offset 0x0160
+fe 07 41 f8                                      # 0160:     ldr     x30, [sp], #16
+c0 03 5f d6                                      # 0164:     ret
+# Lidchar: flag lo if w0 can be part of a name: 0-9 : and > to z (which
+# includes A-Z and _).
+#Lidchar:    ; offset 0x0168
+01 c0 00 51                                      # 0168:     sub     w1, w0, #'0'
+3f 2c 00 71                                      # 016c:     cmp     w1, #11
+63 00 00 54                                      # 0170:     b.lo    Lret (-> 017c)
+01 f8 00 51                                      # 0174:     sub     w1, w0, #'>'
+3f f4 00 71                                      # 0178:     cmp     w1, #61
+#Lret:       ; offset 0x017c
+c0 03 5f d6                                      # 017c:     ret
+#
+# ---------------------------------------------------------------- skipping
+# Lskipgroup: skip to the next { and past its matching }.
+#Lskipgroup: ; offset 0x0180
+61 06 41 f8                                      # 0180:     ldr     x1, [x19], #16
+3f ec 01 f1                                      # 0184:     cmp     x1, #'{'
+c1 ff ff 54                                      # 0188:     b.ne    Lskipgroup (-> 0180)
+73 82 5f f8                                      # 018c:     ldur    x19, [x19, #-8]
+73 42 00 91                                      # 0190:     add     x19, x19, #16
+c0 03 5f d6                                      # 0194:     ret
+# Lelse: flag eq if the token is else.
+#Lelse:      ; offset 0x0198
+61 06 40 f9                                      # 0198:     ldr     x1, [x19, #8]
+a2 4e 40 f9                                      # 019c:     ldr     x2, [x21, #152]     // else
+3f 00 02 eb                                      # 01a0:     cmp     x1, x2
+c0 03 5f d6                                      # 01a4:     ret
+#
+# ---------------------------------------------------------------- expressions
+# Lunary: x0 = the value of a number, string, ( e ), name or call. A
+# leading = is skipped: it is the second = of ==. Lexpr also skips the
+# token after the expression, ) , or ;, and leaves its kind in x1.
+#Lunary:     ; offset 0x01a8
+61 02 c1 a8                                      # 01a8:     ldp     x1, x0, [x19], #16
+3f 04 00 f1                                      # 01ac:     cmp     x1, #1              // a number or a string
+60 fe ff 54                                      # 01b0:     b.eq    Lret (-> 017c)
+3f f4 00 f1                                      # 01b4:     cmp     x1, #'='
+80 ff ff 54                                      # 01b8:     b.eq    Lunary (-> 01a8)
+62 02 40 f9                                      # 01bc:     ldr     x2, [x19]
+3f a0 00 f1                                      # 01c0:     cmp     x1, #'('            // ( e )
+a0 00 00 54                                      # 01c4:     b.eq    Lexpr (-> 01d8)
+5f a0 00 f1                                      # 01c8:     cmp     x2, #'('            // NAME ( ... )
+80 02 00 54                                      # 01cc:     b.eq    Lcall (-> 021c)
+00 00 40 f9                                      # 01d0:     ldr     x0, [x0]            // NAME
+c0 03 5f d6                                      # 01d4:     ret
+# Lexpr: x0 = the value of u, or of u OP u. The operation is run from the
+# table: x0 = x1 OP x0.
+#Lexpr:      ; offset 0x01d8
+fe 0f 1f f8                                      # 01d8:     str     x30, [sp, #-16]!
+f3 ff ff 97                                      # 01dc:     bl      Lunary (-> 01a8)
+61 02 40 f9                                      # 01e0:     ldr     x1, [x19]
+49 11 00 10                                      # 01e4:     adr     x9, Lops (-> 040c)
+#Lexpr_op:   ; offset 0x01e8
+22 05 41 b8                                      # 01e8:     ldr     w2, [x9], #16
+22 01 00 34                                      # 01ec:     cbz     w2, Lexpr_ret (-> 0210)
+5f 00 01 eb                                      # 01f0:     cmp     x2, x1
+a1 ff ff 54                                      # 01f4:     b.ne    Lexpr_op (-> 01e8)
+73 42 00 91                                      # 01f8:     add     x19, x19, #16
+e0 27 bf a9                                      # 01fc:     stp     x0, x9, [sp, #-16]!
+ea ff ff 97                                      # 0200:     bl      Lunary (-> 01a8)
+e1 27 c1 a8                                      # 0204:     ldp     x1, x9, [sp], #16
+29 31 00 d1                                      # 0208:     sub     x9, x9, #12
+20 01 3f d6                                      # 020c:     blr     x9
+#Lexpr_ret:  ; offset 0x0210
+61 06 41 f8                                      # 0210:     ldr     x1, [x19], #16
+fe 07 41 f8                                      # 0214:     ldr     x30, [sp], #16
+c0 03 5f d6                                      # 0218:     ret
+#
+# ---------------------------------------------------------------- calls
+# Lcall: x0 = the result of calling function x0; the token is '('.
+#Lcall:      ; offset 0x021c
+fd 7b bf a9                                      # 021c:     stp     x29, x30, [sp, #-16]!
+e0 0f 1f f8                                      # 0220:     str     x0, [sp, #-16]!
+fd 03 00 91                                      # 0224:     mov     x29, sp
+61 0e 41 f8                                      # 0228:     ldr     x1, [x19, #16]!     // ( )
+3f a4 00 f1                                      # 022c:     cmp     x1, #')'
+61 00 00 54                                      # 0230:     b.ne    Lcall_arg (-> 023c)
+73 42 00 91                                      # 0234:     add     x19, x19, #16
+05 00 00 14                                      # 0238:     b       Lcall_args (-> 024c)
+#Lcall_arg:  ; offset 0x023c
+e7 ff ff 97                                      # 023c:     bl      Lexpr               // the arguments, up to and with ) (-> 01d8)
+e0 0f 1f f8                                      # 0240:     str     x0, [sp, #-16]!
+3f b0 00 f1                                      # 0244:     cmp     x1, #','
+a0 ff ff 54                                      # 0248:     b.eq    Lcall_arg (-> 023c)
+#Lcall_args: ; offset 0x024c
+b3 07 00 f9                                      # 024c:     str     x19, [x29, #8]
+a0 03 40 f9                                      # 0250:     ldr     x0, [x29]           // the function's position, relative to
+09 04 40 f9                                      # 0254:     ldr     x9, [x0, #8]        // the first token
+29 01 15 cb                                      # 0258:     sub     x9, x9, x21
+3f c1 01 f1                                      # 025c:     cmp     x9, #112            // tokens 1 to 6: a built in function
+c3 00 00 54                                      # 0260:     b.lo    Lbuiltin (-> 0278)
+1d 00 00 94                                      # 0264:     bl      Lswap               // the parameters get the arguments (-> 02d8)
+5f 01 00 91                                      # 0268:     mov     sp, x10
+2c 00 00 94                                      # 026c:     bl      Lblock (-> 031c)
+#Lreturned:  ; offset 0x0270
+1a 00 00 94                                      # 0270:     bl      Lswap               // restore the parameters and locals (-> 02d8)
+15 00 00 14                                      # 0274:     b       Lcall_ret (-> 02c8)
+# The built in functions ld, st, ldb, stb, S, sys (x9 = 16 to 96).
+#Lbuiltin:   ; offset 0x0278
+a1 03 5f f8                                      # 0278:     ldur    x1, [x29, #-16]
+a2 03 5e f8                                      # 027c:     ldur    x2, [x29, #-32]
+23 00 00 10                                      # 0280:     adr     x3, Lbuiltins - 8
+63 04 49 8b                                      # 0284:     add     x3, x3, x9, lsr #1
+60 00 1f d6                                      # 0288:     br      x3
+#Lbuiltins:  ; offset 0x028c
+20 00 40 f9                                      # 028c:     ldr     x0, [x1]            // ld
+0e 00 00 14                                      # 0290:     b       Lcall_ret (-> 02c8)
+22 00 00 f9                                      # 0294:     str     x2, [x1]            // st
+0c 00 00 14                                      # 0298:     b       Lcall_ret (-> 02c8)
+20 00 40 39                                      # 029c:     ldrb    w0, [x1]            // ldb
+0a 00 00 14                                      # 02a0:     b       Lcall_ret (-> 02c8)
+22 00 00 39                                      # 02a4:     strb    w2, [x1]            // stb
+08 00 00 14                                      # 02a8:     b       Lcall_ret (-> 02c8)
+e0 03 01 aa                                      # 02ac:     mov     x0, x1              // S
+06 00 00 14                                      # 02b0:     b       Lcall_ret (-> 02c8)
+90 0b 01 8b                                      # 02b4:     add     x16, x28, x1, lsl #2    // sys
+e0 03 02 aa                                      # 02b8:     mov     x0, x2
+a1 03 5d f8                                      # 02bc:     ldur    x1, [x29, #-48]
+a2 03 5c f8                                      # 02c0:     ldur    x2, [x29, #-64]
+00 02 3f d6                                      # 02c4:     blr     x16
+#Lcall_ret:  ; offset 0x02c8
+b3 07 40 f9                                      # 02c8:     ldr     x19, [x29, #8]
+bf 83 00 91                                      # 02cc:     add     sp, x29, #32
+bd 7b 41 a9                                      # 02d0:     ldp     x29, x30, [x29, #16]
+c0 03 5f d6                                      # 02d4:     ret
+# Lswap: swap the values of the parameters and local variables (the
+# names after long, up to the first statement, which starts with a name)
+# of the running function with the stack slots from x29 - 16 down; then
+# x19 is at the first statement and x10 below the last slot. Keeps x0.
+#Lswap:      ; offset 0x02d8
+a1 03 40 f9                                      # 02d8:     ldr     x1, [x29]
+33 04 40 f9                                      # 02dc:     ldr     x19, [x1, #8]       // the function's name token
+aa 43 00 d1                                      # 02e0:     sub     x10, x29, #16
+#Lswap_next: ; offset 0x02e4
+73 42 00 91                                      # 02e4:     add     x19, x19, #16
+#Lswap_token: ; offset 0x02e8
+61 0a 40 a9                                      # 02e8:     ldp     x1, x2, [x19]
+5f 00 0f eb                                      # 02ec:     cmp     x2, x15             // long NAME , ) or ;
+01 01 00 54                                      # 02f0:     b.ne    Lswap_other (-> 0310)
+61 0e 40 f9                                      # 02f4:     ldr     x1, [x19, #24]
+22 00 40 f9                                      # 02f8:     ldr     x2, [x1]
+43 01 40 f9                                      # 02fc:     ldr     x3, [x10]
+23 00 00 f9                                      # 0300:     str     x3, [x1]
+42 05 1f f8                                      # 0304:     str     x2, [x10], #-16
+73 82 00 91                                      # 0308:     add     x19, x19, #32
+f6 ff ff 17                                      # 030c:     b       Lswap_next (-> 02e4)
+#Lswap_other: ; offset 0x0310
+3f 0c 00 f1                                      # 0310:     cmp     x1, #3              // ( ) { are skipped; a name is the
+81 fe ff 54                                      # 0314:     b.ne    Lswap_next          // first statement (-> 02e4)
+c0 03 5f d6                                      # 0318:     ret
+#
+# ---------------------------------------------------------------- statements
+# Lstmt: run the statement at x19. Its frame keeps the statement's first
+# token, for while. Lblock: run the statements up to }, then skip it.
+#Lblock:     ; offset 0x031c
+fe 0f 1f f8                                      # 031c:     str     x30, [sp, #-16]!
+06 00 00 14                                      # 0320:     b       Lstmt_block (-> 0338)
+#Lstmt:      ; offset 0x0324
+fe 4f bf a9                                      # 0324:     stp     x30, x19, [sp, #-16]!
+61 0a 40 a9                                      # 0328:     ldp     x1, x2, [x19]
+3f ec 01 f1                                      # 032c:     cmp     x1, #'{'
+e1 00 00 54                                      # 0330:     b.ne    Lstmt_if (-> 034c)
+73 42 00 91                                      # 0334:     add     x19, x19, #16       // { statements }
+#Lstmt_block: ; offset 0x0338
+61 02 40 f9                                      # 0338:     ldr     x1, [x19]
+3f f4 01 f1                                      # 033c:     cmp     x1, #'}'
+00 06 00 54                                      # 0340:     b.eq    Lstmt_next (-> 0400)
+f8 ff ff 97                                      # 0344:     bl      Lstmt (-> 0324)
+fc ff ff 17                                      # 0348:     b       Lstmt_block (-> 0338)
+#Lstmt_if:   ; offset 0x034c
+a3 46 40 f9                                      # 034c:     ldr     x3, [x21, #136]     // if ( e ) { } [else { } | else if ...]
+5f 00 03 eb                                      # 0350:     cmp     x2, x3
+e1 01 00 54                                      # 0354:     b.ne    Lstmt_while (-> 0390)
+73 42 00 91                                      # 0358:     add     x19, x19, #16
+93 ff ff 97                                      # 035c:     bl      Lunary (-> 01a8)
+c0 00 00 b4                                      # 0360:     cbz     x0, Lstmt_false (-> 0378)
+f0 ff ff 97                                      # 0364:     bl      Lstmt (-> 0324)
+#Lstmt_elses: ; offset 0x0368
+8c ff ff 97                                      # 0368:     bl      Lelse               // skip else { } and else if ( ) { } (-> 0198)
+c1 04 00 54                                      # 036c:     b.ne    Lstmt_ret (-> 0404)
+84 ff ff 97                                      # 0370:     bl      Lskipgroup (-> 0180)
+fd ff ff 17                                      # 0374:     b       Lstmt_elses (-> 0368)
+#Lstmt_false: ; offset 0x0378
+82 ff ff 97                                      # 0378:     bl      Lskipgroup (-> 0180)
+87 ff ff 97                                      # 037c:     bl      Lelse (-> 0198)
+21 04 00 54                                      # 0380:     b.ne    Lstmt_ret (-> 0404)
+73 42 00 91                                      # 0384:     add     x19, x19, #16
+e7 ff ff 97                                      # 0388:     bl      Lstmt (-> 0324)
+1e 00 00 14                                      # 038c:     b       Lstmt_ret (-> 0404)
+#Lstmt_while: ; offset 0x0390
+a3 56 40 f9                                      # 0390:     ldr     x3, [x21, #168]     // while ( e ) { }
+5f 00 03 eb                                      # 0394:     cmp     x2, x3
+21 01 00 54                                      # 0398:     b.ne    Lstmt_return (-> 03bc)
+#Lstmt_loop: ; offset 0x039c
+f3 07 40 f9                                      # 039c:     ldr     x19, [sp, #8]
+73 42 00 91                                      # 03a0:     add     x19, x19, #16
+81 ff ff 97                                      # 03a4:     bl      Lunary (-> 01a8)
+60 00 00 b4                                      # 03a8:     cbz     x0, Lstmt_done (-> 03b4)
+de ff ff 97                                      # 03ac:     bl      Lstmt (-> 0324)
+fb ff ff 17                                      # 03b0:     b       Lstmt_loop (-> 039c)
+#Lstmt_done: ; offset 0x03b4
+73 ff ff 97                                      # 03b4:     bl      Lskipgroup (-> 0180)
+13 00 00 14                                      # 03b8:     b       Lstmt_ret (-> 0404)
+#Lstmt_return: ; offset 0x03bc
+a3 5e 40 f9                                      # 03bc:     ldr     x3, [x21, #184]     // return e ;  or  return ;  (which reads
+5f 00 03 eb                                      # 03c0:     cmp     x2, x3              // the ; token as a variable: no matter)
+81 00 00 54                                      # 03c4:     b.ne    Lstmt_assign (-> 03d4)
+73 42 00 91                                      # 03c8:     add     x19, x19, #16
+83 ff ff 97                                      # 03cc:     bl      Lexpr (-> 01d8)
+a8 ff ff 17                                      # 03d0:     b       Lreturned (-> 0270)
+#Lstmt_assign: ; offset 0x03d4
+61 0a 40 f9                                      # 03d4:     ldr     x1, [x19, #16]      // NAME = e ;  or  NAME ( ... ) ;
+3f f4 00 f1                                      # 03d8:     cmp     x1, #'='
+e1 00 00 54                                      # 03dc:     b.ne    Lstmt_call (-> 03f8)
+73 82 00 91                                      # 03e0:     add     x19, x19, #32
+7d ff ff 97                                      # 03e4:     bl      Lexpr (-> 01d8)
+e2 07 40 f9                                      # 03e8:     ldr     x2, [sp, #8]        // the NAME token
+42 04 40 f9                                      # 03ec:     ldr     x2, [x2, #8]
+40 00 00 f9                                      # 03f0:     str     x0, [x2]
+04 00 00 14                                      # 03f4:     b       Lstmt_ret (-> 0404)
+#Lstmt_call: ; offset 0x03f8
+78 ff ff 97                                      # 03f8:     bl      Lexpr (-> 01d8)
+02 00 00 14                                      # 03fc:     b       Lstmt_ret (-> 0404)
+#Lstmt_next: ; offset 0x0400
+73 42 00 91                                      # 0400:     add     x19, x19, #16       // }
+#Lstmt_ret:  ; offset 0x0404
+fe 07 41 f8                                      # 0404:     ldr     x30, [sp], #16
+c0 03 5f d6                                      # 0408:     ret
+#
+# ---------------------------------------------------------------- data
+# The binary operators: the token, then the code of x0 = x1 OP x0.
+#Lops:       ; offset 0x040c
+2b 00 00 00                                      # 040c: .word   '+'
+20 00 00 8b                                      # 0410:     add     x0, x1, x0
+c0 03 5f d6                                      # 0414:     ret
+00 00 00 00                                      # 0418: .word   0
+2d 00 00 00                                      # 041c: .word   '-'
+20 00 00 cb                                      # 0420:     sub     x0, x1, x0
+c0 03 5f d6                                      # 0424:     ret
+00 00 00 00                                      # 0428: .word   0
+2a 00 00 00                                      # 042c: .word   '*'
+20 7c 00 9b                                      # 0430:     mul     x0, x1, x0
+c0 03 5f d6                                      # 0434:     ret
+00 00 00 00                                      # 0438: .word   0
+2f 00 00 00                                      # 043c: .word   '/'
+20 0c c0 9a                                      # 0440:     sdiv    x0, x1, x0
+c0 03 5f d6                                      # 0444:     ret
+00 00 00 00                                      # 0448: .word   0
+26 00 00 00                                      # 044c: .word   '&'
+20 00 00 8a                                      # 0450:     and     x0, x1, x0
+c0 03 5f d6                                      # 0454:     ret
+00 00 00 00                                      # 0458: .word   0
+7c 00 00 00                                      # 045c: .word   '|'
+20 00 00 aa                                      # 0460:     orr     x0, x1, x0
+c0 03 5f d6                                      # 0464:     ret
+00 00 00 00                                      # 0468: .word   0
+3c 00 00 00                                      # 046c: .word   '<'
+3f 00 00 eb                                      # 0470:     cmp     x1, x0
+e0 a7 9f 9a                                      # 0474:     cset    x0, lt
+c0 03 5f d6                                      # 0478:     ret
+3d 00 00 00                                      # 047c: .word   '='                     // ==
+3f 00 00 eb                                      # 0480:     cmp     x1, x0
+e0 17 9f 9a                                      # 0484:     cset    x0, eq
+c0 03 5f d6                                      # 0488:     ret
+00 00 00 00                                      # 048c: .word   0
+# The first tokens: start, the built in functions, the keywords, argv,
+# and ( ) to call start.
+#Snames:     ; offset 0x0490
+73 74 61 72 74 20 6c 64 20 73 74 20 6c 64 62 20  # 0490: .asciz  "start ld st ldb stb S sys long if else while return argv ( )"
+73 74 62 20 53 20 73 79 73 20 6c 6f 6e 67 20 69  # 04a0:
+66 20 65 6c 73 65 20 77 68 69 6c 65 20 72 65 74  # 04b0:
+75 72 6e 20 61 72 67 76 20 28 20 29 00           # 04c0:
