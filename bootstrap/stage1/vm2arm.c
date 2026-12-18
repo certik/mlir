@@ -1,12 +1,13 @@
-// vm2arm.c -- translates a bootstrap VM program (see VM.md) to aarch64
-// machine code, written as hex1 text. Written in T (see T.md).
+// vm2arm.c -- translates a bootstrap VM program (see VM.md) to an aarch64
+// image that seed0 runs. Written in T (see T.md).
 //
-//     vm2arm < PROGRAM.vm > PROGRAM.hex1        then: hex1 < PROGRAM.hex1 > PROGRAM
+//     seed0 vm2arm.c < PROGRAM.vm > PROGRAM        then: seed0 PROGRAM ...
 //
 // Every VM operation becomes a fixed sequence of instructions. The machine
 // registers: a is x0, sp is x26 (8-byte slots, so that the real sp stays
 // 16-byte aligned for the host functions), bp is x29; x27 holds the host
-// function table and x28 the data. The VM's labels become hex1 labels.
+// function table and x28 the data. The VM's labels are resolved at the end:
+// every branch to a label is recorded and patched once all labels are known.
 //
 // The data (the strings and the global variables: everything that is not an
 // operation) cannot stay in the code, which is not writable. It is collected
@@ -15,20 +16,20 @@
 // x28 + (the offset of N in the data). A data label must be defined before
 // its first use, which is what cc_s and cc0 do.
 //
-// Each instruction is written as its 4 bytes in hex, as hex1 reads them
-// (little endian): "408f1ff8" is the instruction 0xf81f8f40.
+// Each instruction is written as its 4 bytes in hex, in memory order (little
+// endian): "408f1ff8" is the instruction 0xf81f8f40.
 #include "t.h"
 
-void out(long c);
-void outs(long s);
+void emit(long b);
+long hexdigit(long c);
 void w(long s);
-void hexdigit(long d);
-void hexbyte(long b);
-void num(long n);
 void fix(long kind, long n);
 void fail(long msg);
-void lit(long s, long n);
 void quad(long n);
+void lit(long s, long n);
+long get4(long a);
+void put4(long a, long v);
+void patch();
 void skip();
 long number();
 void operand();
@@ -42,55 +43,48 @@ void token();
 
 long src;           // the input
 long pp;            // the position in the input
-long obuf;          // the output
-long olen;
+long code;          // the image
+long clen;
 long data;          // the data
 long dlen;
 long dlab;          // dlab[N]: 1 + the data offset of label N, or 0
+long lab;           // lab[N]: the offset of code label N in the image
+long fixes;         // the branches to patch: offset, kind, label
+long nfix;
 long pend;          // the labels defined since the last operation or data
 long npend;
 long arg;           // the operand of an operation
 long isl;           // 1: the operand is a label
+long tmp;           // 8 bytes
 
-void out(long c) {
-    stb(obuf + olen, c);
-    olen = olen + 1;
+// A byte of the image.
+void emit(long b) {
+    stb(code + clen, b);
+    clen = clen + 1;
 }
 
-void outs(long s) {
+long hexdigit(long c) {
+    if (c < 97) return c - 48;
+    return c - 87;
+}
+
+// Bytes given in hex: an instruction is 8 hex digits.
+void w(long s) {
     while (ldb(s)) {
-        out(ldb(s));
-        s = s + 1;
+        emit((16 * hexdigit(ldb(s))) + hexdigit(ldb(s + 1)));
+        s = s + 2;
     }
 }
 
-// One instruction, given as 8 hex digits.
-void w(long s) {
-    outs(s);
-    out(10);
-}
-
-void hexdigit(long d) {
-    if (d < 10) out(48 + d);
-    else out(87 + d);
-}
-
-void hexbyte(long b) {
-    hexdigit((b >> 4) & 15);
-    hexdigit(b & 15);
-}
-
-void num(long n) {
-    if (9 < n) num(n / 10);
-    out(48 + (n - ((n / 10) * 10)));
-}
-
-// A hex1 fixup: >B (b, bl), >C (cbz, cbnz), >A (adr) to label n.
+// The instruction just written branches to label n: B (b, bl: 26 bits),
+// C (cbz, cbnz: 19 bits at bit 5) or A (adr).
 void fix(long kind, long n) {
-    out('>');
-    out(kind);
-    num(n);
-    out(10);
+    long f;
+    f = fixes + (24 * nfix);
+    st(f, clen - 4);
+    st(f + 8, kind);
+    st(f + 16, n);
+    nfix = nfix + 1;
 }
 
 void fail(long msg) {
@@ -105,12 +99,12 @@ void fail(long msg) {
 // The 8 bytes of n.
 void quad(long n) {
     long i;
+    st(tmp, n);
     i = 0;
     while (i < 8) {
-        hexbyte(n >> (8 * i));
+        emit(ldb(tmp + i));
         i = i + 1;
     }
-    out(10);
 }
 
 // ldr xR, #8 (given as s); b #12; the 8 bytes of n: xR = n.
@@ -118,6 +112,43 @@ void lit(long s, long n) {
     w(s);
     w((long)"03000014");
     quad(n);
+}
+
+// The 32-bit word at a, and storing one.
+long get4(long a) {
+    return ((ldb(a) + (256 * ldb(a + 1))) + (65536 * ldb(a + 2))) + (16777216 * ldb(a + 3));
+}
+
+void put4(long a, long v) {
+    long i;
+    i = 0;
+    while (i < 4) {
+        stb(a + i, v);
+        v = v / 256;
+        i = i + 1;
+    }
+}
+
+// Patch the branches: the offset d (in bytes) from the instruction to its
+// label, as a number of instructions in the bits of the instruction.
+void patch() {
+    long i;
+    long f;
+    long d;
+    long v;
+    i = 0;
+    while (i < nfix) {
+        f = fixes + (24 * i);
+        d = ld(lab + (8 * ld(f + 16)));
+        if (d == 0) fail((long)"undefined label");
+        d = (d - 1) - ld(f);
+        v = get4(code + ld(f));
+        if (ld(f + 8) == 'B') v = v | ((d / 4) & 67108863);
+        else if (ld(f + 8) == 'C') v = v | (((d / 4) & 524287) * 32);
+        else v = (v | ((d & 3) * 536870912)) | (((d / 4) & 524287) * 32);
+        put4(code + ld(f), v);
+        i = i + 1;
+    }
 }
 
 // ---------------------------------------------------------------- input
@@ -128,8 +159,8 @@ void skip() {
     while (1) {
         c = ldb(pp);
         if (c == '#') {
-            while ((ldb(pp) != 10) & (ldb(pp) != 0)) pp = pp + 1;
-        } else if ((c < 33) & (c != 0)) {
+            while (((ldb(pp) == 10) == 0) & ((ldb(pp) == 0) == 0)) pp = pp + 1;
+        } else if ((c < 33) & ((c == 0) == 0)) {
             pp = pp + 1;
         } else {
             return;
@@ -176,12 +207,12 @@ long opcode() {
     k = 0;
     while (ldb(t)) {
         i = 0;
-        while ((ldb(t + i) == ldb(pp + i)) & (ldb(t + i) != ' ')) i = i + 1;
+        while ((ldb(t + i) == ldb(pp + i)) & ((ldb(t + i) == ' ') == 0)) i = i + 1;
         if ((ldb(t + i) == ' ') & (ldb(pp + i) < 33)) {
             pp = pp + i;
             return k;
         }
-        while (ldb(t) != ' ') t = t + 1;
+        while ((ldb(t) == ' ') == 0) t = t + 1;
         t = t + 1;
         k = k + 1;
     }
@@ -213,9 +244,7 @@ void codelabels() {
     long i;
     i = 0;
     while (i < npend) {
-        out(':');
-        num(ld(pend + (8 * i)));
-        out(10);
+        st(lab + (8 * ld(pend + (8 * i))), clen + 1);
         i = i + 1;
     }
     npend = 0;
@@ -297,9 +326,10 @@ void op(long k) {
         w((long)"428740f8");            // ldr x2, [x26], #8
         w((long)"418740f8");            // ldr x1, [x26], #8
         w((long)"408740f8");            // ldr x0, [x26], #8
-        outs((long)"70");               // add x16, x27, #4 * n
-        hexbyte(3 + (16 * arg));        // (the 3: the high bits of x27)
-        w((long)"0091");
+        emit(112);                      // add x16, x27, #4 * n: 70 (3 + 16 * n) 00 91
+        emit(3 + (16 * arg));           // (the 3: the high bits of x27)
+        emit(0);
+        emit(145);
         w((long)"00023fd6");            // blr x16
     } else {                            // a = pop() OP a
         pop1();
@@ -346,7 +376,7 @@ void token() {
     } else if (c == 34) {               // "text"
         datalabels();
         pp = pp + 1;
-        while (ldb(pp) != 34) {
+        while ((ldb(pp) == 34) == 0) {
             if (ldb(pp) == 0) fail((long)"unterminated string");
             db(ldb(pp));
             pp = pp + 1;
@@ -358,10 +388,10 @@ void token() {
         db(number());
     } else {                            // N: a word
         datalabels();
-        n = number();
+        st(tmp, number());
         i = 0;
         while (i < 8) {
-            db(n >> (8 * i));
+            db(ldb(tmp + i));
             i = i + 1;
         }
     }
@@ -370,13 +400,16 @@ void token() {
 long start(long argc, long argv) {
     long n;
     long r;
-    long i;
     src = sys(5, 16777216, 0, 0);
-    obuf = sys(5, 268435456, 0, 0);
+    code = sys(5, 268435456, 0, 0);
     data = sys(5, 16777216, 0, 0);
     dlab = sys(5, 8388608, 0, 0);
+    lab = sys(5, 8388608, 0, 0);
+    fixes = sys(5, 67108864, 0, 0);
     pend = sys(5, 8388608, 0, 0);
-    if ((((src == 0) | (obuf == 0)) | ((data == 0) | (dlab == 0))) | (pend == 0)) fail((long)"out of memory");
+    tmp = sys(5, 8, 0, 0);
+    if (((src == 0) | (code == 0)) | ((data == 0) | ((dlab == 0) | (lab == 0)))) fail((long)"out of memory");
+    if (((fixes == 0) | (pend == 0)) | (tmp == 0)) fail((long)"out of memory");
     n = 0;
     r = 1;
     while (0 < r) {
@@ -384,8 +417,10 @@ long start(long argc, long argv) {
         if (r < 0) fail((long)"read error");
         n = n + r;
     }
-    // start up: x27 = the host table, the VM stack (256 MiB) at x26, the data
-    // at x28 (label 0), then push argc and argv.
+    // start up: an image starts with a b instruction (seed0 checks it);
+    // x27 = the host table, the VM stack (256 MiB) at x26, the data at x28
+    // (label 0), then push argc and argv.
+    w((long)"01000014");                // b #4
     w((long)"fb0302aa");                // mov x27, x2
     w((long)"f30300aa");                // mov x19, x0
     w((long)"f40301aa");                // mov x20, x1
@@ -408,16 +443,13 @@ long start(long argc, long argv) {
     // the data, at least 8 bytes and a multiple of 8
     db(0);
     while (dlen & 7) db(0);
-    i = 0;
-    while (i < dlen) {
-        hexbyte(ldb(data + i));
-        i = i + 1;
-        if ((i & 15) == 0) out(10);
+    n = 0;
+    while (n < dlen) {
+        emit(ldb(data + n));
+        n = n + 1;
     }
-    out(10);
     // label 0: copy the data before it to x28 = alloc(size)
-    outs((long)":0");
-    out(10);
+    st(lab, clen + 1);
     w((long)"09000010");                // adr x9, #0
     lit((long)"4a000058", dlen);        // x10 = the size of the data
     w((long)"29010acb");                // sub x9, x9, x10
@@ -431,9 +463,10 @@ long start(long argc, long argv) {
     w((long)"4a0500f1");                // subs x10, x10, #1
     w((long)"a1ffff54");                // b.ne #-12
     w((long)"a0025fd6");                // ret x21
+    patch();
     n = 0;
-    while (n < olen) {
-        r = sys(2, 1, obuf + n, olen - n);
+    while (n < clen) {
+        r = sys(2, 1, code + n, clen - n);
         if ((0 < r) == 0) fail((long)"write error");
         n = n + r;
     }

@@ -5,7 +5,7 @@ A small stack machine, in the spirit of Robert Swierczek's
 compilers: `cc_s` and `cc0` compile to VM programs, written as text so that
 they can be read. No VM interpreter is needed: `vm2arm.c` (a T program, see
 `T.md`) translates every operation into a fixed sequence of aarch64
-instructions, and hex1 assembles the result. A new architecture needs only
+instructions of an image that seed0 runs. A new architecture needs only
 its own translator.
 
 ## The machine
@@ -140,7 +140,7 @@ the code, behind a jump.
 
 | file | what |
 |------|------|
-| `cc_s.c` | the seed compiler: L0 (a small C subset, see the file) to VM text. Written in T, run by tint. |
+| `cc_s.c` | the seed compiler: L0 (a small C subset, see the file) to VM text. Written in T, run by seed0. |
 | `cc0.c` | C0 (the subset `cc1` is written in, see the file) to VM text. Written in L0. |
-| `vm2arm.c` | VM text to aarch64 machine code (hex1 text). Written in T, run by tint. |
+| `vm2arm.c` | VM text to an aarch64 image. Written in T, run by seed0. |
 | `host_libc.c` | the host functions on top of libc, to build `cc0.c` and cc1 with an ordinary C compiler |

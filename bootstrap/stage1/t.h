@@ -1,6 +1,6 @@
 // t.h -- lets an ordinary C compiler build a T program (see T.md):
 //     cc -fwrapv -o PROG PROG.c        (PROG.c starts with #include "t.h")
-// tint itself skips the #include line and has these functions built in.
+// seed0 itself skips the #include line and has these functions built in.
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>

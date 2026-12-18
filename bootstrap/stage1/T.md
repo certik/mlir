@@ -1,9 +1,9 @@
 # T: the first language of the bootstrap
 
 T is the smallest subset of C that is still comfortable enough to write a
-compiler in. It is what the hand-written interpreter `tint`
-(`stage0/arm64/tint.s`) runs; `stage1/tint.c` is the same interpreter in
-standard C. The T programs of the bootstrap are `cc_s.c` (the L0 compiler)
+compiler in. seed0 (`stage0/macos-arm64/seed0.s`) interprets it:
+`seed0 PROGRAM.c` runs a T program. `stage1/tint.c` is the same interpreter
+in standard C. The T programs of the bootstrap are `cc_s.c` (the L0 compiler)
 and `vm2arm.c` (VM text to aarch64 machine code).
 
 A T program is also a C program: with `#include "t.h"` at the top it
@@ -24,20 +24,22 @@ compiles with clang, gcc or tinyc (use `-fwrapv`), and must behave the same.
 * Statements: `{ statements }`, `if (e) statement`, `if (e) statement else
   statement`, `while (e) statement`, `return ;`, `return e ;`, `NAME = e ;`,
   `NAME ( arguments ) ;`.
-* Expressions: `u` or `u OP u`, where `OP` is one of `+ - * / & | << >> ==
-  != <` (`/` and `>>` are signed; comparisons give 0 or 1). There is no
-  precedence: `a + b * c` must be written `a + (b * c)`.
+* Expressions: `u` or `u OP u`, where `OP` is one of `+ - * / & | < ==`
+  (`/` is signed; comparisons give 0 or 1). There is no precedence:
+  `a + b * c` must be written `a + (b * c)`.
 * `u` is a decimal number, a character `'c'` (no escapes), a string
   `"text"` (no escapes, the address of its 0-terminated bytes), a variable,
   a call `NAME ( e , e )`, `( e )`, or the cast `(long) u` (which does
   nothing; C needs it where a string is passed as a number).
 * Lines starting with `#` and `//` comments are skipped.
 * A local variable or parameter must not have the name of a global variable
-  (`tint` uses shallow binding).
+  (the interpreter uses shallow binding).
+* Two different names must not have the same 64-bit hash (the interpreter
+  knows names only by their hash; `tint.c` checks this).
 
-There are no other operators: write `x == 0` for `!x`, `0 - x` for `-x`,
-`b < a` for `a > b`, `(a < b) == 0` for `a >= b`, `a & b` or nested `if`s
-for `&&`.
+There are no other operators: write `(a == b) == 0` for `a != b`,
+`x == 0` for `!x`, `0 - x` for `-x`, `b < a` for `a > b`, `(a < b) == 0`
+for `a >= b`, `a & b` or nested `if`s for `&&`, `*` and `/` for shifts.
 
 ## Built in functions
 

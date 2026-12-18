@@ -9,12 +9,9 @@
 # packages. Every stage is built by the previous one and checked; see
 # bootstrap/README.md for what each step proves.
 #
-#   stage0/macos-arm64/seed0.hex  --sed|xxd|dd->  seed0  (Mach-O: loads an image, gives it the host functions)
-#   stage0/arm64/hex0.hex0  --xxd------>  hex0    (hex -> bytes)        check: reproduces itself
-#   stage0/arm64/hex1.hex0  --hex0----->  hex1    (hex + labels)        check: reproduces hex0
-#   stage0/arm64/tint.hex1  --hex1----->  tint    (interprets T, the first C subset)
-#   stage1/cc0.c            --cc_s----->  cc0.vm  (cc_s.c: L0 -> VM text, run by tint)
-#   cc0.vm                  --vm2arm--->  cc0     (vm2arm.c: VM text -> aarch64, run by tint)
+#   stage0/macos-arm64/seed0.hex  --sed|xxd|dd->  seed0  (Mach-O: runs an image, or interprets a T program)
+#   stage1/cc0.c            --cc_s----->  cc0.vm  (cc_s.c: L0 -> VM text, a T program)
+#   cc0.vm                  --vm2arm--->  cc0     (vm2arm.c: VM text -> aarch64 image, a T program)
 #                                                                       check: tests/c0_features.c
 #   stage2/cc1_*.c          --cc0------>  cc1.vm  --vm2arm-->  cc1a
 #   stage2/cc1_*.c          --cc1a----->  cc1     (native)              check: tests, cc1 fixpoint
@@ -30,7 +27,6 @@ O=${1:-$B/out}
 mkdir -p "$O"
 O=$(cd "$O" && pwd)
 OS=$B/stage0/macos-arm64
-ARCH=$B/stage0/arm64
 
 say() { printf '[bootstrap] %s\n' "$*"; }
 fail() { printf '[bootstrap] FAILED: %s\n' "$*" >&2; exit 1; }
@@ -50,24 +46,12 @@ set -e
 [ "$rc" = 111 ] || fail "seed0 does not run (exit code $rc, expected 111)"
 SEED="$O/seed0"
 
-say "hex0: convert hex0.hex0 with xxd, then check that it reproduces itself"
-unhex "$ARCH/hex0.hex0" > "$O/hex0"
-"$SEED" "$O/hex0" < "$ARCH/hex0.hex0" > "$O/hex0.self"
-cmp "$O/hex0" "$O/hex0.self" || fail "hex0 does not reproduce itself"
-
-say "hex1: assemble hex1.hex0 with hex0"
-"$SEED" "$O/hex0" < "$ARCH/hex1.hex0" > "$O/hex1"
-"$SEED" "$O/hex1" < "$ARCH/hex0.hex0" > "$O/hex0.by_hex1"
-cmp "$O/hex0" "$O/hex0.by_hex1" || fail "hex1 does not reproduce hex0"
-
-say "tint: assemble tint.hex1 with hex1 (the T interpreter)"
-"$SEED" "$O/hex1" < "$ARCH/tint.hex1" > "$O/tint"
-# VM program -> native image: vm2arm (run by tint), then hex1
-v2a() { "$SEED" "$O/tint" "$B/stage1/vm2arm.c" < "$1" > "$2.hex1" && "$SEED" "$O/hex1" < "$2.hex1" > "$2"; }
+# VM program -> native image: vm2arm (interpreted by seed0)
+v2a() { "$SEED" "$B/stage1/vm2arm.c" < "$1" > "$2"; }
 
 # ---------------------------------------------------------------- stage 1
-say "cc0: compile stage1/cc0.c with cc_s (run by tint), translate it with vm2arm"
-"$SEED" "$O/tint" "$B/stage1/cc_s.c" < "$B/stage1/cc0.c" > "$O/cc0.vm"
+say "cc0: compile stage1/cc0.c with cc_s, translate it with vm2arm (T programs, interpreted by seed0)"
+"$SEED" "$B/stage1/cc_s.c" < "$B/stage1/cc0.c" > "$O/cc0.vm"
 v2a "$O/cc0.vm" "$O/cc0"
 "$SEED" "$O/cc0" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
 v2a "$O/c0_features.vm" "$O/c0_features"

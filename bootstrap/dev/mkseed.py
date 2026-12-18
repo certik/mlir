@@ -143,6 +143,9 @@ def write(path, title, rows):
             if b is None:
                 fp.write('\n# ---- %s\n' % c)
                 continue
+            if not b:                   # a label or a comment of seed0.s
+                fp.write(('#%s\n' % c).rstrip() + '\n')
+                continue
             for k in range(0, len(b), 16):
                 chunk = b[k:k + 16]
                 fp.write('%-48s' % ' '.join('%02x' % x for x in chunk))
@@ -152,16 +155,19 @@ seed_title = '''# seed0.hex -- the Mach-O header and code of seed0, the bootstra
 #
 # Build (bootstrap.sh):  sed 's/[#;].*//' seed0.hex | xxd -r -p | dd bs=16384 conv=sync
 # i.e. these bytes, zero padded to 16384 bytes, followed by seed0-sig.hex.
-# Every byte is explained by the comment next to it; the loader code is
-# listed instruction by instruction with its assembly (seed0.s).
+# Every byte is explained by the comment next to it. The code is listed
+# instruction by instruction with its offset and assembly, with the labels
+# and comments of seed0.s; a branch also shows the offset it goes to.
 '''
-code_rows = [(None, '__TEXT,__text at file offset 0x300: the loader (seed0.s)')]
+code_rows = [(None, '__TEXT,__text at file offset 0x300: the loader, the host functions and the T interpreter (seed0.s); offsets are from 0x300')]
 for line in asmlisting.listing(os.path.join(S0, 'seed0.s')).splitlines():
     if line and line[0] in '0123456789abcdef':
         hx, c = line.split(';', 1)
         code_rows.append((bytes.fromhex(hx), c.strip()))
-    elif line.startswith('#') and not line.startswith('# '):
-        code_rows.append((b'', line[1:].strip()))
+    elif line.startswith('#'):
+        code_rows.append((b'', line[1:].rstrip()))
+    elif not line and code_rows[-1][0] != b'':
+        code_rows.append((b'', ''))
 write(os.path.join(S0, 'seed0.hex'), seed_title, rows + code_rows)
 write(os.path.join(S0, 'seed0-sig.hex'), '''# seed0-sig.hex -- the ad-hoc code signature of seed0, at file offset 0x4000.
 #

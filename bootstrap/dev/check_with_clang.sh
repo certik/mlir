@@ -1,14 +1,13 @@
 #!/bin/sh
 # Development aid (needs clang): diverse double compiling of the C stages.
 #
-# tint.c, cc_s.c, vm2arm.c, cc0.c and cc1_*.c are ordinary C, so clang can
-# build them too (T programs with stage1/t.h, the others with
-# stage1/host_libc.c). Each clang-built program must produce exactly what
+# tint.c (seed0's T interpreter in C), cc_s.c, vm2arm.c, cc0.c and cc1_*.c
+# are ordinary C, so clang can build them too (T programs with stage1/t.h,
+# the others with stage1/host_libc.c). Each clang-built program must produce exactly what
 # its bootstrapped twin produced in out/:
 #   * clang-built cc_s, and cc_s on the reference interpreter tint.c, give
 #     out/cc0.vm;
-#   * clang-built vm2arm, and vm2arm on tint.c, give out/cc0.hex1 and
-#     out/cc1a.hex1;
+#   * clang-built vm2arm, and vm2arm on tint.c, give out/cc0 and out/cc1a;
 #   * clang-built cc0 gives out/cc1.vm;
 #   * clang-built cc1 gives out/cc1 and out/tinyc0.bin.
 # Run bootstrap.sh first.
@@ -30,8 +29,8 @@ echo "cc_s on the reference interpreter (tint.c) produces the same cc0.vm: ok"
 for f in cc0 cc1a; do
     vm=$O/$f.vm
     [ $f = cc1a ] && vm=$O/cc1.vm
-    "$C/vm2arm" < "$vm" | cmp - "$O/$f.hex1"
-    "$C/tint" "$S/vm2arm.c" < "$vm" | cmp - "$O/$f.hex1"
+    "$C/vm2arm" < "$vm" | cmp - "$O/$f"
+    "$C/tint" "$S/vm2arm.c" < "$vm" | cmp - "$O/$f"
 done
 echo "clang-built vm2arm, and vm2arm on tint.c, produce the same cc0 and cc1a: ok"
 clang $CFLAGS -o "$C/cc0" "$S/cc0.c" "$S/host_libc.c"

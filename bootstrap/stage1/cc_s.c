@@ -1,7 +1,7 @@
 // cc_s.c -- the seed C compiler: compiles L0 to VM text (see VM.md).
-// Written in T (see T.md), so tint runs it:
+// Written in T (see T.md), so seed0 runs it:
 //
-//     seed0 tint cc_s.c < PROGRAM.c > PROGRAM.vm
+//     seed0 cc_s.c < PROGRAM.c > PROGRAM.vm
 //
 // L0 (a subset of C; an L0 program means the same to any C compiler):
 //   * types: long, int (treated as long; use it only for main), char (signed),
@@ -212,7 +212,7 @@ void echo() {
     if (ldb(q) == 0) return;
     if (not(bol)) out(10);
     outs((long)"# ");
-    while ((ldb(pp) != 10) & (ldb(pp) != 0)) {
+    while (((ldb(pp) == 10) == 0) & ((ldb(pp) == 0) == 0)) {
         out(ldb(pp));
         pp = pp + 1;
     }
@@ -233,7 +233,7 @@ long litchar() {
     long c;
     c = ldb(pp);
     pp = pp + 1;
-    if (c != 92) return c;
+    if ((c == 92) == 0) return c;
     c = ldb(pp);
     pp = pp + 1;
     if (c == 'n') return 10;
@@ -255,7 +255,7 @@ void next() {
             line = line + 1;
             echo();
         } else if ((tk == '#') | ((tk == '/') & (ldb(pp) == '/'))) {
-            while ((ldb(pp) != 0) & (ldb(pp) != 10)) pp = pp + 1;
+            while (((ldb(pp) == 0) == 0) & ((ldb(pp) == 10) == 0)) pp = pp + 1;
         } else if (isletter(tk)) {
             q = pp - 1;
             h = tk;
@@ -296,7 +296,7 @@ void next() {
             return;
         } else if (tk == 34) {
             slen = 0;
-            while (ldb(pp) != 34) {
+            while ((ldb(pp) == 34) == 0) {
                 if (ldb(pp) == 0) error((long)"unterminated string");
                 stb(sbuf + slen, litchar());
                 slen = slen + 1;
@@ -336,12 +336,12 @@ void next() {
         else if (tk == '/') { tk = Div; return; }
         else if (tk == '%') { tk = Mod; return; }
         else if (tk == '[') { tk = Brak; return; }
-        else if (((tk != ' ') & (tk != 9)) & (tk != 13)) return;
+        else if ((((tk == ' ') == 0) & ((tk == 9) == 0)) & ((tk == 13) == 0)) return;
     }
 }
 
 void expect(long t, long msg) {
-    if (tk != t) error(msg);
+    if ((tk == t) == 0) error(msg);
     next();
 }
 
@@ -352,7 +352,7 @@ long basetype() {
     long t;
     t = LONG;
     if (tk == Char) t = CHAR;
-    else if (((tk != Int) & (tk != Long)) & (tk != Void)) error((long)"type expected");
+    else if ((((tk == Int) == 0) & ((tk == Long) == 0)) & ((tk == Void) == 0)) error((long)"type expected");
     next();
     return t;
 }
@@ -398,7 +398,7 @@ void call(long d) {
     long n;
     next();
     n = 0;
-    while (tk != ')') {
+    while ((tk == ')') == 0) {
         expr(Assign);
         rvalue();
         op((long)"PSH");
@@ -418,7 +418,7 @@ void call(long d) {
             put(d, Type, LONG);
             put(d, Val, newlabel());
         }
-        if (get(d, Class) != Fun) error((long)"not a function");
+        if ((get(d, Class) == Fun) == 0) error((long)"not a function");
         opl((long)"JSR", get(d, Val));
         if (n) opn((long)"ADJ", 8 * n);
     }
@@ -440,7 +440,7 @@ void string() {
     q = 0;
     while (i < slen) {
         c = ldb(sbuf + i);
-        if (inr(c, ' ', '~') & (c != 34)) {
+        if (inr(c, ' ', '~') & ((c == 34) == 0)) {
             if (not(q)) out(34);
             q = 1;
             out(c);
@@ -460,7 +460,7 @@ void string() {
         out(34);
         out(' ');
     }
-    while (mod(i, 8) != 7) {
+    while ((mod(i, 8) == 7) == 0) {
         op((long)"'0");
         i = i + 1;
     }
@@ -684,7 +684,7 @@ void stmt() {
         label(b);
     } else if (tk == Return) {
         next();
-        if (tk != ';') {
+        if ((tk == ';') == 0) {
             expr(Assign);
             rvalue();
         }
@@ -692,7 +692,7 @@ void stmt() {
         expect(';', (long)"; expected");
     } else if (tk == '{') {
         next();
-        while (tk != '}') stmt();
+        while ((tk == '}') == 0) stmt();
         next();
     } else if (tk == ';') {
         next();
@@ -737,16 +737,16 @@ void function(long d, long t) {
         put(d, Class, Fun);
         put(d, Val, newlabel());
     }
-    if ((get(d, Class) != Fun) & (get(d, Class) != Sys)) error((long)"not a function");
+    if (((get(d, Class) == Fun) == 0) & ((get(d, Class) == Sys) == 0)) error((long)"not a function");
     put(d, Type, t);
     next();
     n = 0;
-    while (tk != ')') {
+    while ((tk == ')') == 0) {
         t = type();
         if (tk == ')') {
             n = n - 1;            // f(void)
         } else {
-            if (tk != Id) error((long)"parameter name expected");
+            if ((tk == Id) == 0) error((long)"parameter name expected");
             local(id, t, n);
             next();
         }
@@ -771,9 +771,9 @@ void function(long d, long t) {
     n = 0;
     while (istype()) {
         b = basetype();
-        while (tk != ';') {
+        while ((tk == ';') == 0) {
             t = stars(b);
-            if (tk != Id) error((long)"variable name expected");
+            if ((tk == Id) == 0) error((long)"variable name expected");
             n = n + 1;
             local(id, t, 0 - (8 * n));
             next();
@@ -783,7 +783,7 @@ void function(long d, long t) {
     }
     label(get(d, Val));
     opn((long)"ENT", 8 * n);
-    while (tk != '}') stmt();
+    while ((tk == '}') == 0) stmt();
     op((long)"LEV");
     next();
     unlocal();
@@ -795,13 +795,13 @@ void enumdecl() {
     next();
     expect('{', (long)"{ expected");
     v = 0;
-    while (tk != '}') {
-        if (tk != Id) error((long)"enum constant expected");
+    while ((tk == '}') == 0) {
+        if ((tk == Id) == 0) error((long)"enum constant expected");
         d = id;
         next();
         if (tk == Assign) {
             next();
-            if (tk != Num) error((long)"number expected");
+            if ((tk == Num) == 0) error((long)"number expected");
             v = ival;
             next();
         }
@@ -834,7 +834,7 @@ void program() {
         } else {
             b = basetype();
             t = stars(b);
-            if (tk != Id) error((long)"name expected");
+            if ((tk == Id) == 0) error((long)"name expected");
             d = id;
             next();
             if (tk == '(') {
@@ -844,7 +844,7 @@ void program() {
                 while (tk == ',') {
                     next();
                     t = stars(b);
-                    if (tk != Id) error((long)"name expected");
+                    if ((tk == Id) == 0) error((long)"name expected");
                     global(id, t);
                     next();
                 }

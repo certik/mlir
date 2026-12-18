@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Development aid: count what a *.hex0 / *.hex1 listing makes a reader check:
+"""Development aid: count what a listing (dev/asmlisting.py) makes a reader check:
 instructions, data words (in .word/.ascii lines) and the lines of the file."""
 import re, sys
 for path in sys.argv[1:]:

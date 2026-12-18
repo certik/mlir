@@ -1,9 +1,13 @@
-// tint.c -- reference implementation of tint, the T interpreter, in C.
+// tint.c -- the T interpreter of seed0, in standard C (for development).
 //
 //     tint PROGRAM.c [ARGS...] < INPUT
 //
 // Runs the T program (see T.md) directly from its tokens: there is no code
-// generation. stage0/arm64/tint.s is the same program in assembly.
+// generation. seed0 (stage0/macos-arm64/seed0.s) contains the same
+// interpreter in assembly, and `seed0 PROGRAM.c` must behave the same.
+//
+// seed0 knows a name only by a 64-bit hash of its characters; this version
+// computes the same hash and fails if two names of the program collide.
 //
 // The program is first split into tokens. Every name is a symbol with a
 // value (a variable) and a position (a function: its '(' token). Variables
@@ -20,10 +24,10 @@
 #include <unistd.h>
 
 enum { T_EOF, T_NUM, T_STR, T_ID };
-enum { S_START, S_LD, S_ST, S_LDB, S_STB, S_SYS, S_LONG, S_VOID, S_IF, S_ELSE, S_WHILE, S_RETURN };
+enum { S_START, S_LD, S_ST, S_LDB, S_STB, S_SYS, S_LONG, S_IF, S_ELSE, S_WHILE, S_RETURN };
 
 typedef struct { long tk, val; } Tok;   // T_NUM: the value, T_STR: the address, T_ID: the symbol
-typedef struct { char *name; long len, value, pos; } Sym;
+typedef struct { char *name; long len, value, pos; unsigned long hash; } Sym;
 
 static Tok *toks, *t;                   // the tokens, the current one
 static Sym syms[1 << 16];
@@ -36,17 +40,27 @@ static void fail(const char *msg) {
     exit(1);
 }
 
+// seed0's hash of a name: h = h * 0x100000001b3 + c, starting with h = 0.
+static unsigned long hash(const char *s, long n) {
+    unsigned long h = 0;
+    for (long i = 0; i < n; i++) h = h * 0x100000001b3UL + (unsigned char)s[i];
+    return h;
+}
+
 static long intern(char *s, long n) {
-    for (long i = 0; i < nsym; i++)
+    unsigned long h = hash(s, n);
+    for (long i = 0; i < nsym; i++) {
         if (syms[i].len == n && memcmp(syms[i].name, s, n) == 0) return i;
+        if (syms[i].hash == h) fail("two names have the same hash");
+    }
     syms[nsym].name = s;
     syms[nsym].len = n;
+    syms[nsym].hash = h;
     return nsym++;
 }
 
 static int isletter(int c) { return ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; }
 static int isdig(int c) { return c >= '0' && c <= '9'; }
-static int isrel(int c) { return c >= '<' && c <= '>'; }
 
 // Split the program into tokens.
 static void lex(char *p, Tok *o) {
@@ -78,9 +92,8 @@ static void lex(char *p, Tok *o) {
             while (*p != '"') p++;
             *p++ = 0;                   // the string ends here
         } else {
-            o->tk = c;
+            o->tk = c;                  // == is two = tokens
             p++;
-            if ((c == '!' || isrel(c)) && isrel(*p)) o->tk = c + 256 * *p++;
         }
         o++;
     }
@@ -240,13 +253,13 @@ static long expr(void) {
     long a = unary();
     long op = t->tk;
     switch (op) {
-    case '+': case '-': case '*': case '/': case '&': case '|': case '<':
-    case '<' + 256 * '<': case '>' + 256 * '>': case '=' + 256 * '=': case '!' + 256 * '=':
+    case '+': case '-': case '*': case '/': case '&': case '|': case '<': case '=':
         break;
     default:
         return a;
     }
     t++;
+    if (op == '=') expect('=');         // ==
     long b = unary();
     switch (op) {
     case '+': return (long)((unsigned long)a + (unsigned long)b);
@@ -256,10 +269,7 @@ static long expr(void) {
     case '&': return a & b;
     case '|': return a | b;
     case '<': return a < b;
-    case '<' + 256 * '<': return (long)((unsigned long)a << (b & 63));
-    case '>' + 256 * '>': return a >> (b & 63);
-    case '=' + 256 * '=': return a == b;
-    default: return a != b;
+    default: return a == b;
     }
 }
 
@@ -318,7 +328,7 @@ int main(int argc, char **argv) {
     if (!f) fail("cannot open the program");
     fread(src, 1, sizeof(src) - 1, f);
     fclose(f);
-    static const char names[] = "start ld st ldb stb sys long void if else while return ";
+    static const char names[] = "start ld st ldb stb sys long if else while return ";
     for (const char *p = names; *p; p++) {
         const char *s = p;
         while (*p != ' ') p++;
