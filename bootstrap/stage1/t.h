@@ -2,6 +2,7 @@
 //     cc -fwrapv -o PROG PROG.c        (PROG.c starts with #include "t.h")
 // seed0 itself ignores the #include line (top-level tokens mean nothing to
 // it) and has these functions, S and argv built in.
+#define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>

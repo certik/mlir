@@ -22,6 +22,7 @@
 // symbols, sets them and restores them on return. That is why T forbids a
 // local with the name of a global variable.
 
+#define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <setjmp.h>
 #include <stdio.h>

@@ -2,6 +2,7 @@
 // can also be built with an ordinary C compiler. Link it with the program:
 //     cc -fwrapv -o cc0 cc0.c host_libc.c
 // (T programs such as cc_s.c and vm2arm.c use t.h instead.)
+#define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>
