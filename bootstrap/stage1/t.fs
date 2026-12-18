@@ -12,7 +12,10 @@ q E B B h s
 q F E 8 h s
 q L n b 8 h m d s
 q # q L p d p B h d e p B h d 8 h e 0 p 8 h e s
-E # E  F # F
+8 # H  B # G
+q L n b H h m d s
+q # q L p d p G h d e p G h d H h e 0 p H h e s
+0 # 0  1 # 1  8 # 8  E # E  F # F
 q S p E h e p F h e p E h d p F h d s
 q O m b n S s
 q , p d e p d 8 h p e s
@@ -60,52 +63,38 @@ q P w O d O e S 8 h d S 8 h e s
 q R { 1 [ w b d Z ( Y B h d ( 0 8 8 j E h A h 4 h 1 h 0 0 o ) L p d O e Y 8 h d O 8 h e )
           p 8 h d O C h d S l ( p d e p d 8 h p e U ! ) ] s
 
-\ Register the 19 primitives (+ and) in the hash table and enter multi-char Forth R.
+\ Register the 19 primitives (+ and) and 10 already-defined words into the hash
+\ table, then enter multi-char Forth R.
 q _ L a P L b P L c P L d P L e P L f P L g P L h P L & P L j P L k P L l P L m P L n P L o P L p P L : P L r P
+    L S P L O P L L P L , P L I P L J P L - P L = P L Z P L ! P
     L ; w b m O d O e S 8 h d S 8 h e A n C h e R s
 
-_ drop dup 0branch @ ! c@ c! + and * / < >r r> sys vars : exit ;
+_ drop dup 0branch @ ! c@ c! + and * / < >r r> sys vars : exit
+  swap over lit , immediate branch - = 0= execute ;
 
-: swap vars 32 + ! vars 40 + ! vars 32 + @ vars 40 + @ ;
-: lit r> dup 8 + >r @ ;
-: , vars @ ! vars @ 8 + vars ! ;
-: immediate 10 vars 16 + @ 24 + ! ;
 : if lit 0branch , vars @ 0 , ; immediate
 : then vars @ swap ! ; immediate
-: - 18446744073709551615 * + ;
-: = - if 0 exit then 1 ;
-: branch r> @ >r ;
 : \ vars 24 + @ 18446744073709551615 + c@ 10 = if exit then vars 24 + @ 1 + vars 24 + ! \ ; immediate
 \ t.fs -- T (see T.md) in the Forth of seed0: compiles a T program into
 \ threaded code, then runs it:
 \
 \     seed0 t.fs PROGRAM.c [ARGS...]
 \
-\ The lines above, which have to come before comments are possible,
-\ define dup swap lit , (compile a cell) immediate if ... then - = branch
-\ and \ (a comment).
-\
 \ ---------------------------------------------------------------- Forth
-\ The kernel's words: drop 0branch @ ! c@ c! + * / and < >r r> sys vars
-\ : exit ; and numbers (see FORTH.md). Stack effects are written
-\ ( before -- after ).
+\ Stack effects are written ( before -- after ).
 
 : here vars @ ;                     \ the next free cell
 : state vars 8 + ;                  \ 1: compiling
 : src vars 24 + ;                   \ where the Forth source is read
-: over >r dup r> swap ;
 : or over over and >r + r> - ;
 : ( src @ c@ 41 = src @ 1 + src ! if exit then ( ; immediate   \ ( comment )
 : else lit branch , here 0 , swap here swap ! ; immediate
 : begin here ; immediate            \ begin ... while ... repeat
 : while lit 0branch , here 0 , swap ; immediate
 : repeat lit branch , , here swap ! ; immediate
-: 0= if 0 exit then 1 ;
 : in ( c lo hi -- f ) >r over swap < 0= swap r> < and ;   \ lo <= c < hi
 : variable : lit lit , here 16 + , lit exit , 0 , 0 state ! ;
 : constant : lit lit , , lit exit , 0 state ! ;
-: go exit ;                         \ execute runs xt from go's first cell
-: execute ( xt -- ) lit go 8 + @ ! go ;
 : alloc ( n -- a ) 5 swap 0 0 sys ;
 : slurp ( path -- buf ) 3 swap 0 0 sys 16777216 alloc dup >r
   begin over over >r >r 1 r> r> 1048576 sys dup 0 swap < while + repeat
