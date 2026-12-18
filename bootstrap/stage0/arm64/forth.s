@@ -26,20 +26,14 @@ Lforth:
     adr     x27, Ldocol
     adr     x22, Soffsets
     add     x1, x24, #('a' * 32)
-    mov     x6, #'a'
 Linit:
     ldrb    w5, [x22], #1
-    cbz     w5, Linit_skip
+    cbz     w5, Linit_done
     add     x4, x27, x5, lsl #2
-    stp     x4, x23, [x1]
-Linit_skip:
-    cmp     x6, #'o'
-    cset    x7, ge              // flag = 1 for o p q
-    str     x7, [x1, #24]
-    add     x6, x6, #1
-    add     x1, x1, #32
-    cmp     x6, #('q' + 1)
-    b.ne    Linit
+    stp     x4, x23, [x1], #32
+    b       Linit
+Linit_done:
+    str     x14, [x1, #-8]      // 'o' (Pend) is immediate (flag = 10)
 
 Linterp:
     bl      Lword               // x8 = xt, x11 = decimal value, x13 = is_digit
@@ -156,8 +150,7 @@ Pvoid:                          // n: void NAME ( ) {
     bl      Lword
     ldr     x2, [x23]
     stp     x27, x2, [x8]
-    mov     x2, #1
-    str     x2, [x23, #8]
+    str     x14, [x23, #8]
     b       Lnext
 Pend:                           // o: end function (immediate)
     add     x8, x24, #('m' * 32)
@@ -167,4 +160,4 @@ Pend:                           // o: end function (immediate)
 Soffsets:
     .byte   (Pconst-Ldocol)/4, (Pdrop-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
     .byte   (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4
-    .byte   (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4, (Pend-Ldocol)/4, 0, 0
+    .byte   (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4, (Pend-Ldocol)/4, 0

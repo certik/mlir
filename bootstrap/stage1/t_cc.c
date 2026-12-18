@@ -5,7 +5,7 @@ n add ( ) { f ( ) ; o n and_ ( ) { g ( ) ; o n mul ( ) { h ( ) ; o n lt ( ) { i 
 n dup ( ) { vars ( ) ; N ( 48 ) ; f ( ) ; e ( ) ; vars ( ) ; N ( 48 ) ; f ( ) ; d ( ) ; vars ( ) ; N ( 48 ) ; f ( ) ; d ( ) ; o
 
 #ifdef SEED0
-n r ( ) { k ( ) ; dup ( ) ; N ( 8 ) ; f ( ) ; j ( ) ; d ( ) ; o
+n r ( ) { k ( ) ; a ( ) ; N ( 48 ) ; f ( ) ; e ( ) ; a ( ) ; N ( 48 ) ; f ( ) ; d ( ) ; N ( 8 ) ; f ( ) ; j ( ) ; a ( ) ; N ( 48 ) ; f ( ) ; d ( ) ; d ( ) ; o
 n jmp ( ) { k ( ) ; d ( ) ; j ( ) ; o
 n go ( ) { m ( ) ; o
 n exec ( ) { r ( go ) ; N ( 8 ) ; add ( ) ; ld ( ) ; st ( ) ; go ( ) ; o
@@ -18,6 +18,8 @@ n emit ( ) { here ( ) ; st ( ) ; here ( ) ; N ( 8 ) ; add ( ) ; vars ( ) ; st ( 
 #ifdef SEED0
 n p ( ) { r ( c ) ; emit ( ) ; here ( ) ; N ( 0 ) ; emit ( ) ; o
 n q ( ) { here ( ) ; swap ( ) ; st ( ) ; o
+N ( 10 ) ; a ( ) ; N ( 4197912 ) ; f ( ) ; e ( ) ;
+N ( 10 ) ; a ( ) ; N ( 4197944 ) ; f ( ) ; e ( ) ;
 #endif
 
 n sub ( ) { N ( 18446744073709551615 ) ; mul ( ) ; add ( ) ; o

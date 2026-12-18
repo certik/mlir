@@ -28,24 +28,18 @@ Lforth:
     lea     rsi, [rip + Soffsets]
     lea     rdi, [r15 + 'a' * 32]
     mov     rcx, r12
-    mov     edx, 'a'
 Linit:
     xor     eax, eax
     lodsb
     test    al, al
-    jz      Linit_skip
+    jz      Linit_done
     add     rcx, rax
     mov     [rdi], rcx          # [rdi+0] = code
     mov     [rdi + 8], r13      # [rdi+8] = body (V, for vars)
-Linit_skip:
-    xor     eax, eax
-    cmp     dl, 'o'
-    setge   al
-    mov     [rdi + 24], rax     # [rdi+24] = flag (1 for o p q)
-    inc     edx
     add     rdi, 32
-    cmp     dl, 'q' + 1
-    jne     Linit
+    jmp     Linit
+Linit_done:
+    mov     byte ptr [rdi - 8], 10  # 'o' (Pend) is immediate (flag = 10)
 
 Linterp:
     call    Lword               # rax = xt, r9 = decimal value, r10b = is_digit
@@ -177,14 +171,14 @@ Pvoid:                          # n: void NAME ( ) {
     mov     [rax], r12
     mov     rcx, [r13]
     mov     [rax + 8], rcx
-    mov     qword ptr [r13 + 8], 1
+    mov     byte ptr [r13 + 8], 10
     jmp     Lnext
 Pend:                           # o: end function (immediate)
     lea     rax, [r15 + 'm' * 32]
-    mov     qword ptr [r13 + 8], 0
+    and     qword ptr [r13 + 8], 0
     jmp     Lcompile
 
 Soffsets:
     .byte   Pconst-Ldocol, Pdrop-Pconst, P0branch-Pdrop, Pfetch-P0branch, Pstore-Pfetch # a b c d e
     .byte   Padd-Pstore, Pand-Padd, Pmul-Pand, Plt-Pmul, Ptor-Plt                       # f g h i j
-    .byte   Pfromr-Ptor, Psys-Pfromr, Pexit-Psys, Pvoid-Pexit, Pend-Pvoid, 0, 0         # k l m n o p q
+    .byte   Pfromr-Ptor, Psys-Pfromr, Pexit-Psys, Pvoid-Pexit, Pend-Pvoid, 0            # k l m n o end
