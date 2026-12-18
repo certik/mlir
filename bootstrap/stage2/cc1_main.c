@@ -2,7 +2,7 @@
 
 void usage() {
     eputs("usage: cc1 [-I DIR]... [-D NAME[=VALUE]]... -o OUT FILE.c...\n");
-    rt_exit(2);
+    host_exit(2);
 }
 
 int main(int argc, char **argv) {
@@ -50,12 +50,12 @@ int main(int argc, char **argv) {
     pp_init();
     parse_init();
     gen_init();
-    gen_startup(global_sym(intern0("main")));
+    arch_startup(global_sym(intern0("main")));
     i = 0;
     while (i < nfiles) {
         pp_reset(defs, ndefs);
         t = tokenize_file(files[i]);
-        if (!t) { eputs("cc1: cannot open "); eputs(files[i]); eputs("\n"); rt_exit(1); }
+        if (!t) { eputs("cc1: cannot open "); eputs(files[i]); eputs("\n"); host_exit(1); }
         t = preprocess(t);
         g_tu_index = i;
         parse_tu(t);

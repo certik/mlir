@@ -7,6 +7,25 @@ void util_init() {
     g_minlong = g_minlong << 63;
 }
 
+char *rt_heap;
+long rt_heap_left;
+
+// Zero-filled memory that is never freed.
+char *rt_alloc(long n) {
+    char *p;
+    n = (n + 15) / 16 * 16;
+    if (n > rt_heap_left) {
+        rt_heap_left = 1073741824;
+        if (n > rt_heap_left) rt_heap_left = n;
+        rt_heap = host_alloc(rt_heap_left);
+        if (!rt_heap) { host_write(2, "cc1: out of memory\n", 19); host_exit(1); }
+    }
+    p = rt_heap;
+    rt_heap = rt_heap + n;
+    rt_heap_left = rt_heap_left - n;
+    return p;
+}
+
 long cstrlen(char *s) {
     long n;
     n = 0;
@@ -86,8 +105,8 @@ long umod(long a, long b) { return a - udiv(a, b) * b; }
 
 // ------------------------------------------------------------ output to stderr
 
-void eputs(char *s) { rt_write(2, s, cstrlen(s)); }
-void eputsn(char *s, long n) { rt_write(2, s, n); }
+void eputs(char *s) { host_write(2, s, cstrlen(s)); }
+void eputsn(char *s, long n) { host_write(2, s, n); }
 void eputn(long n) {
     char b[24];
     long i;
@@ -103,7 +122,7 @@ void fatal(char *msg) {
     eputs("cc1: error: ");
     eputs(msg);
     eputs("\n");
-    rt_exit(1);
+    host_exit(1);
 }
 
 void error_at_tok(struct Token *tok, char *msg) {
@@ -124,7 +143,7 @@ void error_at_tok(struct Token *tok, char *msg) {
         eputs("'");
     }
     eputs("\n");
-    rt_exit(1);
+    host_exit(1);
 }
 
 // ------------------------------------------------------------ byte buffers

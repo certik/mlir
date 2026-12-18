@@ -4,19 +4,22 @@
 #
 #     sh bootstrap/bootstrap.sh [OUTDIR]        (default: bootstrap/out)
 #
-# Uses only the base system: sh, sed, xxd, dd, cat, cmp, chmod, mkdir, tr
+# Uses only the base system: sh, sed, xxd, dd, cat, cmp, chmod, mkdir, cp
 # (and bash for the existing selfhost script). No compiler, no root, no
 # packages. Every stage is built by the previous one and checked; see
 # bootstrap/README.md for what each step proves.
 #
-#   stage0/seed0.hex   --sed|xxd|dd-->  seed0  (signed Mach-O: loads and runs a flat image)
-#   stage0/hex0.hex0   --xxd-------->   hex0   (hex -> bytes)       check: reproduces itself
-#   stage0/hex1.hex0   --hex0------>   hex1   (hex + labels)       check: reproduces hex0
-#   stage1/cc0.hex1    --hex1------>   cc0    (C0 compiler)        check: cc0(cc0.c) == cc0.hex1
-#   stage2/cc1_*.c     --cc0------->   cc1    (C compiler)         check: tests, cc1 fixpoint
-#   tinyc sources      --cc1------->   tinyc0 (flat image)
-#   tinyc sources      --tinyc0---->   tinyc1 (Mach-O)
-#   tinyc sources      --tinyc1---->   tinyc2 (Mach-O)             check: tinyc1 == tinyc2
+#   stage0/macos-arm64/seed0.hex  --sed|xxd|dd->  seed0  (Mach-O: loads an image, gives it the host functions)
+#   stage0/arm64/hex0.hex0  --xxd------>  hex0    (hex -> bytes)        check: reproduces itself
+#   stage0/arm64/hex1.hex0  --hex0----->  hex1    (hex + labels)        check: reproduces hex0
+#   stage0/arm64/vm.hex1    --hex1----->  vm      (the bootstrap VM)
+#   stage1/cc_s.vm          (VM text)     cc_s    (L0 compiler)         check: cc_s(cc_s.c) == cc_s.vm
+#   stage1/cc0.c            --cc_s----->  cc0.vm  (C0 compiler)         check: tests/c0_features.c
+#   stage2/cc1_*.c          --cc0------>  cc1.vm  (C compiler, on the VM)
+#   stage2/cc1_*.c          --cc1.vm--->  cc1     (native)              check: tests, cc1 fixpoint
+#   tinyc sources           --cc1------>  tinyc0  (flat image)
+#   tinyc sources           --tinyc0--->  tinyc1  (Mach-O)
+#   tinyc sources           --tinyc1--->  tinyc2  (Mach-O)              check: tinyc1 == tinyc2
 
 set -eu
 
@@ -25,6 +28,8 @@ R=$(cd "$B/.." && pwd)
 O=${1:-$B/out}
 mkdir -p "$O"
 O=$(cd "$O" && pwd)
+OS=$B/stage0/macos-arm64
+ARCH=$B/stage0/arm64
 
 say() { printf '[bootstrap] %s\n' "$*"; }
 fail() { printf '[bootstrap] FAILED: %s\n' "$*" >&2; exit 1; }
@@ -32,9 +37,9 @@ fail() { printf '[bootstrap] FAILED: %s\n' "$*" >&2; exit 1; }
 unhex() { sed 's/[#;].*//' "$1" | xxd -r -p; }
 
 # ---------------------------------------------------------------- stage 0
-say "seed0: assemble the Mach-O seed from stage0/seed0.hex + seed0-sig.hex"
-unhex "$B/stage0/seed0.hex" | dd bs=16384 conv=sync 2>/dev/null > "$O/seed0"
-unhex "$B/stage0/seed0-sig.hex" >> "$O/seed0"
+say "seed0: assemble the Mach-O seed from seed0.hex + seed0-sig.hex"
+unhex "$OS/seed0.hex" | dd bs=16384 conv=sync 2>/dev/null > "$O/seed0"
+unhex "$OS/seed0-sig.hex" >> "$O/seed0"
 chmod +x "$O/seed0"
 # The kernel checks the page hashes in the signature; a wrong byte means SIGKILL.
 set +e
@@ -44,54 +49,53 @@ set -e
 [ "$rc" = 111 ] || fail "seed0 does not run (exit code $rc, expected 111)"
 SEED="$O/seed0"
 
-say "hex0: convert stage0/hex0.hex0 with xxd, then check that it reproduces itself"
-unhex "$B/stage0/hex0.hex0" > "$O/hex0"
-"$SEED" "$O/hex0" < "$B/stage0/hex0.hex0" > "$O/hex0.self"
+say "hex0: convert hex0.hex0 with xxd, then check that it reproduces itself"
+unhex "$ARCH/hex0.hex0" > "$O/hex0"
+"$SEED" "$O/hex0" < "$ARCH/hex0.hex0" > "$O/hex0.self"
 cmp "$O/hex0" "$O/hex0.self" || fail "hex0 does not reproduce itself"
 
-say "hex1: assemble stage0/hex1.hex0 with hex0"
-"$SEED" "$O/hex0" < "$B/stage0/hex1.hex0" > "$O/hex1"
-"$SEED" "$O/hex1" < "$B/stage0/hex0.hex0" > "$O/hex0.by_hex1"
+say "hex1: assemble hex1.hex0 with hex0"
+"$SEED" "$O/hex0" < "$ARCH/hex1.hex0" > "$O/hex1"
+"$SEED" "$O/hex1" < "$ARCH/hex0.hex0" > "$O/hex0.by_hex1"
 cmp "$O/hex0" "$O/hex0.by_hex1" || fail "hex1 does not reproduce hex0"
 
+say "vm: assemble vm.hex1 with hex1"
+"$SEED" "$O/hex1" < "$ARCH/vm.hex1" > "$O/vm"
+vm() { "$SEED" "$O/vm" "$@"; }
+
 # ---------------------------------------------------------------- stage 1
-say "cc0: assemble stage1/cc0.hex1 with hex1"
-"$SEED" "$O/hex1" < "$B/stage1/cc0.hex1" > "$O/cc0"
-cat "$B/stage1/rt0.c" "$B/stage1/cc0.c" | "$SEED" "$O/cc0" > "$O/cc0.hex1"
-cmp "$O/cc0.hex1" "$B/stage1/cc0.hex1" || fail "cc0 compiled from cc0.c differs from stage1/cc0.hex1"
-say "cc0: fixpoint ok (cc0 compiles cc0.c into exactly stage1/cc0.hex1)"
+say "cc_s: check that cc_s.vm compiles cc_s.c into exactly cc_s.vm"
+vm "$B/stage1/cc_s.vm" < "$B/stage1/cc_s.c" > "$O/cc_s.vm"
+cmp "$O/cc_s.vm" "$B/stage1/cc_s.vm" || fail "cc_s.vm does not reproduce itself"
 
-c0() {   # c0 OUT SOURCES... : compile C0 sources (with rt0.c) to a flat image
-    out=$1; shift
-    cat "$B/stage1/rt0.c" "$@" | "$SEED" "$O/cc0" > "$out.hex1"
-    "$SEED" "$O/hex1" < "$out.hex1" > "$out"
-}
-
-c0 "$O/c0_features" "$B/tests/c0_features.c"
+say "cc0: compile stage1/cc0.c with cc_s"
+vm "$O/cc_s.vm" < "$B/stage1/cc0.c" > "$O/cc0.vm"
+vm "$O/cc0.vm" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
 set +e
-"$SEED" "$O/c0_features" > "$O/c0_features.out"
+vm "$O/c0_features.vm" > "$O/c0_features.out"
 rc=$?
 set -e
 [ "$rc" = 3 ] || fail "tests/c0_features.c: exit code $rc, expected 3"
 cmp "$O/c0_features.out" "$B/tests/c0_features.expected" || fail "tests/c0_features.c: wrong output"
 
 # ---------------------------------------------------------------- stage 2
-CC1_SRC="defs proto util lex pp type parse gen main"
+CC1_SRC="defs proto util lex pp type parse gen arm64 main"
 : > "$O/cc1_all.c"
 for f in $CC1_SRC; do cat "$B/stage2/cc1_$f.c" >> "$O/cc1_all.c"; done
-say "cc1: compile stage2/cc1_*.c with cc0"
-c0 "$O/cc1" "$O/cc1_all.c"
+say "cc1.vm: compile stage2/cc1_*.c with cc0"
+vm "$O/cc0.vm" < "$O/cc1_all.c" > "$O/cc1.vm"
+
+say "cc1: cc1.vm compiles cc1 to native code"
+vm "$O/cc1.vm" -o "$O/cc1" "$O/cc1_all.c"
 
 say "cc1: run tests/cc1_basic.c"
 "$SEED" "$O/cc1" -o "$O/cc1_basic" "$B/tests/cc1_basic.c"
 "$SEED" "$O/cc1_basic" > "$O/cc1_basic.out" || { cat "$O/cc1_basic.out"; fail "tests/cc1_basic.c"; }
 tail -1 "$O/cc1_basic.out"
 
-say "cc1: compile itself twice (cc1 -> cc1b -> cc1c) and check cc1b == cc1c"
-cp "$B/stage1/rt0.c" "$O/rt0.c"
-"$SEED" "$O/cc1" -o "$O/cc1b" "$O/rt0.c" "$O/cc1_all.c"
-"$SEED" "$O/cc1b" -o "$O/cc1c" "$O/rt0.c" "$O/cc1_all.c"
-cmp "$O/cc1b" "$O/cc1c" || fail "cc1 does not reach a fixpoint"
+say "cc1: native cc1 compiles itself (cc1 -> cc1b) and check cc1 == cc1b"
+"$SEED" "$O/cc1" -o "$O/cc1b" "$O/cc1_all.c"
+cmp "$O/cc1" "$O/cc1b" || fail "cc1 does not reach a fixpoint"
 
 # ---------------------------------------------------------------- tinyc
 cd "$R"

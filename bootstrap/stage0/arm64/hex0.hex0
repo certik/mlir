@@ -1,0 +1,65 @@
+# hex0 -- convert hexadecimal text to bytes.   seed0 hex0 < IN > OUT
+#
+# Flat image, run by seed0 (x2 = the host function table, see seed0.s).
+# Reads stdin one byte at a time:
+#   '#' or ';'   comment until end of line
+#   0-9 a-f A-F  hex digit; two digits make one output byte (high first)
+#   anything else is ignored
+# Writes the bytes to stdout one at a time, exits 0 at end of input.
+#
+# Registers: x19 = 1 when a high nibble is pending, x20 = pending high
+# nibble, x21 = host table, x22 = return address of Lgetc. The single I/O
+# byte lives at [sp].
+#_start:     ; offset 0x0000
+ff 43 00 d1   ; 0000:     sub     sp, sp, #16
+13 00 80 d2   ; 0004:     mov     x19, #0
+f5 03 02 aa   ; 0008:     mov     x21, x2
+#Lnext:      ; offset 0x000c
+1e 00 00 94   ; 000c:     bl      Lgetc               // w0 = next character
+1f 8c 00 71   ; 0010:     cmp     w0, #'#'
+00 03 00 54   ; 0014:     b.eq    Lcomment
+1f ec 00 71   ; 0018:     cmp     w0, #';'
+c0 02 00 54   ; 001c:     b.eq    Lcomment
+01 c0 00 51   ; 0020:     sub     w1, w0, #'0'        // '0'..'9' -> 0..9
+3f 28 00 71   ; 0024:     cmp     w1, #10
+c3 00 00 54   ; 0028:     b.lo    Ldigit
+00 00 1b 32   ; 002c:     orr     w0, w0, #0x20       // fold to lower case
+01 84 01 51   ; 0030:     sub     w1, w0, #'a'        // 'a'..'f' -> 10..15
+3f 18 00 71   ; 0034:     cmp     w1, #6
+a2 fe ff 54   ; 0038:     b.hs    Lnext               // not a hex digit: ignore
+21 28 00 11   ; 003c:     add     w1, w1, #10
+#Ldigit:     ; offset 0x0040
+93 00 00 b5   ; 0040:     cbnz    x19, Lsecond
+f4 03 01 aa   ; 0044:     mov     x20, x1             // remember the high nibble
+33 00 80 d2   ; 0048:     mov     x19, #1
+f0 ff ff 17   ; 004c:     b       Lnext
+#Lsecond:    ; offset 0x0050
+20 10 14 2a   ; 0050:     orr     w0, w1, w20, lsl #4 // byte = high*16 + low
+e0 03 00 39   ; 0054:     strb    w0, [sp]
+20 00 80 d2   ; 0058:     mov     x0, #1              // write(1, sp, 1)
+e1 03 00 91   ; 005c:     mov     x1, sp
+22 00 80 d2   ; 0060:     mov     x2, #1
+b0 22 00 91   ; 0064:     add     x16, x21, #8
+00 02 3f d6   ; 0068:     blr     x16
+13 00 80 d2   ; 006c:     mov     x19, #0
+e7 ff ff 17   ; 0070:     b       Lnext
+#Lcomment:   ; offset 0x0074
+04 00 00 94   ; 0074:     bl      Lgetc
+1f 28 00 71   ; 0078:     cmp     w0, #10             // '\n'
+c1 ff ff 54   ; 007c:     b.ne    Lcomment
+e3 ff ff 17   ; 0080:     b       Lnext
+# Lgetc: w0 = next byte of stdin; exits(0) at end of input.
+#Lgetc:      ; offset 0x0084
+f6 03 1e aa   ; 0084:     mov     x22, x30
+00 00 80 d2   ; 0088:     mov     x0, #0              // read(0, sp, 1)
+e1 03 00 91   ; 008c:     mov     x1, sp
+22 00 80 d2   ; 0090:     mov     x2, #1
+b0 12 00 91   ; 0094:     add     x16, x21, #4
+00 02 3f d6   ; 0098:     blr     x16
+1f 04 00 f1   ; 009c:     cmp     x0, #1
+61 00 00 54   ; 00a0:     b.ne    Lexit
+e0 03 40 39   ; 00a4:     ldrb    w0, [sp]
+c0 02 5f d6   ; 00a8:     ret     x22
+#Lexit:      ; offset 0x00ac
+00 00 80 d2   ; 00ac:     mov     x0, #0              // exit(0)
+a0 02 1f d6   ; 00b0:     br      x21

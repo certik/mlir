@@ -9,7 +9,7 @@ char *read_file(char *path, long *size) {
     long r;
     char *buf;
     char *nb;
-    fd = rt_open(path, 0, 0);
+    fd = host_open(path, 0);
     if (fd < 0) return 0;
     cap = 65536;
     buf = rt_alloc(cap + 1);
@@ -21,12 +21,12 @@ char *read_file(char *path, long *size) {
             buf = nb;
             cap = cap * 2;
         }
-        r = rt_read(fd, buf + n, cap - n);
+        r = host_read(fd, buf + n, cap - n);
         if (r < 0) fatal("read error");
         if (r == 0) break;
         n = n + r;
     }
-    rt_close(fd);
+    host_close(fd);
     buf[n] = 0;
     *size = n;
     return buf;

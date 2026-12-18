@@ -1,6 +1,7 @@
 // hex1 -- hex0 plus numeric labels and aarch64 PC-relative fixups.
 //                                              seed0 hex1 < IN > OUT
-// Flat image, run by seed0. Input language (a superset of hex0):
+// Flat image, run by seed0 (x2 = the host function table, see seed0.s).
+// Input language (a superset of hex0):
 //   '#' or ';'   comment until end of line
 //   hex digits   two digits make one output byte (high nibble first)
 //   :N           define label N (decimal) = current output offset
@@ -17,27 +18,39 @@
 //
 // Registers: x19 input base, x20 input end, x21 output base,
 // x22 label table (8 bytes per label), x23 pass (0 or 1), x24 input cursor,
-// x25 output offset, x26 pending-nibble flag, x27 pending high nibble.
+// x25 output offset, x26 pending-nibble flag, x27 pending high nibble,
+// x28 host table.
 _start:
-    mov     x1, #0x4000000      // x19 = mmap(64 MiB) for the input
-    bl      Lalloc
+    mov     x28, x2
+    mov     x0, #0x4000000      // x19 = alloc(64 MiB) for the input
+    add     x16, x28, #20
+    blr     x16
+    cbz     x0, Lfail
     mov     x19, x0
-    mov     x1, #0x4000000      // x21 = mmap(64 MiB) for the output
-    bl      Lalloc
+    mov     x0, #0x4000000      // x21 = alloc(64 MiB) for the output
+    add     x16, x28, #20
+    blr     x16
+    cbz     x0, Lfail
     mov     x21, x0
-    mov     x1, #0x800000       // x22 = mmap(8 MiB) for the labels
-    bl      Lalloc
+    mov     x0, #0x800000       // x22 = alloc(8 MiB) for the labels
+    add     x16, x28, #20
+    blr     x16
+    cbz     x0, Lfail
     mov     x22, x0
     mov     x20, x19
 Lread:
     mov     x0, #0              // n = read(0, x20, 1 MiB)
     mov     x1, x20
     mov     x2, #0x100000
-    mov     x16, #3
-    svc     #0x80
-    b.cs    Lfail
-    cbz     x0, Lread_done
+    add     x16, x28, #4
+    blr     x16
+    cmp     x0, #0
+    b.lt    Lfail
+    b.eq    Lread_done
     add     x20, x20, x0
+    sub     x0, x20, x19        // fail before the 64 MiB are full
+    cmp     x0, #0x3f0, lsl #12 // 63 MiB
+    b.hi    Lfail
     b       Lread
 Lread_done:
     mov     x23, #0             // pass 0
@@ -127,19 +140,18 @@ Lwrite_loop:
     mov     x0, #1
     mov     x1, x24
     sub     x2, x25, x24
-    mov     x16, #4
-    svc     #0x80
-    b.cs    Lfail
+    add     x16, x28, #8
+    blr     x16
+    cmp     x0, #0
+    b.le    Lfail
     add     x24, x24, x0
     b       Lwrite_loop
 Lexit:
     mov     x0, #0              // exit(0)
-    mov     x16, #1
-    svc     #0x80
+    br      x28
 Lfail:
     mov     x0, #1              // exit(1)
-    mov     x16, #1
-    svc     #0x80
+    br      x28
 // Lnum: x0 = decimal number at x24, advancing x24 past it.
 Lnum:
     mov     x0, #0
@@ -153,15 +165,4 @@ Lnum_loop:
     madd    x0, x0, x2, x1      // x0 = x0 * 10 + digit
     b       Lnum_loop
 Lnum_done:
-    ret
-// Lalloc: x0 = mmap(0, x1, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0)
-Lalloc:
-    mov     x0, #0
-    mov     x2, #3
-    mov     x3, #0x1002
-    mov     x4, #-1
-    mov     x5, #0
-    mov     x16, #197
-    svc     #0x80
-    b.cs    Lfail
     ret

@@ -2030,7 +2030,8 @@ struct Node *primary(struct Token **rest, struct Token *t) {
         return new_ulong(n->ty->align, t);
     }
     if (is_kw(t, KW_GENERIC)) return generic_selection(rest, t->next);
-    if (t->kind == TK_IDENT && t->name->kw == 0 && t->loc[0] == '_' && t->loc[1] == '_') {
+    if (t->kind == TK_IDENT && t->name->kw == 0 &&
+        ((t->loc[0] == '_' && t->loc[1] == '_') || (t->loc[0] == 'h' && equal(t->next, '(')))) {
         n = builtin_primary(rest, t);
         if (n) return n;
     }
@@ -2074,7 +2075,7 @@ struct Node *primary(struct Token **rest, struct Token *t) {
     return 0;
 }
 
-// The __builtin_* functions, or 0.
+// The __builtin_* and host_* functions, or 0.
 struct Node *builtin_primary(struct Token **rest, struct Token *t) {
     struct Token *start;
     struct Node *n;
@@ -2159,41 +2160,30 @@ struct Node *builtin_primary(struct Token **rest, struct Token *t) {
         if (is_name(t, "__builtin_popcountll")) { n = builtin_call(rest, t, BI_POPCOUNTLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
         if (is_name(t, "__builtin_unreachable")) { n = builtin_call(rest, t, BI_UNREACHABLE, 0); n->ty = ty_void; return n; }
         if (is_name(t, "__builtin_trap")) { n = builtin_call(rest, t, BI_TRAP, 0); n->ty = ty_void; return n; }
-        if (is_name(t, "__builtin_syscall6") || is_name(t, "__syscall")) {
-            struct Node *a;
-            if (is_name(t, "__syscall")) {
-                // the C0 form: __syscall(n, a, ...) with up to 6 arguments
-                n = builtin_call(rest, t, BI_SYSCALL6, -1);
-                a = n->args;
-                while (a->next) a = a->next;
-                while (n->nargs < 7) {
-                    a->next = new_num(0, t);
-                    add_type(a->next);
-                    a = a->next;
-                    n->nargs++;
+        // host_exit(code) .. host_alloc(n): see cc1_defs.c
+        {
+            char *hn[6];
+            long hi;
+            hn[0] = "host_exit"; hn[1] = "host_read"; hn[2] = "host_write";
+            hn[3] = "host_open"; hn[4] = "host_close"; hn[5] = "host_alloc";
+            hi = 0;
+            while (hi < 6) {
+                if (is_name(t, hn[hi])) {
+                    struct Node *a;
+                    n = builtin_call(rest, t, BI_HOST + hi, -1);
+                    if (n->nargs > 3) error_at_tok(t, "too many arguments to a host function");
+                    a = n->args;
+                    while (a) {
+                        if (!is_integer(a->ty) && a->ty->kind != TY_PTR && a->ty->kind != TY_ARRAY)
+                            error_at_tok(t, "host function arguments must be integers or pointers");
+                        a = a->next;
+                    }
+                    n->ty = ty_long;
+                    if (hi == 5) n->ty = pointer_to(ty_char);
+                    return n;
                 }
-            } else {
-                n = builtin_call(rest, t, BI_SYSCALL6, 7);
+                hi++;
             }
-            n->ty = ty_long;
-            // cast all arguments to long
-            {
-                struct Node head2;
-                struct Node *c2;
-                struct Node *nx;
-                head2.next = 0;
-                c2 = &head2;
-                a = n->args;
-                while (a) {
-                    nx = a->next;
-                    a->next = 0;
-                    c2->next = new_cast(a, ty_long);
-                    c2 = c2->next;
-                    a = nx;
-                }
-                n->args = head2.next;
-            }
-            return n;
         }
     }
     return 0;

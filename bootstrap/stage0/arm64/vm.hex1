@@ -1,0 +1,481 @@
+# vm -- the bootstrap virtual machine.     seed0 vm PROGRAM.vm [ARGS...]
+#
+# Flat image, run by seed0 (x2 = the host function table, see seed0.s).
+# Reads PROGRAM.vm, a program in the VM text format, assembles it into
+# memory and runs it with argc - 1 and argv + 1 (PROGRAM.vm is the
+# program's argv[0]). See stage1/VM.md for the machine and the format;
+# stage1/vm.c is the same machine in C.
+#
+# The assembler makes two passes over the text: pass 0 only records the
+# labels, pass 1 writes the image. An operation is assembled into the
+# address of its handler (direct threading): handler n is at Lops + 32 * n.
+#
+# Registers while assembling: x21 pass, x22 label table, x23 host table,
+# x24 Lops, x25 input base, x26 input end, x27 output pointer, x28 image
+# base, x11 input cursor, x19 argc, x20 argv.
+# Registers while running: x19 pc, x20 a, x21 sp, x22 bp, x23 host table.
+:1          # _start (offset 0x0000)
+f7 03 02 aa        ; 0000:     mov     x23, x2
+f3 03 00 aa        ; 0004:     mov     x19, x0
+f4 03 01 aa        ; 0008:     mov     x20, x1
+18 00 00 10 >A28   ; 000c:     adr     x24, Lops
+7f 0a 00 f1        ; 0010:     cmp     x19, #2             // need PROGRAM.vm
+0b 00 00 54 >C22   ; 0014:     b.lt    Lfail
+00 80 a0 d2        ; 0018:     mov     x0, #0x4000000      // x25 = alloc(64 MiB) for the text
+f0 52 00 91        ; 001c:     add     x16, x23, #20
+00 02 3f d6        ; 0020:     blr     x16
+00 00 00 b4 >C22   ; 0024:     cbz     x0, Lfail
+f9 03 00 aa        ; 0028:     mov     x25, x0
+00 80 a0 d2        ; 002c:     mov     x0, #0x4000000      // x28 = alloc(64 MiB) for the image
+f0 52 00 91        ; 0030:     add     x16, x23, #20
+00 02 3f d6        ; 0034:     blr     x16
+00 00 00 b4 >C22   ; 0038:     cbz     x0, Lfail
+fc 03 00 aa        ; 003c:     mov     x28, x0
+00 10 a0 d2        ; 0040:     mov     x0, #0x800000       // x22 = alloc(8 MiB) for 2^20 labels
+f0 52 00 91        ; 0044:     add     x16, x23, #20
+00 02 3f d6        ; 0048:     blr     x16
+00 00 00 b4 >C22   ; 004c:     cbz     x0, Lfail
+f6 03 00 aa        ; 0050:     mov     x22, x0
+80 06 40 f9        ; 0054:     ldr     x0, [x20, #8]       // x27 = open(argv[1], 0)
+01 00 80 d2        ; 0058:     mov     x1, #0
+f0 32 00 91        ; 005c:     add     x16, x23, #12
+00 02 3f d6        ; 0060:     blr     x16
+1f 00 00 f1        ; 0064:     cmp     x0, #0
+0b 00 00 54 >C22   ; 0068:     b.lt    Lfail
+fb 03 00 aa        ; 006c:     mov     x27, x0
+fa 03 19 aa        ; 0070:     mov     x26, x25
+:2          # Lread (offset 0x0074)
+e0 03 1b aa        ; 0074:     mov     x0, x27             // n = read(fd, x26, 1 MiB)
+e1 03 1a aa        ; 0078:     mov     x1, x26
+02 02 a0 d2        ; 007c:     mov     x2, #0x100000
+f0 12 00 91        ; 0080:     add     x16, x23, #4
+00 02 3f d6        ; 0084:     blr     x16
+1f 00 00 f1        ; 0088:     cmp     x0, #0
+0b 00 00 54 >C22   ; 008c:     b.lt    Lfail
+00 00 00 54 >C3    ; 0090:     b.eq    Lread_done
+5a 03 00 8b        ; 0094:     add     x26, x26, x0
+40 03 19 cb        ; 0098:     sub     x0, x26, x25        // fail before the 64 MiB are full
+1f c0 4f f1        ; 009c:     cmp     x0, #0x3f0, lsl #12 // 63 MiB
+08 00 00 54 >C22   ; 00a0:     b.hi    Lfail
+00 00 00 14 >B2    ; 00a4:     b       Lread
+:3          # Lread_done (offset 0x00a8)
+15 00 80 d2        ; 00a8:     mov     x21, #0             // pass 0
+:4          # Lpass (offset 0x00ac)
+eb 03 19 aa        ; 00ac:     mov     x11, x25
+fb 03 1c aa        ; 00b0:     mov     x27, x28
+:5          # Ltok (offset 0x00b4)
+7f 01 1a eb        ; 00b4:     cmp     x11, x26            // end of the text?
+02 00 00 54 >C20   ; 00b8:     b.hs    Lpass_end
+60 15 40 38        ; 00bc:     ldrb    w0, [x11], #1
+1f 80 00 71        ; 00c0:     cmp     w0, #' '            // white space and control characters
+09 00 00 54 >C5    ; 00c4:     b.ls    Ltok
+1f 8c 00 71        ; 00c8:     cmp     w0, #'#'
+00 00 00 54 >C8    ; 00cc:     b.eq    Lcomment
+1f e8 00 71        ; 00d0:     cmp     w0, #':'
+00 00 00 54 >C9    ; 00d4:     b.eq    Llabel
+1f 00 01 71        ; 00d8:     cmp     w0, #'@'
+00 00 00 54 >C10   ; 00dc:     b.eq    Lref
+1f 9c 00 71        ; 00e0:     cmp     w0, #'\''
+00 00 00 54 >C11   ; 00e4:     b.eq    Lbyte
+1f 88 00 71        ; 00e8:     cmp     w0, #'"'
+00 00 00 54 >C13   ; 00ec:     b.eq    Lstring
+1f 04 01 71        ; 00f0:     cmp     w0, #'A'
+02 00 00 54 >C15   ; 00f4:     b.hs    Lop
+6b 05 00 d1        ; 00f8:     sub     x11, x11, #1        // a number: '-' or a digit
+00 00 00 94 >B23   ; 00fc:     bl      Lnum
+:6          # Lword (offset 0x0100)
+15 00 00 b4 >C7    ; 0100:     cbz     x21, Lword_skip     // emit the word x0 (pass 1 only)
+60 03 00 f9        ; 0104:     str     x0, [x27]
+:7          # Lword_skip (offset 0x0108)
+7b 23 00 91        ; 0108:     add     x27, x27, #8
+00 00 00 14 >B5    ; 010c:     b       Ltok
+:8          # Lcomment (offset 0x0110)
+7f 01 1a eb        ; 0110:     cmp     x11, x26
+02 00 00 54 >C5    ; 0114:     b.hs    Ltok
+60 15 40 38        ; 0118:     ldrb    w0, [x11], #1
+1f 28 00 71        ; 011c:     cmp     w0, #10             // '\n'
+01 00 00 54 >C8    ; 0120:     b.ne    Lcomment
+00 00 00 14 >B5    ; 0124:     b       Ltok
+:9          # Llabel (offset 0x0128)
+00 00 00 94 >B23   ; 0128:     bl      Lnum                // :N  label N = the output pointer
+01 fc 54 d3        ; 012c:     lsr     x1, x0, #20
+01 00 00 b5 >C22   ; 0130:     cbnz    x1, Lfail           // N >= 2^20 (or negative)
+db 7a 20 f8        ; 0134:     str     x27, [x22, x0, lsl #3]
+00 00 00 14 >B5    ; 0138:     b       Ltok
+:10         # Lref (offset 0x013c)
+00 00 00 94 >B23   ; 013c:     bl      Lnum                // @N  the word: label N
+01 fc 54 d3        ; 0140:     lsr     x1, x0, #20
+01 00 00 b5 >C22   ; 0144:     cbnz    x1, Lfail
+c0 7a 60 f8        ; 0148:     ldr     x0, [x22, x0, lsl #3]
+00 00 00 14 >B6    ; 014c:     b       Lword
+:11         # Lbyte (offset 0x0150)
+00 00 00 94 >B23   ; 0150:     bl      Lnum                // 'N  the byte N
+15 00 00 b4 >C12   ; 0154:     cbz     x21, Lbyte_skip
+60 03 00 39        ; 0158:     strb    w0, [x27]
+:12         # Lbyte_skip (offset 0x015c)
+7b 07 00 91        ; 015c:     add     x27, x27, #1
+00 00 00 14 >B5    ; 0160:     b       Ltok
+:13         # Lstring (offset 0x0164)
+7f 01 1a eb        ; 0164:     cmp     x11, x26            // "text"  its bytes
+02 00 00 54 >C22   ; 0168:     b.hs    Lfail
+60 15 40 38        ; 016c:     ldrb    w0, [x11], #1
+1f 88 00 71        ; 0170:     cmp     w0, #'"'
+00 00 00 54 >C5    ; 0174:     b.eq    Ltok
+15 00 00 b4 >C14   ; 0178:     cbz     x21, Lstring_skip
+60 03 00 39        ; 017c:     strb    w0, [x27]
+:14         # Lstring_skip (offset 0x0180)
+7b 07 00 91        ; 0180:     add     x27, x27, #1
+00 00 00 14 >B13   ; 0184:     b       Lstring
+:15         # Lop (offset 0x0188)
+e1 03 00 aa        ; 0188:     mov     x1, x0              // x1 = the letters of the name, first one highest
+:16         # Lop_letter (offset 0x018c)
+60 01 40 39        ; 018c:     ldrb    w0, [x11]
+1f 04 01 71        ; 0190:     cmp     w0, #'A'
+03 00 00 54 >C17   ; 0194:     b.lo    Lop_find
+6b 05 00 91        ; 0198:     add     x11, x11, #1
+01 20 01 aa        ; 019c:     orr     x1, x0, x1, lsl #8
+00 00 00 14 >B16   ; 01a0:     b       Lop_letter
+:17         # Lop_find (offset 0x01a4)
+03 00 00 10 >A27   ; 01a4:     adr     x3, Lnames          // x2 = index of x1 in Lnames
+02 00 80 d2        ; 01a8:     mov     x2, #0
+:18         # Lop_next (offset 0x01ac)
+5f 7c 00 f1        ; 01ac:     cmp     x2, #31
+02 00 00 54 >C22   ; 01b0:     b.hs    Lfail               // unknown operation
+64 78 62 b8        ; 01b4:     ldr     w4, [x3, x2, lsl #2]
+9f 00 01 eb        ; 01b8:     cmp     x4, x1
+00 00 00 54 >C19   ; 01bc:     b.eq    Lop_found
+42 04 00 91        ; 01c0:     add     x2, x2, #1
+00 00 00 14 >B18   ; 01c4:     b       Lop_next
+:19         # Lop_found (offset 0x01c8)
+00 17 02 8b        ; 01c8:     add     x0, x24, x2, lsl #5 // the handler address
+00 00 00 14 >B6    ; 01cc:     b       Lword
+:20         # Lpass_end (offset 0x01d0)
+15 00 00 b5 >C21   ; 01d0:     cbnz    x21, Lrun
+35 00 80 d2        ; 01d4:     mov     x21, #1             // start pass 1
+00 00 00 14 >B4    ; 01d8:     b       Lpass
+:21         # Lrun (offset 0x01dc)
+00 00 a2 d2        ; 01dc:     mov     x0, #0x10000000     // a 256 MiB stack
+f0 52 00 91        ; 01e0:     add     x16, x23, #20
+00 02 3f d6        ; 01e4:     blr     x16
+00 00 00 b4 >C22   ; 01e8:     cbz     x0, Lfail
+01 00 a2 d2        ; 01ec:     mov     x1, #0x10000000
+15 00 01 8b        ; 01f0:     add     x21, x0, x1         // sp = the top of the stack
+60 06 00 d1        ; 01f4:     sub     x0, x19, #1         // push argc - 1
+a0 8e 1f f8        ; 01f8:     str     x0, [x21, #-8]!
+80 22 00 91        ; 01fc:     add     x0, x20, #8         // push argv + 1
+a0 8e 1f f8        ; 0200:     str     x0, [x21, #-8]!
+16 00 80 d2        ; 0204:     mov     x22, #0
+14 00 80 d2        ; 0208:     mov     x20, #0
+f3 03 1c aa        ; 020c:     mov     x19, x28            // pc = the start of the image
+69 86 40 f8        ; 0210:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0214:     br      x9
+:22         # Lfail (offset 0x0218)
+e0 0d 80 d2        ; 0218:     mov     x0, #111            // exit(111)
+e0 02 1f d6        ; 021c:     br      x23
+# Lnum: x0 = the decimal number (optionally negative) at x11, advancing x11.
+:23         # Lnum (offset 0x0220)
+00 00 80 d2        ; 0220:     mov     x0, #0
+42 01 80 d2        ; 0224:     mov     x2, #10
+61 01 40 39        ; 0228:     ldrb    w1, [x11]
+3f b4 00 71        ; 022c:     cmp     w1, #'-'
+e3 17 9f 9a        ; 0230:     cset    x3, eq              // x3 = 1: negative
+6b 01 03 8b        ; 0234:     add     x11, x11, x3
+:24         # Lnum_loop (offset 0x0238)
+61 01 40 39        ; 0238:     ldrb    w1, [x11]
+21 c0 00 51        ; 023c:     sub     w1, w1, #'0'
+3f 28 00 71        ; 0240:     cmp     w1, #10
+02 00 00 54 >C25   ; 0244:     b.hs    Lnum_done
+6b 05 00 91        ; 0248:     add     x11, x11, #1
+00 04 02 9b        ; 024c:     madd    x0, x0, x2, x1      // x0 = x0 * 10 + digit
+00 00 00 14 >B24   ; 0250:     b       Lnum_loop
+:25         # Lnum_done (offset 0x0254)
+03 00 00 b4 >C26   ; 0254:     cbz     x3, Lnum_ret
+e0 03 00 cb        ; 0258:     neg     x0, x0
+:26         # Lnum_ret (offset 0x025c)
+c0 03 5f d6        ; 025c:     ret
+# The names of the operations, in the order of their handlers.
+:27         # Lnames (offset 0x0260)
+41 45 4c 00        ; 0260:     .word   0x4c4541            // LEA
+4d 4d 49 00        ; 0264:     .word   0x494d4d            // IMM
+50 4d 4a 00        ; 0268:     .word   0x4a4d50            // JMP
+52 53 4a 00        ; 026c:     .word   0x4a5352            // JSR
+5a 42 00 00        ; 0270:     .word   0x425a              // BZ
+5a 4e 42 00        ; 0274:     .word   0x424e5a            // BNZ
+54 4e 45 00        ; 0278:     .word   0x454e54            // ENT
+4a 44 41 00        ; 027c:     .word   0x41444a            // ADJ
+56 45 4c 00        ; 0280:     .word   0x4c4556            // LEV
+49 4c 00 00        ; 0284:     .word   0x4c49              // LI
+43 4c 00 00        ; 0288:     .word   0x4c43              // LC
+49 53 00 00        ; 028c:     .word   0x5349              // SI
+43 53 00 00        ; 0290:     .word   0x5343              // SC
+48 53 50 00        ; 0294:     .word   0x505348            // PSH
+52 4f 00 00        ; 0298:     .word   0x4f52              // OR
+52 4f 58 00        ; 029c:     .word   0x584f52            // XOR
+44 4e 41 00        ; 02a0:     .word   0x414e44            // AND
+51 45 00 00        ; 02a4:     .word   0x4551              // EQ
+45 4e 00 00        ; 02a8:     .word   0x4e45              // NE
+54 4c 00 00        ; 02ac:     .word   0x4c54              // LT
+54 47 00 00        ; 02b0:     .word   0x4754              // GT
+45 4c 00 00        ; 02b4:     .word   0x4c45              // LE
+45 47 00 00        ; 02b8:     .word   0x4745              // GE
+4c 48 53 00        ; 02bc:     .word   0x53484c            // SHL
+52 48 53 00        ; 02c0:     .word   0x534852            // SHR
+44 44 41 00        ; 02c4:     .word   0x414444            // ADD
+42 55 53 00        ; 02c8:     .word   0x535542            // SUB
+4c 55 4d 00        ; 02cc:     .word   0x4d554c            // MUL
+56 49 44 00        ; 02d0:     .word   0x444956            // DIV
+44 4f 4d 00        ; 02d4:     .word   0x4d4f44            // MOD
+53 59 53 00        ; 02d8:     .word   0x535953            // SYS
+# The handlers, 32 bytes each. Each one ends by fetching the next
+# operation word and jumping to it. x9, x10: scratch; [x19] is the operand.
+1f 20 03 d5   ; 02dc: nop (padding to 32 bytes)
+:28         # Lops (offset 0x02e0)
+69 86 40 f8        ; 02e0:     ldr     x9, [x19], #8       // LEA n: a = bp + n
+d4 02 09 8b        ; 02e4:     add     x20, x22, x9
+69 86 40 f8        ; 02e8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 02ec:     br      x9
+1f 20 03 d5   ; 02f0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 02f4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 02f8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 02fc: nop (padding to 32 bytes)
+74 86 40 f8        ; 0300:     ldr     x20, [x19], #8      // IMM n: a = n
+69 86 40 f8        ; 0304:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0308:     br      x9
+1f 20 03 d5   ; 030c: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0310: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0314: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0318: nop (padding to 32 bytes)
+1f 20 03 d5   ; 031c: nop (padding to 32 bytes)
+73 02 40 f9        ; 0320:     ldr     x19, [x19]          // JMP l: pc = l
+69 86 40 f8        ; 0324:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0328:     br      x9
+1f 20 03 d5   ; 032c: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0330: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0334: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0338: nop (padding to 32 bytes)
+1f 20 03 d5   ; 033c: nop (padding to 32 bytes)
+69 22 00 91        ; 0340:     add     x9, x19, #8         // JSR l: push the return address; pc = l
+a9 8e 1f f8        ; 0344:     str     x9, [x21, #-8]!
+73 02 40 f9        ; 0348:     ldr     x19, [x19]
+69 86 40 f8        ; 034c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0350:     br      x9
+1f 20 03 d5   ; 0354: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0358: nop (padding to 32 bytes)
+1f 20 03 d5   ; 035c: nop (padding to 32 bytes)
+69 86 40 f8        ; 0360:     ldr     x9, [x19], #8       // BZ l: if a == 0: pc = l
+9f 02 00 f1        ; 0364:     cmp     x20, #0
+33 01 93 9a        ; 0368:     csel    x19, x9, x19, eq
+69 86 40 f8        ; 036c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0370:     br      x9
+1f 20 03 d5   ; 0374: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0378: nop (padding to 32 bytes)
+1f 20 03 d5   ; 037c: nop (padding to 32 bytes)
+69 86 40 f8        ; 0380:     ldr     x9, [x19], #8       // BNZ l: if a != 0: pc = l
+9f 02 00 f1        ; 0384:     cmp     x20, #0
+33 11 93 9a        ; 0388:     csel    x19, x9, x19, ne
+69 86 40 f8        ; 038c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0390:     br      x9
+1f 20 03 d5   ; 0394: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0398: nop (padding to 32 bytes)
+1f 20 03 d5   ; 039c: nop (padding to 32 bytes)
+69 86 40 f8        ; 03a0:     ldr     x9, [x19], #8       // ENT n: push bp; bp = sp; sp = sp - n
+b6 8e 1f f8        ; 03a4:     str     x22, [x21, #-8]!
+f6 03 15 aa        ; 03a8:     mov     x22, x21
+b5 02 09 cb        ; 03ac:     sub     x21, x21, x9
+69 86 40 f8        ; 03b0:     ldr     x9, [x19], #8
+20 01 1f d6        ; 03b4:     br      x9
+1f 20 03 d5   ; 03b8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 03bc: nop (padding to 32 bytes)
+69 86 40 f8        ; 03c0:     ldr     x9, [x19], #8       // ADJ n: sp = sp + n
+b5 02 09 8b        ; 03c4:     add     x21, x21, x9
+69 86 40 f8        ; 03c8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 03cc:     br      x9
+1f 20 03 d5   ; 03d0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 03d4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 03d8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 03dc: nop (padding to 32 bytes)
+f5 03 16 aa        ; 03e0:     mov     x21, x22            // LEV: sp = bp; bp = pop; pc = pop
+b6 86 40 f8        ; 03e4:     ldr     x22, [x21], #8
+b3 86 40 f8        ; 03e8:     ldr     x19, [x21], #8
+69 86 40 f8        ; 03ec:     ldr     x9, [x19], #8
+20 01 1f d6        ; 03f0:     br      x9
+1f 20 03 d5   ; 03f4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 03f8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 03fc: nop (padding to 32 bytes)
+94 02 40 f9        ; 0400:     ldr     x20, [x20]          // LI: a = the word at a
+69 86 40 f8        ; 0404:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0408:     br      x9
+1f 20 03 d5   ; 040c: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0410: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0414: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0418: nop (padding to 32 bytes)
+1f 20 03 d5   ; 041c: nop (padding to 32 bytes)
+94 02 80 39        ; 0420:     ldrsb   x20, [x20]          // LC: a = the (signed) byte at a
+69 86 40 f8        ; 0424:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0428:     br      x9
+1f 20 03 d5   ; 042c: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0430: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0434: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0438: nop (padding to 32 bytes)
+1f 20 03 d5   ; 043c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0440:     ldr     x9, [x21], #8       // SI: store the word a at pop
+34 01 00 f9        ; 0444:     str     x20, [x9]
+69 86 40 f8        ; 0448:     ldr     x9, [x19], #8
+20 01 1f d6        ; 044c:     br      x9
+1f 20 03 d5   ; 0450: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0454: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0458: nop (padding to 32 bytes)
+1f 20 03 d5   ; 045c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0460:     ldr     x9, [x21], #8       // SC: store the byte a at pop; a = that byte
+34 01 00 39        ; 0464:     strb    w20, [x9]
+94 1e 40 93        ; 0468:     sxtb    x20, w20
+69 86 40 f8        ; 046c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0470:     br      x9
+1f 20 03 d5   ; 0474: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0478: nop (padding to 32 bytes)
+1f 20 03 d5   ; 047c: nop (padding to 32 bytes)
+b4 8e 1f f8        ; 0480:     str     x20, [x21, #-8]!    // PSH: push a
+69 86 40 f8        ; 0484:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0488:     br      x9
+1f 20 03 d5   ; 048c: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0490: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0494: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0498: nop (padding to 32 bytes)
+1f 20 03 d5   ; 049c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 04a0:     ldr     x9, [x21], #8       // OR: a = pop | a
+34 01 14 aa        ; 04a4:     orr     x20, x9, x20
+69 86 40 f8        ; 04a8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 04ac:     br      x9
+1f 20 03 d5   ; 04b0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04b4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04b8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04bc: nop (padding to 32 bytes)
+a9 86 40 f8        ; 04c0:     ldr     x9, [x21], #8       // XOR
+34 01 14 ca        ; 04c4:     eor     x20, x9, x20
+69 86 40 f8        ; 04c8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 04cc:     br      x9
+1f 20 03 d5   ; 04d0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04d4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04d8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04dc: nop (padding to 32 bytes)
+a9 86 40 f8        ; 04e0:     ldr     x9, [x21], #8       // AND
+34 01 14 8a        ; 04e4:     and     x20, x9, x20
+69 86 40 f8        ; 04e8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 04ec:     br      x9
+1f 20 03 d5   ; 04f0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04f4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04f8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 04fc: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0500:     ldr     x9, [x21], #8       // EQ: a = pop == a
+3f 01 14 eb        ; 0504:     cmp     x9, x20
+f4 17 9f 9a        ; 0508:     cset    x20, eq
+69 86 40 f8        ; 050c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0510:     br      x9
+1f 20 03 d5   ; 0514: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0518: nop (padding to 32 bytes)
+1f 20 03 d5   ; 051c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0520:     ldr     x9, [x21], #8       // NE
+3f 01 14 eb        ; 0524:     cmp     x9, x20
+f4 07 9f 9a        ; 0528:     cset    x20, ne
+69 86 40 f8        ; 052c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0530:     br      x9
+1f 20 03 d5   ; 0534: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0538: nop (padding to 32 bytes)
+1f 20 03 d5   ; 053c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0540:     ldr     x9, [x21], #8       // LT (signed)
+3f 01 14 eb        ; 0544:     cmp     x9, x20
+f4 a7 9f 9a        ; 0548:     cset    x20, lt
+69 86 40 f8        ; 054c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0550:     br      x9
+1f 20 03 d5   ; 0554: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0558: nop (padding to 32 bytes)
+1f 20 03 d5   ; 055c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0560:     ldr     x9, [x21], #8       // GT
+3f 01 14 eb        ; 0564:     cmp     x9, x20
+f4 d7 9f 9a        ; 0568:     cset    x20, gt
+69 86 40 f8        ; 056c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0570:     br      x9
+1f 20 03 d5   ; 0574: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0578: nop (padding to 32 bytes)
+1f 20 03 d5   ; 057c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0580:     ldr     x9, [x21], #8       // LE
+3f 01 14 eb        ; 0584:     cmp     x9, x20
+f4 c7 9f 9a        ; 0588:     cset    x20, le
+69 86 40 f8        ; 058c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0590:     br      x9
+1f 20 03 d5   ; 0594: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0598: nop (padding to 32 bytes)
+1f 20 03 d5   ; 059c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 05a0:     ldr     x9, [x21], #8       // GE
+3f 01 14 eb        ; 05a4:     cmp     x9, x20
+f4 b7 9f 9a        ; 05a8:     cset    x20, ge
+69 86 40 f8        ; 05ac:     ldr     x9, [x19], #8
+20 01 1f d6        ; 05b0:     br      x9
+1f 20 03 d5   ; 05b4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05b8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05bc: nop (padding to 32 bytes)
+a9 86 40 f8        ; 05c0:     ldr     x9, [x21], #8       // SHL: a = pop << (a & 63)
+34 21 d4 9a        ; 05c4:     lsl     x20, x9, x20
+69 86 40 f8        ; 05c8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 05cc:     br      x9
+1f 20 03 d5   ; 05d0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05d4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05d8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05dc: nop (padding to 32 bytes)
+a9 86 40 f8        ; 05e0:     ldr     x9, [x21], #8       // SHR: a = pop >> (a & 63) (arithmetic)
+34 29 d4 9a        ; 05e4:     asr     x20, x9, x20
+69 86 40 f8        ; 05e8:     ldr     x9, [x19], #8
+20 01 1f d6        ; 05ec:     br      x9
+1f 20 03 d5   ; 05f0: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05f4: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05f8: nop (padding to 32 bytes)
+1f 20 03 d5   ; 05fc: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0600:     ldr     x9, [x21], #8       // ADD
+34 01 14 8b        ; 0604:     add     x20, x9, x20
+69 86 40 f8        ; 0608:     ldr     x9, [x19], #8
+20 01 1f d6        ; 060c:     br      x9
+1f 20 03 d5   ; 0610: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0614: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0618: nop (padding to 32 bytes)
+1f 20 03 d5   ; 061c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0620:     ldr     x9, [x21], #8       // SUB: a = pop - a
+34 01 14 cb        ; 0624:     sub     x20, x9, x20
+69 86 40 f8        ; 0628:     ldr     x9, [x19], #8
+20 01 1f d6        ; 062c:     br      x9
+1f 20 03 d5   ; 0630: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0634: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0638: nop (padding to 32 bytes)
+1f 20 03 d5   ; 063c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0640:     ldr     x9, [x21], #8       // MUL
+34 7d 14 9b        ; 0644:     mul     x20, x9, x20
+69 86 40 f8        ; 0648:     ldr     x9, [x19], #8
+20 01 1f d6        ; 064c:     br      x9
+1f 20 03 d5   ; 0650: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0654: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0658: nop (padding to 32 bytes)
+1f 20 03 d5   ; 065c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0660:     ldr     x9, [x21], #8       // DIV: a = pop / a (signed, rounds toward 0)
+34 0d d4 9a        ; 0664:     sdiv    x20, x9, x20
+69 86 40 f8        ; 0668:     ldr     x9, [x19], #8
+20 01 1f d6        ; 066c:     br      x9
+1f 20 03 d5   ; 0670: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0674: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0678: nop (padding to 32 bytes)
+1f 20 03 d5   ; 067c: nop (padding to 32 bytes)
+a9 86 40 f8        ; 0680:     ldr     x9, [x21], #8       // MOD: a = pop % a
+2a 0d d4 9a        ; 0684:     sdiv    x10, x9, x20
+54 a5 14 9b        ; 0688:     msub    x20, x10, x20, x9   // a = pop - (pop / a) * a
+69 86 40 f8        ; 068c:     ldr     x9, [x19], #8
+20 01 1f d6        ; 0690:     br      x9
+1f 20 03 d5   ; 0694: nop (padding to 32 bytes)
+1f 20 03 d5   ; 0698: nop (padding to 32 bytes)
+1f 20 03 d5   ; 069c: nop (padding to 32 bytes)
+a2 86 40 f8        ; 06a0:     ldr     x2, [x21], #8       // SYS n: z = pop; y = pop; x = pop;
+a1 86 40 f8        ; 06a4:     ldr     x1, [x21], #8       //        a = host function n (x, y, z)
+a0 86 40 f8        ; 06a8:     ldr     x0, [x21], #8
+69 86 40 f8        ; 06ac:     ldr     x9, [x19], #8
+f0 0a 09 8b        ; 06b0:     add     x16, x23, x9, lsl #2
+00 02 3f d6        ; 06b4:     blr     x16
+f4 03 00 aa        ; 06b8:     mov     x20, x0
+69 86 40 f8        ; 06bc:     ldr     x9, [x19], #8
+20 01 1f d6        ; 06c0:     br      x9

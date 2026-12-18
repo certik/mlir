@@ -8,7 +8,7 @@ documents how every byte was chosen and lets anyone regenerate and diff them.
 
 File layout of seed0 (16384 + 256 bytes):
   0x0000  mach_header_64 + load commands
-  0x0300  __TEXT,__text : the loader (stage0/seed0.s)
+  0x0300  __TEXT,__text : the loader (seed0.s)
   ....    zero padding up to 0x4000 (done by `dd conv=sync` in bootstrap.sh)
   0x4000  __LINKEDIT    : the ad-hoc code signature (seed0-sig.hex)
 macOS on Apple silicon only runs this if: it is code signed (ad-hoc is
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import asmlisting
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-S0 = os.path.join(HERE, '..', 'stage0')
+S0 = os.path.join(HERE, '..', 'stage0', 'macos-arm64')
 PAGE = 0x4000
 BASE = 0x100000000
 CODE_OFF = 0x300
@@ -153,9 +153,9 @@ seed_title = '''# seed0.hex -- the Mach-O header and code of seed0, the bootstra
 # Build (bootstrap.sh):  sed 's/[#;].*//' seed0.hex | xxd -r -p | dd bs=16384 conv=sync
 # i.e. these bytes, zero padded to 16384 bytes, followed by seed0-sig.hex.
 # Every byte is explained by the comment next to it; the loader code is
-# listed instruction by instruction with its assembly (stage0/seed0.s).
+# listed instruction by instruction with its assembly (seed0.s).
 '''
-code_rows = [(None, '__TEXT,__text at file offset 0x300: the loader (stage0/seed0.s)')]
+code_rows = [(None, '__TEXT,__text at file offset 0x300: the loader (seed0.s)')]
 for line in asmlisting.listing(os.path.join(S0, 'seed0.s')).splitlines():
     if line and line[0] in '0123456789abcdef':
         hx, c = line.split(';', 1)

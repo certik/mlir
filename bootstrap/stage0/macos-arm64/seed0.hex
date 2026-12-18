@@ -3,7 +3,7 @@
 # Build (bootstrap.sh):  sed 's/[#;].*//' seed0.hex | xxd -r -p | dd bs=16384 conv=sync
 # i.e. these bytes, zero padded to 16384 bytes, followed by seed0-sig.hex.
 # Every byte is explained by the comment next to it; the loader code is
-# listed instruction by instruction with its assembly (stage0/seed0.s).
+# listed instruction by instruction with its assembly (seed0.s).
 
 # ---- mach_header_64
 cf fa ed fe                                      # magic MH_MAGIC_64
@@ -43,7 +43,7 @@ cf fa ed fe                                      # magic MH_MAGIC_64
 5f 5f 74 65 78 74 00 00 00 00 00 00 00 00 00 00  #   sectname
 5f 5f 54 45 58 54 00 00 00 00 00 00 00 00 00 00  #   segname
 00 03 00 00 01 00 00 00                          #   addr
-c8 00 00 00 00 00 00 00                          #   size
+30 01 00 00 00 00 00 00                          #   size
 00 03 00 00                                      #   offset
 02 00 00 00                                      #   align 2^2
 00 00 00 00                                      #   reloff
@@ -125,54 +125,80 @@ c8 00 00 00 00 00 00 00                          #   size
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 
 
-# ---- __TEXT,__text at file offset 0x300: the loader (stage0/seed0.s)
+# ---- __TEXT,__text at file offset 0x300: the loader (seed0.s)
 1f 08 00 f1                                      # 0000:     cmp     x0, #2              // need at least PROG
-cb 05 00 54                                      # 0004:     b.lt    Lfail
+2b 05 00 54                                      # 0004:     b.lt    Lfail
 f3 03 00 aa                                      # 0008:     mov     x19, x0             // x19 = argc
 f4 03 01 aa                                      # 000c:     mov     x20, x1             // x20 = argv
 80 06 40 f9                                      # 0010:     ldr     x0, [x20, #8]       // open(argv[1], O_RDONLY)
 01 00 80 d2                                      # 0014:     mov     x1, #0
 b0 00 80 d2                                      # 0018:     mov     x16, #5
 01 10 00 d4                                      # 001c:     svc     #0x80
-e2 04 00 54                                      # 0020:     b.cs    Lfail
+42 04 00 54                                      # 0020:     b.cs    Lfail
 f5 03 00 aa                                      # 0024:     mov     x21, x0             // x21 = fd
-00 00 80 d2                                      # 0028:     mov     x0, #0              // mmap(0, 1 GiB, PROT_READ|PROT_WRITE,
-01 00 a8 d2                                      # 002c:     mov     x1, #0x40000000     //      MAP_ANON|MAP_PRIVATE, -1, 0)
-62 00 80 d2                                      # 0030:     mov     x2, #3
-43 00 82 d2                                      # 0034:     mov     x3, #0x1002
-04 00 80 92                                      # 0038:     mov     x4, #-1
-05 00 80 d2                                      # 003c:     mov     x5, #0
-b0 18 80 d2                                      # 0040:     mov     x16, #197
-01 10 00 d4                                      # 0044:     svc     #0x80
-a2 03 00 54                                      # 0048:     b.cs    Lfail
-f6 03 00 aa                                      # 004c:     mov     x22, x0             // x22 = image base
-f7 03 00 aa                                      # 0050:     mov     x23, x0             // x23 = end of data read so far
-e0 03 15 aa                                      # 0054:     mov     x0, x21             // n = read(fd, x23, 1 MiB)
-e1 03 17 aa                                      # 0058:     mov     x1, x23
-02 02 a0 d2                                      # 005c:     mov     x2, #0x100000
-70 00 80 d2                                      # 0060:     mov     x16, #3
-01 10 00 d4                                      # 0064:     svc     #0x80
-a2 02 00 54                                      # 0068:     b.cs    Lfail
-60 00 00 b4                                      # 006c:     cbz     x0, Lloaded         // n == 0: end of file
-f7 02 00 8b                                      # 0070:     add     x23, x23, x0
-f8 ff ff 17                                      # 0074:     b       Lread
-e0 03 16 aa                                      # 0078:     mov     x0, x22             // mprotect(base, size, PROT_READ|PROT_EXEC)
-e1 02 16 cb                                      # 007c:     sub     x1, x23, x22
-a2 00 80 d2                                      # 0080:     mov     x2, #5
-50 09 80 d2                                      # 0084:     mov     x16, #74
-01 10 00 d4                                      # 0088:     svc     #0x80
-82 01 00 54                                      # 008c:     b.cs    Lfail
-e9 03 16 aa                                      # 0090:     mov     x9, x22             // make the instruction cache see the image
-29 7b 0b d5                                      # 0094:     dc      cvau, x9
-29 75 0b d5                                      # 0098:     ic      ivau, x9
-29 01 01 91                                      # 009c:     add     x9, x9, #64
-3f 01 17 eb                                      # 00a0:     cmp     x9, x23
-83 ff ff 54                                      # 00a4:     b.lo    Lflush
-9f 3b 03 d5                                      # 00a8:     dsb     ish
-df 3f 03 d5                                      # 00ac:     isb
-60 06 00 d1                                      # 00b0:     sub     x0, x19, #1         // argc - 1
-81 22 00 91                                      # 00b4:     add     x1, x20, #8         // &argv[1]
-c0 02 1f d6                                      # 00b8:     br      x22                 // run the image
-e0 0d 80 d2                                      # 00bc:     mov     x0, #111            // exit(111)
-30 00 80 d2                                      # 00c0:     mov     x16, #1
-01 10 00 d4                                      # 00c4:     svc     #0x80
+00 00 a8 d2                                      # 0028:     mov     x0, #0x40000000     // x22 = mmap(1 GiB)
+36 00 00 94                                      # 002c:     bl      Lalloc
+c0 03 00 b4                                      # 0030:     cbz     x0, Lfail
+f6 03 00 aa                                      # 0034:     mov     x22, x0             // x22 = image base
+f7 03 00 aa                                      # 0038:     mov     x23, x0             // x23 = end of data read so far
+e0 03 15 aa                                      # 003c:     mov     x0, x21             // n = read(fd, x23, 1 MiB)
+e1 03 17 aa                                      # 0040:     mov     x1, x23
+02 02 a0 d2                                      # 0044:     mov     x2, #0x100000
+70 00 80 d2                                      # 0048:     mov     x16, #3
+01 10 00 d4                                      # 004c:     svc     #0x80
+c2 02 00 54                                      # 0050:     b.cs    Lfail
+60 00 00 b4                                      # 0054:     cbz     x0, Lloaded         // n == 0: end of file
+f7 02 00 8b                                      # 0058:     add     x23, x23, x0
+f8 ff ff 17                                      # 005c:     b       Lread
+e0 03 16 aa                                      # 0060:     mov     x0, x22             // mprotect(base, size, PROT_READ|PROT_EXEC)
+e1 02 16 cb                                      # 0064:     sub     x1, x23, x22
+a2 00 80 d2                                      # 0068:     mov     x2, #5
+50 09 80 d2                                      # 006c:     mov     x16, #74
+01 10 00 d4                                      # 0070:     svc     #0x80
+a2 01 00 54                                      # 0074:     b.cs    Lfail
+e9 03 16 aa                                      # 0078:     mov     x9, x22             // make the instruction cache see the image
+29 7b 0b d5                                      # 007c:     dc      cvau, x9
+29 75 0b d5                                      # 0080:     ic      ivau, x9
+29 01 01 91                                      # 0084:     add     x9, x9, #64
+3f 01 17 eb                                      # 0088:     cmp     x9, x23
+83 ff ff 54                                      # 008c:     b.lo    Lflush
+9f 3b 03 d5                                      # 0090:     dsb     ish
+df 3f 03 d5                                      # 0094:     isb
+60 06 00 d1                                      # 0098:     sub     x0, x19, #1         // argc - 1
+81 22 00 91                                      # 009c:     add     x1, x20, #8         // &argv[1]
+62 00 00 10                                      # 00a0:     adr     x2, Lhost           // the host function table
+c0 02 1f d6                                      # 00a4:     br      x22                 // run the image
+e0 0d 80 d2                                      # 00a8:     mov     x0, #111            // exit(111): falls into the table
+06 00 00 14                                      # 00ac:     b       Lexit
+07 00 00 14                                      # 00b0:     b       Lread_fd
+08 00 00 14                                      # 00b4:     b       Lwrite_fd
+0b 00 00 14                                      # 00b8:     b       Lopen
+08 00 00 14                                      # 00bc:     b       Lclose
+11 00 00 14                                      # 00c0:     b       Lalloc
+30 00 80 d2                                      # 00c4:     mov     x16, #1
+01 10 00 d4                                      # 00c8:     svc     #0x80
+70 00 80 d2                                      # 00cc:     mov     x16, #3
+09 00 00 14                                      # 00d0:     b       Lsyscall
+90 00 80 d2                                      # 00d4:     mov     x16, #4
+07 00 00 14                                      # 00d8:     b       Lsyscall
+d0 00 80 d2                                      # 00dc:     mov     x16, #6
+05 00 00 14                                      # 00e0:     b       Lsyscall
+b0 00 80 d2                                      # 00e4:     mov     x16, #5
+61 00 00 b4                                      # 00e8:     cbz     x1, Lsyscall        // mode 0: O_RDONLY (x1 = 0)
+21 c0 80 d2                                      # 00ec:     mov     x1, #0x601          // O_WRONLY|O_CREAT|O_TRUNC
+82 34 80 d2                                      # 00f0:     mov     x2, #420            // 0644
+01 10 00 d4                                      # 00f4:     svc     #0x80
+43 00 00 54                                      # 00f8:     b.cc    Lok
+e0 03 00 cb                                      # 00fc:     neg     x0, x0              // error: -errno
+c0 03 5f d6                                      # 0100:     ret
+e1 03 00 aa                                      # 0104:     mov     x1, x0
+00 00 80 d2                                      # 0108:     mov     x0, #0
+62 00 80 d2                                      # 010c:     mov     x2, #3
+43 00 82 d2                                      # 0110:     mov     x3, #0x1002
+04 00 80 92                                      # 0114:     mov     x4, #-1
+05 00 80 d2                                      # 0118:     mov     x5, #0
+b0 18 80 d2                                      # 011c:     mov     x16, #197
+01 10 00 d4                                      # 0120:     svc     #0x80
+e3 fe ff 54                                      # 0124:     b.cc    Lok
+00 00 80 d2                                      # 0128:     mov     x0, #0
+c0 03 5f d6                                      # 012c:     ret

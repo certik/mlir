@@ -11,8 +11,10 @@
 //
 // The overall design (tokenizer, preprocessor with hide sets, recursive
 // descent parser producing a typed AST, stack machine code generator)
-// follows Rui Ueyama's chibicc. The code generator writes machine code
-// directly into a buffer; cc1 is its own assembler and linker.
+// follows Rui Ueyama's chibicc. The code generator (cc1_gen.c) emits a
+// stack machine IR whose core is the op set of the bootstrap VM; a backend
+// (cc1_arm64.c) turns it into machine code in a buffer: cc1 is its own
+// assembler and linker. A new target needs only a new backend.
 //
 // Since cc1 compiles every function of the final program, it uses its own
 // calling convention: arguments are pushed on the stack in 16 byte slots
@@ -22,14 +24,18 @@
 // A va_list is simply a pointer to the next argument slot.
 //
 // The files cc1_*.c are concatenated in this order: defs, proto, util, lex,
-// pp, type, parse, gen, main.
+// pp, type, parse, gen, arm64, main.
 
-long rt_read(long fd, char *buf, long n);
-long rt_write(long fd, char *buf, long n);
-long rt_open(char *path, long flags, long mode);
-long rt_close(long fd);
-void rt_exit(long code);
-char *rt_alloc(long n);
+// The host functions (see stage1/VM.md): the only way cc1 talks to the
+// operating system. cc0 and cc1 compile calls to them specially; with an
+// ordinary C compiler, stage1/host_libc.c implements them.
+long host_exit(long code);
+long host_read(long fd, char *buf, long n);
+long host_write(long fd, char *buf, long n);
+long host_open(char *path, long mode);     // mode 0: read, 1: write (create, truncate)
+long host_close(long fd);
+char *host_alloc(long n);                   // n zero bytes, or 0
+
 
 // ------------------------------------------------------------ tokens
 
@@ -310,8 +316,15 @@ struct Fixup {
 
 enum { FX_BL, FX_ADRP_ADD_CODE, FX_DATA_ADDR };
 
-enum { BI_SQRT, BI_SQRTF, BI_CTZLL, BI_UNREACHABLE, BI_SYSCALL6, BI_EXPECT,
-       BI_FABS, BI_CLZLL, BI_POPCOUNTLL, BI_TRAP, BI_FRAME };
+enum { BI_SQRT, BI_SQRTF, BI_CTZLL, BI_UNREACHABLE, BI_EXPECT,
+       BI_FABS, BI_CLZLL, BI_POPCOUNTLL, BI_TRAP, BI_FRAME,
+       BI_HOST = 100 };            // host function n is BI_HOST + n
+
+// IR binary operators (see cc1_gen.c); the floating point ones come last.
+enum { IR_ADD, IR_SUB, IR_MUL, IR_DIV, IR_DIVU, IR_MOD, IR_MODU, IR_AND,
+       IR_OR, IR_XOR, IR_SHL, IR_SHR, IR_SHRU, IR_EQ, IR_NE, IR_LT, IR_LTU,
+       IR_LE, IR_LEU, IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV, IR_FEQ, IR_FNE,
+       IR_FLT, IR_FLE };
 
 // ------------------------------------------------------------ globals
 

@@ -788,9 +788,9 @@ struct Token *skip_cond_incl(struct Token *t) {
 
 long file_exists(char *path) {
     long fd;
-    fd = rt_open(path, 0, 0);
+    fd = host_open(path, 0);
     if (fd < 0) return 0;
-    rt_close(fd);
+    host_close(fd);
     return 1;
 }
 

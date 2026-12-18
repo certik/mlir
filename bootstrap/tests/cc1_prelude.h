@@ -4,8 +4,8 @@ typedef __builtin_va_list va_list;
 #define va_start(ap, x) __builtin_va_start(ap, x)
 #define va_arg(ap, t) __builtin_va_arg(ap, t)
 #define va_end(ap) __builtin_va_end(ap)
-static long sys_write(int fd, const char *p, long n) { return __builtin_syscall6(4, fd, (long)p, n, 0, 0, 0); }
-static void sys_exit(int c) { __builtin_syscall6(1, c, 0, 0, 0, 0, 0); }
+static long sys_write(int fd, const char *p, long n) { return host_write(fd, (char *)p, n); }
+static void sys_exit(int c) { host_exit(c); }
 #else
 #include <stdarg.h>
 #include <unistd.h>
