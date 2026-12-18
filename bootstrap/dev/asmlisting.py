@@ -17,7 +17,7 @@ usage: asmlisting.py FILE.s            -> hex0 listing on stdout
        asmlisting.py --hex1 FILE.s     -> hex1 listing on stdout
        asmlisting.py --bytes FILE.s    -> raw machine code on stdout
 """
-import os, re, struct, subprocess, sys, tempfile
+import ast, os, re, struct, subprocess, sys, tempfile
 
 def text_bytes(path):
     with tempfile.TemporaryDirectory() as d:
@@ -48,7 +48,7 @@ def listing_hex1(path):
     lines = open(path).read().splitlines()
     labels = {}
     for line in lines:
-        m = LABEL.match(line.strip())
+        m = LABEL.match(line.split('//')[0].strip())
         if m:
             labels[m.group(1)] = len(labels) + 1
     out, pc = [], 0
@@ -59,8 +59,8 @@ def listing_hex1(path):
             out.append('')
         elif s.startswith('//'):
             out.append('#' + s[2:])
-        elif LABEL.match(s):
-            name = LABEL.match(s).group(1)
+        elif LABEL.match(body):
+            name = LABEL.match(body).group(1)
             out.append(':%-10d # %s (offset 0x%04x)' % (labels[name], name, pc))
         elif body.startswith('.p2align'):
             n = 1 << int(body.split()[1])
@@ -70,6 +70,18 @@ def listing_hex1(path):
                 assert w == bytes.fromhex('1f2003d5'), w
                 out.append('%s   ; %04x: nop (padding to %d bytes)' % (' '.join('%02x' % b for b in w), pc, n))
                 pc += 4
+        elif body.startswith('.asci') or (body.startswith('.word') and ',' in body):
+            # data: listed 16 bytes to a line, the source line on the first
+            if body.startswith('.word'):
+                n = 4 * len(body[5:].split(','))
+            else:
+                n = len(ast.literal_eval(body.split(None, 1)[1])) + body.startswith('.asciz')
+            first = True
+            for k in range(pc, pc + n, 16):
+                hx = ' '.join('%02x' % b for b in code[k:min(k + 16, pc + n)])
+                out.append('%-47s ; %04x: %s' % (hx, k, line.strip() if first else ''))
+                first = False
+            pc += n
         else:
             w = bytearray(code[pc:pc + 4])
             fix = ''
