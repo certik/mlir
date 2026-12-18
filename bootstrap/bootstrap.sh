@@ -88,7 +88,7 @@ SEED="$O/seed0"
 # Run a T program: seed0 runs t.fs (Forth), which compiles and runs it, or
 # with the T kernel seed0 interprets it.
 if [ "$KERNEL" = forth ]; then
-    T() { "$SEED" "$B/stage1/t_cc.c" "$@"; }
+    T() { "$SEED" "$B/stage1/t0_cc.c" "$B/stage1/t1_cc.c" "$@"; }
 else
     T() { "$SEED" "$@"; }
 fi

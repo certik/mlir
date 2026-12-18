@@ -77,7 +77,11 @@ static void o(void) {
 #define XT_PRIM(name) static long _xt_##name[2] = { FC_CALL, (long)name };
 void ldb(void); void div_(void); void sub(void); void or_(void); void eq(void);
 void st_t(void); void stb_t(void); void noop(void);
+void b_ld(void); void b_st(void); void b_sys(void);
+void b_here(void); void b_emit(void); void b_xt(void); void b_exec(void);
 XT_PRIM(b) XT_PRIM(e) XT_PRIM(f) XT_PRIM(g) XT_PRIM(h)
 XT_PRIM(i) XT_PRIM(j) XT_PRIM(k) XT_PRIM(l) XT_PRIM(m)
 XT_PRIM(ldb) XT_PRIM(div_) XT_PRIM(sub) XT_PRIM(or_) XT_PRIM(eq)
 XT_PRIM(st_t) XT_PRIM(stb_t) XT_PRIM(noop)
+XT_PRIM(b_ld) XT_PRIM(b_st) XT_PRIM(b_sys)
+XT_PRIM(b_here) XT_PRIM(b_emit) XT_PRIM(b_xt) XT_PRIM(b_exec)

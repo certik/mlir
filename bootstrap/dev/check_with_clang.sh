@@ -51,7 +51,7 @@ for k in forth t; do
     fi
     chmod +x "$C/seed0-$k"
     run=""
-    [ "$k" = forth ] && run="$S/t_cc.c"
+    [ "$k" = forth ] && run="$S/t0_cc.c $S/t1_cc.c"
     # shellcheck disable=SC2086
     "$C/seed0-$k" $run "$S/cc_s.c" < "$S/cc0.c" | cmp - "$O/cc0.vm"
     # shellcheck disable=SC2086
