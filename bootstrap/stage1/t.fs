@@ -51,47 +51,32 @@ _ drop dup 0branch @ ! c@ c! + and * / < >r r> sys vars : exit ;
   drop drop drop r> ;
 
 \ ---------------------------------------------------------------- tokens
-\ next reads the next token of the T program at p: tk is 0 (the end),
-\ 1 (a number or 'c', value tv), 2 (a string, tv its address: it is
-\ 0-terminated in place), 3 (a name, tv the hash of it), else the
-\ character (tv 0). A name is known only by its hash, as in seed0.
+\ next reads the next whitespace-delimited token of the T program at p:
+\ tk is 0 (end), 1 (number/'c', value tv), 2 (string, addr tv), else the
+\ token's hash (tv = tk; single-char punctuation hashes to its ASCII code).
 
 variable p
 variable tk
 variable tv
 : ch p @ c@ ;
 : adv p @ 1 + p ! ;
-: idch ( c -- f ) dup 48 58 in over 65 91 in or over 97 123 in or swap 95 = or ;
 : skipline begin ch dup 10 = swap 0= or 0= while adv repeat ;
-: num 0 begin ch 48 58 in while 10 * ch 48 - + adv repeat tv ! 1 tk ! ;
-: str adv p @ tv ! begin ch 34 = 0= while adv repeat 0 p @ c! adv 2 tk ! ;
-: name 0 begin ch idch while 1099511628211 * ch + adv repeat tv ! 3 tk ! ;
 : next
-  ch 0= if 0 tk ! exit then
-  ch 33 < if adv next exit then
+  begin ch dup 0= if tk ! exit then 33 < while adv repeat
   ch 35 = if skipline next exit then                     \ # ...
   ch 47 = p @ 1 + c@ 47 = and if skipline next exit then \ // ...
-  ch 48 58 in if num exit then
+  ch 34 = if adv p @ tv ! begin ch 34 = 0= while adv repeat 0 p @ c! adv 2 tk ! exit then
   ch 39 = if p @ 1 + c@ tv ! p @ 3 + p ! 1 tk ! exit then
-  ch 34 = if str exit then
-  ch idch if name exit then
-  ch tk ! 0 tv ! adv ;
+  ch 48 58 in if 0 begin 32 ch < while 10 * ch 48 - + adv repeat tv ! 1 tk ! exit then
+  0 begin 32 ch < while 1099511628211 * ch + adv repeat dup tv ! tk ! ;
 
 \ hashof NAME: the hash of NAME (read from the Forth source)
 : hashof ( -- h ) src @ p ! next p @ src ! tv @ ;
-hashof start constant kstart
-hashof ld constant kld
-hashof st constant kst
-hashof ldb constant kldb
-hashof stb constant kstb
-hashof sys constant ksys
-hashof long constant klong
-hashof if constant kif
-hashof else constant kelse
-hashof while constant kwhile
-hashof return constant kreturn
-hashof S constant kS
-hashof argv constant kargv
+hashof start constant kstart   hashof ld constant kld       hashof st constant kst
+hashof ldb constant kldb       hashof stb constant kstb     hashof sys constant ksys
+hashof long constant klong     hashof if constant kif       hashof else constant kelse
+hashof while constant kwhile   hashof return constant kreturn
+hashof S constant kS           hashof argv constant kargv   hashof == constant keq
 
 \ The symbols: 32 bytes each, [hash] [value] [code] [body], found by the
 \ hash. The value is the variable; [value] [code] [body] is the xt of the
@@ -118,12 +103,12 @@ variable kp                         \ the constant words of lit,
   tk @ 1 = tk @ 2 = or if tv @ lit, next exit then
   tk @ 40 = if next expr next exit then
   tv @ sym next tk @ 40 = if call exit then 8 + lit, lit @ , ;
-\ op: the operator at tk, or 0 (== is two = tokens)
+\ op: the operator at tk, or 0
 : op ( -- xt )
   tk @ 43 = if lit + exit then tk @ 45 = if lit - exit then
   tk @ 42 = if lit * exit then tk @ 47 = if lit / exit then
   tk @ 38 = if lit and exit then tk @ 124 = if lit or exit then
-  tk @ 60 = if lit < exit then tk @ 61 = if next lit = exit then 0 ;
+  tk @ 60 = if lit < exit then tk @ keq = if lit = exit then 0 ;
 : expr unary op dup if next unary , exit then drop ;
 
 \ A function returns by a branch to its end; rets chains these branches.
