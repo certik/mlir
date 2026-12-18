@@ -1,0 +1,38 @@
+# t-sig.hex -- the ad-hoc code signature of seed0 with the t kernel, at
+# file offset 0x4000.
+#
+# It only holds SHA-256 hashes of the four 4096-byte pages that precede it,
+# so that the kernel agrees to run seed0. Each hash can be checked with the
+# command shown next to it.
+fa de 0c c0                                      # SuperBlob magic CSMAGIC_EMBEDDED_SIGNATURE (big endian from here on)
+00 00 00 f2                                      # SuperBlob length
+00 00 00 01                                      # count: 1 blob
+00 00 00 00 00 00 00 14                          # index[0]: type CSSLOT_CODEDIRECTORY, offset 20
+fa de 0c 02                                      #   CodeDirectory magic
+00 00 00 de                                      #   length
+00 02 04 00                                      #   version
+00 00 00 02                                      #   flags CS_ADHOC
+00 00 00 5e                                      #   hashOffset
+00 00 00 58                                      #   identOffset
+00 00 00 00                                      #   nSpecialSlots
+00 00 00 04                                      #   nCodeSlots: 4 pages of 4096 bytes
+00 00 40 00                                      #   codeLimit: everything before the signature
+20 02 00 0c                                      #   hashSize 32, hashType SHA-256, platform 0, pageSize 2^12
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  #   spare2, scatterOffset, teamOffset, spare3
+00 00 00 00 00 00 00 00                          #   codeLimit64
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00  #   execSegBase 0, execSegLimit 0x4000, execSegFlags CS_EXECSEG_MAIN_BINARY
+00 00 00 00 00 00 00 01                         
+73 65 65 64 30 00                                #   identifier "seed0"
+5c c7 2d cb 7d 49 f1 e5 d9 61 05 d6 b8 b8 a9 6d  #   SHA-256 of file bytes 0x0000..0x1000: check with
+#     head -c 4096 seed0 | tail -c 4096 | shasum -a 256
+f6 f9 d0 8a 96 bb d0 63 e2 5e ae 2c 6b 74 c6 f3 
+ad 7f ac b2 58 6f c6 e9 66 c0 04 d7 d1 d1 6b 02  #   SHA-256 of file bytes 0x1000..0x2000: check with
+#     head -c 8192 seed0 | tail -c 4096 | shasum -a 256
+4f 58 05 ff 7c b4 7c 7a 85 da bd 8b 48 89 2c a7 
+ad 7f ac b2 58 6f c6 e9 66 c0 04 d7 d1 d1 6b 02  #   SHA-256 of file bytes 0x2000..0x3000: check with
+#     head -c 12288 seed0 | tail -c 4096 | shasum -a 256
+4f 58 05 ff 7c b4 7c 7a 85 da bd 8b 48 89 2c a7 
+ad 7f ac b2 58 6f c6 e9 66 c0 04 d7 d1 d1 6b 02  #   SHA-256 of file bytes 0x3000..0x4000: check with
+#     head -c 16384 seed0 | tail -c 4096 | shasum -a 256
+4f 58 05 ff 7c b4 7c 7a 85 da bd 8b 48 89 2c a7 
+00 00 00 00 00 00 00 00 00 00 00 00 00 00        # zero padding
