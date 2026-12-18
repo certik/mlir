@@ -89,14 +89,12 @@ o R { 1 [ w b c ? ( Z B e c ( 0 E E e E e 8 e 4 e 2 e 1 e 0 0 j )
 
 \ Initialize V2 (128 bytes at here), move H to T+2MiB (constant pool), register primitives, and enter R.
 o _ H c Z C e d H c 4 5 e H d H c / d 0 / 8 e d V 8 e c / C e d T 2 5 5 5 5 e H d
-    r a p r b p r z p r c p r d p r v p r e p r f p r g p r & p r y p r h p r i p r j p r / p r : p r k p
+    r a p r b p r S p r r p r z p r c p r d p r v p r e p r f p r g p r & p r y p r h p r i p r j p r / p r : p r k p
     r ; w b h O c O d S 8 e c S 8 e d A i C e d R q
 
-_ drop dup 0branch @ ! c@ + nand u2/ and 0< >r r> sys vars : exit ;
+_ drop dup swap lit 0branch @ ! c@ + nand u2/ and 0< >r r> sys vars : exit ;
 
-: swap vars 32 + ! vars 40 + ! vars 32 + @ vars 40 + @ ;
 : over >r dup r> swap ;
-: lit r> dup 8 + >r @ ;
 : , vars @ ! vars @ 8 + vars ! ;
 : immediate 10 vars 16 + @ 24 + ! ;
 : if lit 0branch , vars @ 0 , ; immediate
