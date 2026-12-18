@@ -2,21 +2,21 @@
 //
 // Runs a Forth-C program (stage1/t_cc.c, valid C with fc.h), which compiles T
 // programs (cc_s.c, vm2arm.c) to threaded code and runs them.
-// Delimiters: whitespace (<= ' '), '(', ')', ';', '{'. Comments: '#' and '//' to '\n'.
+// Delimiters: whitespace (<= ' '), '(', ')', ';', '{'. Comments: '#' to '\n'.
 //
-// 28 primitives registered at consecutive ASCII slots '_' (95) .. '}' (125),
+// 25 primitives registered at consecutive ASCII slots 'a' (97) .. '}' (125),
 // zero string table (for 1-char word c, DJB2 hash is c):
-//   _ push(nop)  a drop  b dup  c jz  d jmp  e lit  f ld  g st  h ldb  i stb
+//   a drop  b dup  c jz  d jmp  e lit  f ld  g st  h ldb  i stb
 //   j add  k and_  l mul  m div_  n lt  o tor  p rfr  q sys  r vars  s ret  t exec
-//   u void(:)  v VAR  w FWD  x XT  y IF  z THEN  } end(;)
-// Immediate flag = 1 on: _ w x y z } (encoded in bit 7 of Soffsets).
+//   u void(:)  v unused  w push(nop)  x XT  y IF  z THEN  } end(;)
+// Immediate flag = 1 for all slots >= 'w' (w x y z }).
 Lforth:
     mov     x28, x2             // host table
     mov     x0, x1              // data stack starts with argv
     add     x23, x3, #0x800, lsl #12
     add     x24, x23, #1024, lsl #12
     add     x20, x23, #3072, lsl #12
-    add     x1, x23, #128       // here
+    add     x1, x23, #160       // here (V+80..V+159 free for globals)
     str     x1, [x23]
     str     x3, [x23, #24]      // src = FILE
     add     x1, x23, #72        // [V+64] = V+72, [V+72] = Linterp
@@ -25,14 +25,14 @@ Lforth:
     mov     x14, #10
     adr     x27, Ldocol
     adr     x22, Soffsets
-    add     x1, x24, #('_' * 32)
-    mov     x6, #'_'
+    add     x1, x24, #('a' * 32)
+    mov     x6, #'a'
 Linit:
     ldrb    w5, [x22], #1
     cbz     w5, Linterp
-    lsr     x7, x5, #7          // bit 7 = immediate flag (0 or 1)
-    and     x5, x5, #0x7f
     add     x4, x27, x5, lsl #2
+    cmp     x6, #'w'
+    cset    x7, ge              // flag = 1 for >= 'w'
     stp     x4, x23, [x1]
     stp     x6, x7, [x1, #16]
     add     x6, x6, #1
@@ -88,12 +88,6 @@ Lword_skip:
     cbz     w9, Lbye
     cmp     w9, #'#'
     b.eq    Lword_eol
-    cmp     w9, #'/'
-    b.ne    Lword_chk
-    ldrb    w12, [x16]
-    cmp     w12, #'/'
-    b.eq    Lword_eol
-Lword_chk:
     bl      Ldelim
     b.eq    Lword_skip
     mov     x10, #0
@@ -222,17 +216,6 @@ Pvoid:                          // u: void NAME() {
     mov     x2, #1
     str     x2, [x23, #8]
     b       Lnext
-Pvar:                           // v: VAR(NAME);
-    bl      Lword
-    adr     x4, Pconst
-    ldr     x2, [x23]
-    stp     x4, x2, [x8]
-    add     x2, x2, #8
-    str     x2, [x23]
-    b       Lnext
-Pfwd:                           // w: FWD(NAME); (immediate)
-    bl      Lword
-    b       Lnext
 Pxt:                            // x: XT(NAME) (immediate)
     add     x8, x24, #('e' * 32)
     bl      Lemit
@@ -258,11 +241,10 @@ Pend:                           // }: end function (immediate)
     b       Lnext
 
 Soffsets:
-    .byte   ((Lnext-Ldocol)/4)|0x80, (Lnext-Ldocol)/4                                            // _ `
     .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pbranch-Ldocol)/4, (Plit-Ldocol)/4 // a b c d e
-    .byte   (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4, (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4         // f g h i
-    .byte   (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4, (Pdiv-Ldocol)/4, (Plt-Ldocol)/4   // j k l m n
+    .byte   (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4, (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4               // f g h i
+    .byte   (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4, (Pdiv-Ldocol)/4, (Plt-Ldocol)/4         // j k l m n
     .byte   (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pconst-Ldocol)/4, (Pexit-Ldocol)/4, (Pexec-Ldocol)/4 // o p q r s t
-    .byte   (Pvoid-Ldocol)/4, (Pvar-Ldocol)/4                                                    // u v
-    .byte   ((Pfwd-Ldocol)/4)|0x80, ((Pxt-Ldocol)/4)|0x80, ((Pif-Ldocol)/4)|0x80, ((Pthen-Ldocol)/4)|0x80 // w x y z
-    .byte   (Lnext-Ldocol)/4, (Lnext-Ldocol)/4, ((Pend-Ldocol)/4)|0x80, 0                        // { | } end
+    .byte   (Pvoid-Ldocol)/4, (Lnext-Ldocol)/4, (Lnext-Ldocol)/4                                       // u v w(push)
+    .byte   (Pxt-Ldocol)/4, (Pif-Ldocol)/4, (Pthen-Ldocol)/4                                           // x y z
+    .byte   (Lnext-Ldocol)/4, (Lnext-Ldocol)/4, (Pend-Ldocol)/4, 0                                     // { | } end
