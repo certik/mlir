@@ -6,25 +6,24 @@ one Forth program, `stage1/t.fs`, which bootstraps a multi-character hash-table
 Forth with decimal numbers on top of the kernel's 19 single-character
 primitives, and then compiles a T program (`T.md`) to threaded code and runs it.
 
-The kernel itself has **19 single-character primitives** (`a`..`s`), a 1-char
-whitespace-skipping outer loop, and `:` / `;` compilation — but **no hash
-table, no string table, and no decimal number parser**. That keeps the
-hand-written machine code small (~460–480 bytes) while keeping the full
-stage 0 → stage 2 bootstrap under 0.5 seconds and `t.fs` concise and
-platform-independent.
+The kernel itself has **19 primitives** registered under single-character names
+`a`..`s` (so no string table is needed: for a 1-char word `c`, its DJB2 hash is
+just `c`), a multi-character DJB2 hash-table outer loop, unsigned decimal
+number parsing, and `:` / `;` compilation. That keeps the hand-written machine
+code small (~552–567 bytes) while keeping the full stage 0 → stage 2 bootstrap
+at ~0.37 seconds and `t.fs` at ~182 lines with only a 6-line alias prelude.
 
 ## Cells, words and threads
 
 * A cell is 8 bytes, little endian. Arithmetic wraps modulo 2^64.
-* A **word** is a 32-byte record (`dict + 32 * c` for the 1-char dictionary,
-  and the same 32-byte layout for `t.fs`'s multi-char hash table), and its
-  address is its **execution token** (xt):
+* A **word** is a 32-byte record in a 65536-slot DJB2 hash table at `dict`
+  (`V + 4 MiB`), and its address is its **execution token** (xt):
 
   | offset | contents |
   |---|---|
   | 0 | its **code**: the machine address that runs it |
   | 8 | its **body**: for a colon definition, the address of its thread; for a constant (`Pconst`), its value |
-  | 16 | free for programs (used for the word's hash in `t.fs`) |
+  | 16 | its **hash**: 64-bit DJB2 hash (`h = h * 33 + c`) |
   | 24 | **flag**: `0` for a normal word, nonzero for an **immediate** word |
 
 * A **thread** (the body of a colon definition) is a list of xts, run one
@@ -36,8 +35,11 @@ platform-independent.
 ## The source and the outer interpreter
 
 * The source is FILE, followed by zero bytes. The kernel skips bytes `<= ' '`
-  (exiting with the top of the data stack on `0`) and takes the next single
-  byte `c` as a word, looking it up at `dict + 32 * c`.
+  (exiting with the top of the data stack on `0`), reads a whitespace-delimited
+  word, hashes it with DJB2 (`h = h * 33 + c`), and looks it up by linear
+  probing in `dict` starting at `(h & 0xffff) * 32`.
+* If the word is undefined (`[xt + 0] == 0`), it is treated as an unsigned
+  decimal number and initialized in place as a `Pconst` word.
 * If `state` (`[V + 8]`) is `0`, or the word's `flag` (`[xt + 24]`) is
   nonzero, the kernel runs the word. Otherwise it compiles `xt` at `here`
   (`[V + 0]`) and advances `here` by 8.
@@ -71,7 +73,7 @@ Assigned to consecutive ASCII letters `'a'`..`'s'`. Stack effects are written
 | `f` | `c@` | `( a -- b )` | load an unsigned byte (zero-extended) |
 | `g` | `c!` | `( b a -- )` | store the low byte |
 | `h` | `+` | `( a b -- a+b )` | modulo 2^64 |
-| `i` | `nand` | `( a b -- ~(a&b) )` | bitwise NAND |
+| `i` | `and` | `( a b -- a&b )` | bitwise AND |
 | `j` | `*` | `( a b -- a*b )` | modulo 2^64 |
 | `k` | `/` | `( a b -- a/b )` | signed 64-bit division, truncating toward zero |
 | `l` | `<` | `( a b -- f )` | signed `<`: `1` if `a < b`, else `0` |
@@ -79,7 +81,7 @@ Assigned to consecutive ASCII letters `'a'`..`'s'`. Stack effects are written
 | `n` | `r>` | `( -- a )` | from the return stack |
 | `o` | `sys` | `( n a b c -- r )` | host function n with arguments a, b, c (see `VM.md`) |
 | `p` | `vars` | `( -- V )` | push `V` (implemented with `Pconst`, whose code reads `[xt + 8]`) |
-| `q` | `:` | `( -- )` | read next 1-char word, start a colon definition at `here`, set `latest` and `state = 1` |
+| `q` | `:` | `( -- )` | read next word, start a colon definition at `here`, set `latest` and `state = 10` |
 | `r` | `exit` | `( -- )` | return from the colon definition |
 | `s` | `;` | `( -- )` | immediate: compile `exit` (`r`) and set `state = 0` |
 

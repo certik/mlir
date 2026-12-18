@@ -1,73 +1,12 @@
-q ~ b i s
-q M p b ~ i s
-q 0 M ~ s
-q 1 M 0 l s
-q 2 1 1 h s
-q 4 2 2 h s
-q 8 4 4 h s
-q A 8 2 h s
-q B 8 8 h s
-q C B 8 h s
-q E B B h s
-q F E 8 h s
-q L n b 8 h m d s
-q # q L p d p B h d e p B h d 8 h e 0 p 8 h e s
-E # E  F # F
-q S p E h e p F h e p E h d p F h d s
-q O m b n S s
-q , p d e p d 8 h p e s
-q I A p B h d C h e s
-q ( L c , p d 0 , s I
-q ) p d S e s I
-q J n d m s
-q U L J , p d 0 , S p d S e s I
-q { p d s I
-q [ L c , p d 0 , S s I
-q ] L J , , p d S e s I
-q - ~ 1 h h s
-q = - ( 0 r ) 1 s
-q Z ( 0 r ) 1 s
-q \ { p C h d b 1 h p C h e f A = Z [ ] s I
-
-\ ------------------------------------------------------------ 1-char -> multi-char Forth
-\ The 30 lines above define a minimal 1-char Forth on top of the kernel's 19
-\ primitives (a..s: drop dup 0branch @ ! c@ c! + nand * / < >r r> sys vars : exit ;):
-\   ~ not  M -1  0..F constants  S swap  O over  L lit  , compile  I immediate
-\   ( if  U else  ) then  { begin  [ while  ] repeat  - = Z(0=)  \ comment
-\ Next we build a 65536-slot multi-character hash-table Forth and switch to it.
-
-q & i ~ s                                       \ and ( a b -- a&b )
-q Q r s                                         \ 1-cell stub for execute
-q ! L Q 8 h d e Q s                             \ execute ( xt -- )
-p E E h B h h # Y                             \ Y = V+80 (scratch cells for w)
-p B B j b j B j h B B j B j h # T             \ T = V + 4MiB + 4KiB (hash table)
-B B j b j 1 - # %                             \ % = 0xffff (hash mask)
-E 1 h # $                                     \ $ = 33 (DJB2 hash multiplier)
-
-\ w ( -- xt ): read next whitespace-delimited word from V+24 (src), hash with
-\ DJB2 (h*33+c) into T (32-byte slots: [0 code][8 body][16 hash][24 flag]),
-\ and parse decimal value into Y+8 (Y+16 = non-digit flag).
-q w p C h d { b f b Z ( a a 0 S 0 0 o ) E 1 h l [ 1 h ]
-    0 Y e 0 Y 8 h e 0 Y B h e
-    { b f b E S l [ b Y d $ j h Y e E B h - b Y 8 h d A j h Y 8 h e b 0 l ( 1 Y B h e ) A l Z ( 1 Y B h e ) 1 h ]
-    a 1 h p C h e
-    Y d % & E j T h { b B h d b Y d = Z [ b Z ( a Y d O B h e r ) a E h ] a s
-
-\ Multi-char : and ;, P (register 1-char word into hash table), and outer loop R.
-q : w L ~ d O e p d O 8 h e b p B h e A p 8 h e a s
-q ; L r p d e p d 8 h p e 0 p 8 h e s
-q P w O d O e S 8 h d S 8 h e s
-q R { 1 [ w b d Z ( Y B h d ( 0 8 8 j E h A h 4 h 1 h 0 0 o ) L p d O e Y 8 h d O 8 h e )
-          p 8 h d O C h d S l ( p d e p d 8 h p e U ! ) ] s
-
-\ Register the 19 primitives (+ and) in the hash table and enter multi-char Forth R.
-q _ L a P L b P L c P L d P L e P L f P L g P L h P L & P L j P L k P L l P L m P L n P L o P L p P L : P L r P
-    L ; w b m O d O e S 8 h d S 8 h e A n C h e R s
-
+q lit n b 8 h m d s
+q alias q b d p 16 h d e 8 h d p 16 h d 8 h e 0 p 8 h e s
+q _ lit a alias lit b alias lit c alias lit d alias lit e alias lit f alias
+    lit g alias lit h alias lit i alias lit j alias lit k alias lit l alias
+    lit m alias lit n alias lit o alias lit p alias lit q alias lit r alias
+    lit r 32 h alias 10 p 16 h d 24 h e s
 _ drop dup 0branch @ ! c@ c! + and * / < >r r> sys vars : exit ;
 
 : swap vars 32 + ! vars 40 + ! vars 32 + @ vars 40 + @ ;
-: lit r> dup 8 + >r @ ;
 : , vars @ ! vars @ 8 + vars ! ;
 : immediate 10 vars 16 + @ 24 + ! ;
 : if lit 0branch , vars @ 0 , ; immediate

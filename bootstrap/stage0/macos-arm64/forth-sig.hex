@@ -23,9 +23,9 @@ fa de 0c 02                                      #   CodeDirectory magic
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00  #   execSegBase 0, execSegLimit 0x4000, execSegFlags CS_EXECSEG_MAIN_BINARY
 00 00 00 00 00 00 00 01                         
 73 65 65 64 30 00                                #   identifier "seed0"
-50 43 a2 c1 0d cc c2 25 cf cb 20 50 f5 5c f9 6a  #   SHA-256 of file bytes 0x0000..0x1000: check with
+2e a9 8c e6 c2 cb 41 84 13 41 96 35 10 0b 02 f9  #   SHA-256 of file bytes 0x0000..0x1000: check with
 #     head -c 4096 seed0 | tail -c 4096 | shasum -a 256
-18 da b2 10 19 36 14 48 56 5a 4b 53 01 7b 80 51 
+b2 52 6a 47 f1 95 53 05 cd 40 d8 fe 56 d3 b0 af 
 ad 7f ac b2 58 6f c6 e9 66 c0 04 d7 d1 d1 6b 02  #   SHA-256 of file bytes 0x1000..0x2000: check with
 #     head -c 8192 seed0 | tail -c 4096 | shasum -a 256
 4f 58 05 ff 7c b4 7c 7a 85 da bd 8b 48 89 2c a7 
