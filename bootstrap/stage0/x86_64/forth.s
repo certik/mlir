@@ -2,14 +2,14 @@
 #
 # Runs a Forth-C program (stage1/t_cc.c, valid C with fc.h), which compiles T
 # programs (cc_s.c, vm2x64.c) to threaded code and runs them.
-# Delimiters: whitespace (<= ' '), '(', ')', ';', '{'. Comments: '#' to '\n'.
+# Undefined non-digit words (such as '(', ')', ';', '{', 'N', '#include', '"fc.h"')
+# are ignored as immediate no-ops; undefined digit-starting words become Pconst.
 #
-# 25 primitives registered at consecutive ASCII slots 'a' (97) .. '}' (125),
-# zero string table (for 1-char word c, DJB2 hash is c):
-#   a drop  b dup  c jz  d jmp  e lit  f ld  g st  h ldb  i stb
-#   j add  k and_  l mul  m div_  n lt  o tor  p rfr  q sys  r vars  s ret  t exec
-#   u void(:)  v unused  w push(nop)  x XT  y IF  z THEN  } end(;)
-# Immediate flag = 1 for all slots >= 'w' (w x y z }).
+# 21 primitives registered at 'a'..'u' (zero string table, 1-byte delta offsets)
+# plus '}' (ASCII 125 = end function):
+#   a drop  b dup  c jz  d @  e !  f c@  g c!  h +  i and  j *  k /  l <
+#   m >r  n r>  o sys  p vars(Pconst)  q exit  r void(:)  s XT  t IF  u THEN  } end(;)
+# Immediate flag = 1 for >= 's' (s t u }).
 .intel_syntax noprefix
 Lforth:
     mov     rbp, rdx            # host table
@@ -23,32 +23,36 @@ Lforth:
     lea     rdx, [r13 + 72]     # [V+64] = V+72, [V+72] = Linterp
     mov     [r13 + 64], rdx
     lea     r12, [rip + Ldocol]
-    lea     rax, [r12 + Linterp - Ldocol]
+    lea     rax, [rip + Linterp]
     mov     [rdx], rax
-    lea     rsi, [r12 + Soffsets - Ldocol]
+    lea     rsi, [rip + Soffsets]
     lea     rdi, [r15 + 'a' * 32]
+    mov     rcx, r12
     mov     edx, 'a'
 Linit:
     xor     eax, eax
-    lodsw
-    test    eax, eax
-    jz      Linterp
-    add     rax, r12
-    stosq                       # [rdi+0] = code
-    mov     [rdi], r13          # [rdi+8] = body (V, for vars)
-    mov     [rdi + 8], rdx      # [rdi+16] = hash ('a'..'}')
-    xor     ecx, ecx
-    cmp     edx, 'w'
-    setge   cl
-    mov     [rdi + 16], rcx     # [rdi+24] = flag (1 for >= 'w')
+    lodsb
+    test    al, al
+    jz      Linit_skip
+    add     rcx, rax
+    mov     [rdi], rcx          # [rdi+0] = code
+    mov     [rdi + 8], r13      # [rdi+8] = body (V, for vars)
+    mov     [rdi + 16], rdx     # [rdi+16] = hash ('a'..'}')
+    cmp     dl, 's'
+    setge   al
+    mov     [rdi + 24], rax     # [rdi+24] = flag (1 for s t u })
+Linit_skip:
     inc     edx
-    add     rdi, 24
-    jmp     Linit
+    add     rdi, 32
+    cmp     dl, '}' + 1
+    jne     Linit
 
 Linterp:
-    call    Lword               # rax = xt, r9 = decimal value
+    call    Lword               # rax = xt, r9 = decimal value, r10b = is_digit
     cmp     qword ptr [rax], 0
     jnz     Linterp_def
+    test    r10d, r10d
+    jz      Linterp             # undefined non-digit -> immediate no-op!
     lea     rcx, [r12 + Pconst - Ldocol]
     mov     [rax], rcx
     mov     [rax + 8], r9
@@ -72,21 +76,8 @@ Lemit:
     add     qword ptr [r13], 8
     ret
 
-Ldelim:
-    cmp     eax, ' '
-    jbe     Ldelim_yes
-    cmp     eax, '('
-    je      Ldelim_yes
-    cmp     eax, ')'
-    je      Ldelim_yes
-    cmp     eax, ';'
-    je      Ldelim_yes
-    cmp     eax, '{'
-    ret
-Ldelim_yes:
-    xor     edx, edx
-    ret
-
+# Lword: read next whitespace-delimited word from src;
+# returns rax = xt, r9 = decimal value, r10d = 1 if first char is '0'..'9'.
 Lword:
     mov     rcx, [r13 + 24]
 Lword_skip:
@@ -94,10 +85,12 @@ Lword_skip:
     inc     rcx
     test    eax, eax
     jz      Lbye
-    cmp     eax, '#'
-    je      Lword_eol
-    call    Ldelim
-    je      Lword_skip
+    cmp     eax, ' '
+    jbe     Lword_skip
+    lea     edx, [rax - '0']
+    xor     r10d, r10d
+    cmp     edx, 9
+    setbe   r10b
     xor     r8d, r8d
     xor     r9d, r9d
 Lword_ch:
@@ -108,8 +101,8 @@ Lword_ch:
     add     r9, rax
     movzx   eax, byte ptr [rcx]
     inc     rcx
-    call    Ldelim
-    jne     Lword_ch
+    cmp     eax, ' '
+    ja      Lword_ch
     mov     [r13 + 24], rcx
     movzx   eax, r8w
     shl     rax, 5
@@ -126,99 +119,77 @@ Lprobe_new:
     mov     [rax + 16], r8
 Lprobe_ret:
     ret
-Lword_eol:
-    movzx   eax, byte ptr [rcx]
-    inc     rcx
-    test    eax, eax
-    jz      Lbye
-    cmp     eax, 10
-    jne     Lword_eol
-    jmp     Lword_skip
 
-# ---------------------------------------------------------------- primitives
+# ---------------------------------------------------------------- primitives ('a'..'u' + '}')
 Ldocol:
     push    rsi
     mov     rsi, [rax + 8]
 Lnext:
     lodsq
     jmp     qword ptr [rax]
-Pdrop:
+Pdrop:                          # a
     mov     rbx, [r14]
     add     r14, 8
     jmp     Lnext
-Pdup:
+Pdup:                           # b
     sub     r14, 8
     mov     [r14], rbx
     jmp     Lnext
-Pconst:
-    sub     r14, 8
-    mov     [r14], rbx
-    mov     rbx, [rax + 8]
-    jmp     Lnext
-Plit:
-    sub     r14, 8
-    mov     [r14], rbx
-    lodsq
-    mov     rbx, rax
-    jmp     Lnext
-P0branch:
+P0branch:                       # c
     lodsq
     test    rbx, rbx
     cmovz   rsi, rax
     jmp     Pdrop
-Pbranch:
-    mov     rsi, [rsi]
-    jmp     Lnext
-Pfetch:
+Pfetch:                         # d
     mov     rbx, [rbx]
     jmp     Lnext
-Pstore:
+Pstore:                         # e
     mov     rax, [r14]
     add     r14, 8
     mov     [rbx], rax
     jmp     Pdrop
-Pcfetch:
+Pcfetch:                        # f
     movzx   ebx, byte ptr [rbx]
     jmp     Lnext
-Pcstore:
+Pcstore:                        # g
     mov     rax, [r14]
     add     r14, 8
     mov     [rbx], al
     jmp     Pdrop
-Padd:
+Padd:                           # h
     add     rbx, [r14]
     add     r14, 8
     jmp     Lnext
-Pand:
+Pand:                           # i
     and     rbx, [r14]
     add     r14, 8
     jmp     Lnext
-Pmul:
+Pmul:                           # j
     imul    rbx, [r14]
     add     r14, 8
     jmp     Lnext
-Pdiv:
+Pdiv:                           # k
     mov     rax, [r14]
     add     r14, 8
     cqo
     idiv    rbx
     mov     rbx, rax
     jmp     Lnext
-Plt:
+Plt:                            # l
     cmp     [r14], rbx
     setl    bl
     movzx   ebx, bl
     add     r14, 8
     jmp     Lnext
-Ptor:
+Ptor:                           # m
     push    rbx
     jmp     Pdrop
-Pfromr:
+Pfromr:                         # n
     sub     r14, 8
     mov     [r14], rbx
     pop     rbx
     jmp     Lnext
-Psys:
+Psys:                           # o
     push    rsi
     mov     rdx, rbx
     mov     rsi, [r14]
@@ -230,29 +201,29 @@ Psys:
     mov     rbx, rax
     pop     rsi
     jmp     Lnext
-Pexit:
+Pconst:                         # p: vars / decimal literals
+    sub     r14, 8
+    mov     [r14], rbx
+    mov     rbx, [rax + 8]
+    jmp     Lnext
+Pexit:                          # q: ret
     pop     rsi
     jmp     Lnext
-Pexec:
-    mov     rax, rbx
-    mov     rbx, [r14]
-    add     r14, 8
-    jmp     qword ptr [rax]
-Pvoid:                          # u: void NAME() {
+Pvoid:                          # r: void NAME ( ) {
     call    Lword
     mov     [rax], r12
     mov     rcx, [r13]
     mov     [rax + 8], rcx
-    mov     [r13 + 16], rax
     mov     qword ptr [r13 + 8], 1
     jmp     Lnext
-Pxt:                            # x: XT(NAME) (immediate)
-    lea     rax, [r15 + 'e' * 32]
+Pxt:                            # s: XT ( NAME ) (immediate; uses 'v' = lit defined in t_cc.c)
+    lea     rax, [r15 + 'v' * 32]
     call    Lemit
-    call    Lword
+    call    Lword               # skip '('
+    call    Lword               # NAME
     call    Lemit
     jmp     Lnext
-Pif:                            # y: IF (immediate)
+Pif:                            # t: IF (immediate)
     lea     rax, [r15 + 'c' * 32]
     call    Lemit
     sub     r14, 8
@@ -261,21 +232,19 @@ Pif:                            # y: IF (immediate)
     xor     eax, eax
     call    Lemit
     jmp     Lnext
-Pthen:                          # z: THEN (immediate)
+Pthen:                          # u: THEN (immediate)
     mov     rax, [r13]
     mov     [rbx], rax
     jmp     Pdrop
 Pend:                           # }: end function (immediate)
-    lea     rax, [r15 + 's' * 32]
+    lea     rax, [r15 + 'q' * 32]
     call    Lemit
     mov     qword ptr [r13 + 8], 0
     jmp     Lnext
 
 Soffsets:
-    .word   Pdrop-Ldocol, Pdup-Ldocol, P0branch-Ldocol, Pbranch-Ldocol, Plit-Ldocol # a b c d e
-    .word   Pfetch-Ldocol, Pstore-Ldocol, Pcfetch-Ldocol, Pcstore-Ldocol            # f g h i
-    .word   Padd-Ldocol, Pand-Ldocol, Pmul-Ldocol, Pdiv-Ldocol, Plt-Ldocol          # j k l m n
-    .word   Ptor-Ldocol, Pfromr-Ldocol, Psys-Ldocol, Pconst-Ldocol, Pexit-Ldocol, Pexec-Ldocol # o p q r s t
-    .word   Pvoid-Ldocol, Lnext-Ldocol, Lnext-Ldocol                                # u v w(push)
-    .word   Pxt-Ldocol, Pif-Ldocol, Pthen-Ldocol                                    # x y z
-    .word   Lnext-Ldocol, Lnext-Ldocol, Pend-Ldocol, 0                              # { | } end
+    .byte   Pdrop-Ldocol, Pdup-Pdrop, P0branch-Pdup, Pfetch-P0branch, Pstore-Pfetch     # a b c d e
+    .byte   Pcfetch-Pstore, Pcstore-Pcfetch, Padd-Pcstore, Pand-Padd, Pmul-Pand         # f g h i j
+    .byte   Pdiv-Pmul, Plt-Pdiv, Ptor-Plt, Pfromr-Ptor, Psys-Pfromr                     # k l m n o
+    .byte   Pconst-Psys, Pexit-Pconst, Pvoid-Pexit, Pxt-Pvoid, Pif-Pxt, Pthen-Pif       # p q r s t u
+    .byte   0, 0, 0, 0, 0, 0, 0, Pend-Pthen                                             # v w x y z { | }

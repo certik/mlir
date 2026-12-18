@@ -2,14 +2,13 @@
 //
 // Runs a Forth-C program (stage1/t_cc.c, valid C with fc.h), which compiles T
 // programs (cc_s.c, vm2arm.c) to threaded code and runs them.
-// Delimiters: whitespace (<= ' '), '(', ')', ';', '{'. Comments: '#' to '\n'.
+// Undefined non-digit words (such as '(', ')', ';', '{', 'N', '#include', '"fc.h"')
+// are ignored as immediate no-ops; undefined digit-starting words become Pconst.
 //
-// 25 primitives registered at consecutive ASCII slots 'a' (97) .. '}' (125),
-// zero string table (for 1-char word c, DJB2 hash is c):
-//   a drop  b dup  c jz  d jmp  e lit  f ld  g st  h ldb  i stb
-//   j add  k and_  l mul  m div_  n lt  o tor  p rfr  q sys  r vars  s ret  t exec
-//   u void(:)  v unused  w push(nop)  x XT  y IF  z THEN  } end(;)
-// Immediate flag = 1 for all slots >= 'w' (w x y z }).
+// 21 primitives registered at 'a'..'u' (zero string table) plus '}' (ASCII 125):
+//   a drop  b dup  c jz  d @  e !  f c@  g c!  h +  i and  j *  k /  l <
+//   m >r  n r>  o sys  p vars(Pconst)  q exit  r void(:)  s XT  t IF  u THEN  } end(;)
+// Immediate flag = 1 for >= 's' (s t u }).
 Lforth:
     mov     x28, x2             // host table
     mov     x0, x1              // data stack starts with argv
@@ -29,20 +28,23 @@ Lforth:
     mov     x6, #'a'
 Linit:
     ldrb    w5, [x22], #1
-    cbz     w5, Linterp
+    cbz     w5, Linit_skip
     add     x4, x27, x5, lsl #2
-    cmp     x6, #'w'
-    cset    x7, ge              // flag = 1 for >= 'w'
+    cmp     x6, #'s'
+    cset    x7, ge              // flag = 1 for s t u }
     stp     x4, x23, [x1]
     stp     x6, x7, [x1, #16]
+Linit_skip:
     add     x6, x6, #1
     add     x1, x1, #32
-    b       Linit
+    cmp     x6, #('}' + 1)
+    b.ne    Linit
 
 Linterp:
-    bl      Lword               // x8 = xt, x11 = decimal value
+    bl      Lword               // x8 = xt, x11 = decimal value, x13 = is_digit
     ldr     x9, [x8]
     cbnz    x9, Linterp_def
+    cbz     x13, Linterp        // undefined non-digit -> immediate no-op!
     adr     x9, Pconst
     stp     x9, x11, [x8]
 Linterp_def:
@@ -65,31 +67,18 @@ Lemit:
     str     x2, [x23]
     ret
 
-Ldelim:
-    cmp     w9, #' '
-    b.ls    Ldelim_yes
-    cmp     w9, #'('
-    b.eq    Ldelim_yes
-    cmp     w9, #')'
-    b.eq    Ldelim_yes
-    cmp     w9, #';'
-    b.eq    Ldelim_yes
-    cmp     w9, #'{'
-    ret
-Ldelim_yes:
-    cmp     w9, w9
-    ret
-
+// Lword: read next whitespace-delimited word from src;
+// returns x8 = xt, x11 = decimal value, x13 = 1 iff first char is '0'..'9'.
 Lword:
-    mov     x17, x30
     ldr     x16, [x23, #24]
 Lword_skip:
     ldrb    w9, [x16], #1
     cbz     w9, Lbye
-    cmp     w9, #'#'
-    b.eq    Lword_eol
-    bl      Ldelim
-    b.eq    Lword_skip
+    cmp     w9, #' '
+    b.ls    Lword_skip
+    sub     w12, w9, #'0'
+    cmp     w12, #9
+    cset    x13, ls
     mov     x10, #0
     mov     x11, #0
 Lword_ch:
@@ -98,8 +87,8 @@ Lword_ch:
     madd    x11, x11, x14, x9
     sub     x11, x11, #'0'
     ldrb    w9, [x16], #1
-    bl      Ldelim
-    b.ne    Lword_ch
+    cmp     w9, #' '
+    b.hi    Lword_ch
     str     x16, [x23, #24]
     and     x8, x10, #0xffff
     add     x8, x24, x8, lsl #5
@@ -113,15 +102,9 @@ Lprobe_lp:
 Lprobe_new:
     str     x10, [x8, #16]
 Lprobe_ret:
-    ret     x17
-Lword_eol:
-    ldrb    w9, [x16], #1
-    cbz     w9, Lbye
-    cmp     w9, #10
-    b.ne    Lword_eol
-    b       Lword_skip
+    ret
 
-// ---------------------------------------------------------------- primitives
+// ---------------------------------------------------------------- primitives ('a'..'u' + '}')
 Ldocol:
     str     x19, [sp, #-16]!
     ldr     x19, [x8, #8]
@@ -135,22 +118,11 @@ Pdrop:
 Pdup:
     str     x0, [x20, #-8]!
     b       Lnext
-Pconst:
-    str     x0, [x20, #-8]!
-    ldr     x0, [x8, #8]
-    b       Lnext
-Plit:
-    str     x0, [x20, #-8]!
-    ldr     x0, [x19], #8
-    b       Lnext
 P0branch:
     ldr     x9, [x19], #8
     cmp     x0, #0
     csel    x19, x9, x19, eq
     b       Pdrop
-Pbranch:
-    ldr     x19, [x19]
-    b       Lnext
 Pfetch:
     ldr     x0, [x0]
     b       Lnext
@@ -200,29 +172,28 @@ Psys:
     add     x16, x28, x16, lsl #2
     blr     x16
     b       Lnext
+Pconst:
+    str     x0, [x20, #-8]!
+    ldr     x0, [x8, #8]
+    b       Lnext
 Pexit:
     ldr     x19, [sp], #16
     b       Lnext
-Pexec:
-    mov     x8, x0
-    ldr     x0, [x20], #8
-    ldr     x9, [x8]
-    br      x9
-Pvoid:                          // u: void NAME() {
+Pvoid:                          // r: void NAME ( ) {
     bl      Lword
     ldr     x2, [x23]
     stp     x27, x2, [x8]
-    str     x8, [x23, #16]
     mov     x2, #1
     str     x2, [x23, #8]
     b       Lnext
-Pxt:                            // x: XT(NAME) (immediate)
-    add     x8, x24, #('e' * 32)
+Pxt:                            // s: XT ( NAME ) (immediate; uses 'v' = lit defined in t_cc.c)
+    add     x8, x24, #('v' * 32)
     bl      Lemit
-    bl      Lword
+    bl      Lword               // skip '('
+    bl      Lword               // NAME
     bl      Lemit
     b       Lnext
-Pif:                            // y: IF (immediate)
+Pif:                            // t: IF (immediate)
     add     x8, x24, #('c' * 32)
     bl      Lemit
     str     x0, [x20, #-8]!
@@ -230,21 +201,19 @@ Pif:                            // y: IF (immediate)
     mov     x8, #0
     bl      Lemit
     b       Lnext
-Pthen:                          // z: THEN (immediate)
+Pthen:                          // u: THEN (immediate)
     ldr     x2, [x23]
     str     x2, [x0]
     b       Pdrop
 Pend:                           // }: end function (immediate)
-    add     x8, x24, #('s' * 32)
+    add     x8, x24, #('q' * 32)
     bl      Lemit
     str     xzr, [x23, #8]
     b       Lnext
 
 Soffsets:
-    .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pbranch-Ldocol)/4, (Plit-Ldocol)/4 // a b c d e
-    .byte   (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4, (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4               // f g h i
-    .byte   (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4, (Pdiv-Ldocol)/4, (Plt-Ldocol)/4         // j k l m n
-    .byte   (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pconst-Ldocol)/4, (Pexit-Ldocol)/4, (Pexec-Ldocol)/4 // o p q r s t
-    .byte   (Pvoid-Ldocol)/4, (Lnext-Ldocol)/4, (Lnext-Ldocol)/4                                       // u v w(push)
-    .byte   (Pxt-Ldocol)/4, (Pif-Ldocol)/4, (Pthen-Ldocol)/4                                           // x y z
-    .byte   (Lnext-Ldocol)/4, (Lnext-Ldocol)/4, (Pend-Ldocol)/4, 0                                     // { | } end
+    .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
+    .byte   (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4, (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4
+    .byte   (Pdiv-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4
+    .byte   (Pconst-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4, (Pxt-Ldocol)/4, (Pif-Ldocol)/4, (Pthen-Ldocol)/4
+    .byte   0, 0, 0, 0, 0, 0, 0, (Pend-Ldocol)/4
