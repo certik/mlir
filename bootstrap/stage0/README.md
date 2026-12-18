@@ -7,12 +7,12 @@ parts, kept in separate files so that each can be shared:
   executable's header, reading FILE, running an image, and the six host
   functions.
   * `macos-arm64/loader.s` (71 instructions, 16 KiB Mach-O + ad-hoc signature)
-  * `linux-x86_64/loader.s` (236 bytes, 4 KiB static ELF64, no signature)
+  * `linux-x86_64/loader.s` (221 bytes, 4 KiB static ELF64, no signature)
 * a **kernel**, which depends only on the CPU: it runs a FILE that is not an
   image. There are two per CPU, and either one bootstraps everything:
-  * `arm64/forth.s` (107 instructions, 18 bytes of data) and `x86_64/forth.s`
-    (122 instructions, 18 bytes of data, 477 bytes total): a minimal 17-word
-    1-char Forth (`stage1/FORTH.md`). T programs are run as
+  * `arm64/forth.s` (102 instructions, 16 bytes of data, 424 bytes total) and
+    `x86_64/forth.s` (117 instructions, 16 bytes of data, 439 bytes total): a
+    minimal 15-word 1-char Forth (`stage1/FORTH.md`). T programs are run as
     `seed0 stage1/t.fs PROGRAM.c`: `t.fs`, which is the same on every CPU,
     bootstraps a full multi-char Forth and compiles T to threaded code.
     This is the default.

@@ -1,4 +1,4 @@
-# forth.s -- minimal 1-char Forth kernel of seed0 (x86_64).
+# forth.s -- minimal 15-word 1-char Forth kernel of seed0 (x86_64).
 #
 # Runs a Forth program (stage1/t.fs), which bootstraps a full multi-char
 # Forth and compiles a T program. Entered by the loader with rdi = argc - 1,
@@ -6,17 +6,17 @@
 #
 # Every word is a single printable ASCII character c, indexed directly at
 # dict + 32 * c (32-byte record: [0 unused/hash] [8 code] [16 body] [24 flag]).
-# The 17 primitives are consecutive letters 'a'..'q':
-#   a drop  b 0branch  c @  d !  e c@  f c!  g +  h nand  i u2/
-#   j <  k >r  l r>  m sys  n vars  o :  p exit  q ; (immediate)
+# The 15 primitives are consecutive letters 'a'..'o':
+#   a drop  b 0branch  c @  d !  e +  f nand  g u2/  h <
+#   i >r  j r>  k sys  l vars  m :  n exit  o ; (immediate)
 #
-# Registers: rax TOS, r13 data stack, rsp return stack, r12 ip,
+# Registers: rbx TOS, r13 data stack, rsp return stack, rsi ip (lodsq),
 # r14 vars (0 scratch, 8 here, 16 state, 24 latest, 32 src, 40 dict, 64 thread),
-# r15 dict, rbx xt of exit, rbp host table.
+# r15 dict, r12 xt of exit, rbp host table.
 .intel_syntax noprefix
 Lforth:
     mov     rbp, rdx            # host table
-    mov     rax, rsi            # data stack starts with argv
+    mov     rbx, rsi            # data stack starts with argv
     lea     r14, [rcx + 0x800000]
     lea     r15, [r14 + 0x400000]
     lea     r13, [r14 + 0xc00000]
@@ -28,11 +28,11 @@ Lforth:
     mov     [rdx], rdx
     lea     r8, [rip + Linterp]
     mov     [rdx + 8], r8
-    lea     r12, [rip + Soffsets]
+    lea     r9, [rip + Soffsets]
     lea     rdi, [r15 + 'a' * 32]
 Linit:
-    movzx   edx, byte ptr [r12]
-    inc     r12
+    movzx   edx, byte ptr [r9]
+    inc     r9
     test    edx, edx
     jz      Linit_done
     lea     rcx, [rip + Ldocol]
@@ -42,136 +42,128 @@ Linit:
     add     rdi, 32
     jmp     Linit
 Linit_done:
-    mov     qword ptr [rdi - 8], 10 # 'q' (;) is immediate
-    lea     rbx, [rdi - 64]     # 'p' (exit)
+    mov     qword ptr [rdi - 8], 10 # 'o' (;) is immediate
+    lea     r12, [rdi - 64]     # 'n' (exit)
 Linterp:
-    call    Lchar               # rdi = xt of next char
+    call    Lchar               # rax = xt of next char
     mov     rdx, [r14 + 16]     # state
-    cmp     rdx, [rdi + 24]     # flag
+    cmp     rdx, [rax + 24]     # flag
     ja      Lcompile
-    lea     r12, [r14 + 64]
-    jmp     qword ptr [rdi + 8]
+    lea     rsi, [r14 + 64]
+    jmp     qword ptr [rax + 8]
 Lcompile:
     mov     rdx, [r14 + 8]      # here
-    mov     [rdx], rdi
+    mov     [rdx], rax
     add     qword ptr [r14 + 8], 8
     jmp     Linterp
 
 Lbye:
-    mov     rdi, rax
+    mov     rdi, rbx
     jmp     rbp
 
-# Lchar: read next non-space byte from src; rdi = dict + 32 * c.
+# Lchar: read next non-space byte from src; rax = dict + 32 * c. Preserves rsi.
 Lchar:
-    mov     rsi, [r14 + 32]
+    mov     rcx, [r14 + 32]
 Lchar_skip:
-    movzx   edi, byte ptr [rsi]
-    inc     rsi
-    test    edi, edi
+    movzx   eax, byte ptr [rcx]
+    inc     rcx
+    test    eax, eax
     jz      Lbye
-    cmp     edi, ' '
+    cmp     eax, ' '
     jbe     Lchar_skip
-    mov     [r14 + 32], rsi
-    shl     rdi, 5
-    add     rdi, r15
+    mov     [r14 + 32], rcx
+    shl     rax, 5
+    add     rax, r15
     ret
 
 # ---------------------------------------------------------------- primitives
 Ldocol:
-    push    r12
-    mov     r12, [rdi + 16]
+    push    rsi
+    mov     rsi, [rax + 16]
 Lnext:
-    mov     rdi, [r12]
-    add     r12, 8
-    jmp     qword ptr [rdi + 8]
+    lodsq
+    jmp     qword ptr [rax + 8]
 Pdrop:                          # a: drop ( a -- )
-    mov     rax, [r13]
+    mov     rbx, [r13]
     add     r13, 8
     jmp     Lnext
-Pexit:                          # p: exit
-    pop     r12
+Pexit:                          # n: exit
+    pop     rsi
     jmp     Lnext
-Pconst:                         # n: vars ( -- V )
+Pconst:                         # l: vars ( -- V )
     sub     r13, 8
-    mov     [r13], rax
-    mov     rax, [rdi + 16]
+    mov     [r13], rbx
+    mov     rbx, [rax + 16]
     jmp     Lnext
 P0branch:                       # b: 0branch ( f -- )
-    mov     rcx, [r12]
-    add     r12, 8
-    test    rax, rax
-    cmovz   r12, rcx
+    lodsq
+    test    rbx, rbx
+    cmovz   rsi, rax
     jmp     Pdrop
 Pfetch:                         # c: @ ( a -- n )
-    mov     rax, [rax]
+    mov     rbx, [rbx]
     jmp     Lnext
 Pstore:                         # d: ! ( n a -- )
-    mov     rcx, [r13]
+    mov     rax, [r13]
     add     r13, 8
-    mov     [rax], rcx
+    mov     [rbx], rax
     jmp     Pdrop
-Pcfetch:                        # e: c@ ( a -- c )
-    movzx   eax, byte ptr [rax]
-    jmp     Lnext
-Pcstore:                        # f: c! ( c a -- )
-    mov     rcx, [r13]
+Padd:                           # e: + ( a b -- a+b )
+    add     rbx, [r13]
     add     r13, 8
-    mov     [rax], cl
+    jmp     Lnext
+Pnand:                          # f: nand ( a b -- ~(a&b) )
+    and     rbx, [r13]
+    not     rbx
+    add     r13, 8
+    jmp     Lnext
+Pu2div:                         # g: u2/ ( a -- a>>1 )
+    shr     rbx, 1
+    jmp     Lnext
+Plt:                            # h: < ( a b -- a<b )
+    cmp     [r13], rbx
+    setl    bl
+    movzx   ebx, bl
+    add     r13, 8
+    jmp     Lnext
+Ptor:                           # i: >r ( a -- )
+    push    rbx
     jmp     Pdrop
-Padd:                           # g: + ( a b -- a+b )
-    add     rax, [r13]
-    add     r13, 8
-    jmp     Lnext
-Pnand:                          # h: nand ( a b -- ~(a&b) )
-    and     rax, [r13]
-    not     rax
-    add     r13, 8
-    jmp     Lnext
-Pu2div:                         # i: u2/ ( a -- a>>1 )
-    shr     rax, 1
-    jmp     Lnext
-Plt:                            # j: < ( a b -- a<b )
-    cmp     [r13], rax
-    setl    al
-    movzx   eax, al
-    add     r13, 8
-    jmp     Lnext
-Ptor:                           # k: >r ( a -- )
-    push    rax
-    jmp     Pdrop
-Pfromr:                         # l: r> ( -- a )
+Pfromr:                         # j: r> ( -- a )
     sub     r13, 8
-    mov     [r13], rax
-    pop     rax
+    mov     [r13], rbx
+    pop     rbx
     jmp     Lnext
-Psys:                           # m: sys ( n a b c -- r )
-    mov     rdx, rax
+Psys:                           # k: sys ( n a b c -- r )
+    push    rsi
+    mov     rdx, rbx
     mov     rsi, [r13]
     mov     rdi, [r13 + 8]
-    mov     rcx, [r13 + 16]
+    mov     rax, [r13 + 16]
     add     r13, 24
-    lea     rcx, [rbp + rcx * 8]
-    call    rcx
+    lea     rax, [rbp + rax * 8]
+    call    rax
+    mov     rbx, rax
+    pop     rsi
     jmp     Lnext
-Pcolon:                         # o: : C
+Pcolon:                         # m: : C
     call    Lchar
     lea     rcx, [rip + Ldocol]
-    mov     [rdi + 8], rcx
+    mov     [rax + 8], rcx
     mov     rcx, [r14 + 8]
-    mov     [rdi + 16], rcx
-    mov     [r14 + 24], rdi
+    mov     [rax + 16], rcx
+    mov     [r14 + 24], rax
     mov     qword ptr [r14 + 16], 10
     jmp     Lnext
-Psemi:                          # q: ; (immediate)
+Psemi:                          # o: ; (immediate)
     mov     rcx, [r14 + 8]
-    mov     [rcx], rbx
+    mov     [rcx], r12
     add     qword ptr [r14 + 8], 8
     mov     qword ptr [r14 + 16], 0
     jmp     Lnext
 
 Soffsets:
     .byte   Pdrop-Ldocol, P0branch-Ldocol, Pfetch-Ldocol, Pstore-Ldocol
-    .byte   Pcfetch-Ldocol, Pcstore-Ldocol, Padd-Ldocol, Pnand-Ldocol
-    .byte   Pu2div-Ldocol, Plt-Ldocol, Ptor-Ldocol, Pfromr-Ldocol
-    .byte   Psys-Ldocol, Pconst-Ldocol, Pcolon-Ldocol, Pexit-Ldocol
-    .byte   Psemi-Ldocol, 0
+    .byte   Padd-Ldocol, Pnand-Ldocol, Pu2div-Ldocol, Plt-Ldocol
+    .byte   Ptor-Ldocol, Pfromr-Ldocol, Psys-Ldocol, Pconst-Ldocol
+    .byte   Pcolon-Ldocol, Pexit-Ldocol, Psemi-Ldocol, 0

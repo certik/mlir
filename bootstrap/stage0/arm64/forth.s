@@ -1,4 +1,4 @@
-// forth.s -- minimal 1-char Forth kernel of seed0 (aarch64).
+// forth.s -- minimal 15-word 1-char Forth kernel of seed0 (aarch64).
 //
 // Runs a Forth program (stage1/t.fs), which bootstraps a full multi-char
 // Forth and compiles a T program. Entered by the loader with x0 = argc - 1,
@@ -6,9 +6,9 @@
 //
 // Every word is a single printable ASCII character c, indexed directly at
 // dict + 32 * c (32-byte record: [0 unused/hash] [8 code] [16 body] [24 flag]).
-// The 17 primitives are consecutive letters 'a'..'q':
-//   a drop  b 0branch  c @  d !  e c@  f c!  g +  h nand  i u2/
-//   j <  k >r  l r>  m sys  n vars  o :  p exit  q ; (immediate)
+// The 15 primitives are consecutive letters 'a'..'o':
+//   a drop  b 0branch  c @  d !  e +  f nand  g u2/  h <
+//   i >r  j r>  k sys  l vars  m :  n exit  o ; (immediate)
 //
 // Registers: x0 TOS, x20 data stack, sp return stack (16-byte slots),
 // x19 ip, x23 vars (0 scratch, 8 here, 16 state, 24 latest, 32 src, 40 dict,
@@ -38,8 +38,8 @@ Linit:
     add     x1, x1, #32
     b       Linit
 Linit_done:
-    str     x14, [x1, #-8]      // 'q' (;) is immediate
-    sub     x26, x1, #64        // 'p' (exit)
+    str     x14, [x1, #-8]      // 'o' (;) is immediate
+    sub     x26, x1, #64        // 'n' (exit)
 Linterp:
     bl      Lchar               // x1 = xt of next char
     ldr     x2, [x23, #16]      // state
@@ -82,10 +82,10 @@ Lnext:
 Pdrop:                          // a: drop ( a -- )
     ldr     x0, [x20], #8
     b       Lnext
-Pexit:                          // p: exit
+Pexit:                          // n: exit
     ldr     x19, [sp], #16
     b       Lnext
-Pconst:                         // n: vars ( -- V )
+Pconst:                         // l: vars ( -- V )
     str     x0, [x20, #-8]!
     ldr     x0, [x8, #16]
     b       Lnext
@@ -101,52 +101,45 @@ Pstore:                         // d: ! ( n a -- )
     ldr     x1, [x20], #8
     str     x1, [x0]
     b       Pdrop
-Pcfetch:                        // e: c@ ( a -- c )
-    ldrb    w0, [x0]
-    b       Lnext
-Pcstore:                        // f: c! ( c a -- )
-    ldr     x1, [x20], #8
-    strb    w1, [x0]
-    b       Pdrop
-Padd:                           // g: + ( a b -- a+b )
+Padd:                           // e: + ( a b -- a+b )
     ldr     x1, [x20], #8
     add     x0, x1, x0
     b       Lnext
-Pnand:                          // h: nand ( a b -- ~(a&b) )
+Pnand:                          // f: nand ( a b -- ~(a&b) )
     ldr     x1, [x20], #8
     and     x0, x1, x0
     mvn     x0, x0
     b       Lnext
-Pu2div:                         // i: u2/ ( a -- a>>1 )
+Pu2div:                         // g: u2/ ( a -- a>>1 )
     lsr     x0, x0, #1
     b       Lnext
-Plt:                            // j: < ( a b -- a<b )
+Plt:                            // h: < ( a b -- a<b )
     ldr     x1, [x20], #8
     cmp     x1, x0
     cset    x0, lt
     b       Lnext
-Ptor:                           // k: >r ( a -- )
+Ptor:                           // i: >r ( a -- )
     str     x0, [sp, #-16]!
     b       Pdrop
-Pfromr:                         // l: r> ( -- a )
+Pfromr:                         // j: r> ( -- a )
     str     x0, [x20, #-8]!
     ldr     x0, [sp], #16
     b       Lnext
-Psys:                           // m: sys ( n a b c -- r )
+Psys:                           // k: sys ( n a b c -- r )
     mov     x2, x0
     ldp     x1, x0, [x20], #16
     ldr     x16, [x20], #8
     add     x16, x28, x16, lsl #2
     blr     x16
     b       Lnext
-Pcolon:                         // o: : C
+Pcolon:                         // m: : C
     bl      Lchar
     ldr     x2, [x23, #8]
     stp     x27, x2, [x1, #8]
     str     x1, [x23, #24]
     str     x14, [x23, #16]
     b       Lnext
-Psemi:                          // q: ; (immediate)
+Psemi:                          // o: ; (immediate)
     ldr     x2, [x23, #8]
     str     x26, [x2], #8
     str     x2, [x23, #8]
@@ -155,7 +148,6 @@ Psemi:                          // q: ; (immediate)
 
 Soffsets:
     .byte   (Pdrop-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
-    .byte   (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4, (Padd-Ldocol)/4, (Pnand-Ldocol)/4
-    .byte   (Pu2div-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4
-    .byte   (Psys-Ldocol)/4, (Pconst-Ldocol)/4, (Pcolon-Ldocol)/4, (Pexit-Ldocol)/4
-    .byte   (Psemi-Ldocol)/4, 0
+    .byte   (Padd-Ldocol)/4, (Pnand-Ldocol)/4, (Pu2div-Ldocol)/4, (Plt-Ldocol)/4
+    .byte   (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pconst-Ldocol)/4
+    .byte   (Pcolon-Ldocol)/4, (Pexit-Ldocol)/4, (Psemi-Ldocol)/4, 0

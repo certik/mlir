@@ -1,82 +1,87 @@
-o D n d n c n c q
-o ~ D h q
-o M n D ~ h q
-o 0 M ~ q
-o 1 M 0 j q
-o 2 1 1 g q
-o 4 2 2 g q
-o 8 4 4 g q
-o A 8 2 g q
-o B 8 8 g q
-o C B 8 g q
-o E B B g q
-o F E 8 g q
-o G E B g q
-o S n G g k n d l d n c n G g c q
-o O k D l S q
-o L l D 8 g k c q
-o # o L n 8 g c n C g c 8 g d n C g c B g d 0 n B g d q
-n C g # ?  n B g # @  8 # ^  B # "  0 # '
-o L l D ^ g k c q
-o # o L n ^ g c ? c ^ g d ? c " g d ' @ d q
+m D l d l c l c o
+m ~ D f o
+m M l D ~ f o
+m 0 M ~ o
+m 1 M 0 h o
+m 2 1 1 e o
+m 4 2 2 e o
+m 8 4 4 e o
+m A 8 2 e o
+m B 8 8 e o
+m C B 8 e o
+m E B B e o
+m F E 8 e o
+m G E B e o
+m S l G e i l d j d l c l G e c o
+m O i D j S o
+m L j D 8 e i c o
+m # m L l 8 e c l C e c 8 e d l C e c B e d 0 l B e d o
+l C e # ?  l B e # @  8 # ^  B # "  0 # '
+m L j D ^ e i c o
+m # m L l ^ e c ? c ^ e d ? c " e d ' @ d o
 0 # 0  1 # 1  2 # 2  4 # 4  8 # 8  A # A  B # B  C # C  E # E  F # F  G # G  M # M
-o H n 8 g q
-o , H c d H c 8 g H d q
-o I A n C g c C g d q
-o ( L b , H c 0 , q I
-o ) H c S d q I
-o J l c k q
-o U L J , H c 0 , S H c S d q I
-o { H c q I
-o [ L b , H c 0 , S q I
-o ] L J , , H c S d q I
-o - ~ 1 g g q
-o = - ( 0 p ) 1 q
-o Z ( 0 p ) 1 q
-o \ { n E g c D 1 g n E g d e A = Z [ ] q I
+m H l 8 e o
+m , H c d H c 8 e H d o
+m I A l C e c C e d o
+m ( L b , H c 0 , o I
+m ) H c S d o I
+m J j c i o
+m U L J , H c 0 , S H c S d o I
+m { H c o I
+m [ L b , H c 0 , S o I
+m ] L J , , H c S d o I
+m - ~ 1 e e o
+m = - ( 0 n ) 1 o
+m Z ( 0 n ) 1 o
+m & f ~ o
+m 5 D e D e D e D e D e o
+m u g g g g g g g g o
+8 1 - # 7
+8 5 1 - # X
+m r D 7 & S 7 ~ & c S { D [ 1 - S u S ] a X & o
+m \ { l E e c D 1 e l E e d r A = Z [ ] o I
 
 \ ------------------------------------------------------------ 1-char -> multi-char Forth
-\ The lines above define the minimum 1-char Forth on top of the kernel's 17
-\ primitives (a..q: drop 0branch @ ! c@ c! + nand u2/ < >r r> sys vars : exit ;):
+\ The lines above define the minimum 1-char Forth on top of the kernel's 15
+\ primitives (a..o: drop 0branch @ ! + nand u2/ < >r r> sys vars : exit ;):
 \   D dup  S swap  O over  L lit  , compile  I immediate  # constant
-\   ( if  U else  ) then  { begin  [ while  ] repeat  - = Z(0=)  \ comment
+\   ( if  U else  ) then  { begin  [ while  ] repeat  - = Z(0=) & and
+\   5 shl5  u shr8  r c@ (aligned @ + shift)  \ comment
 \ Next we bootstrap a multi-character hash-table Forth (using DJB2 h*33+c and
 \ shift-add decimal n*10+d, so no * or / is needed yet) and switch to it.
 
-o & h ~ q                                       \ and ( a b -- a&b )
-M M i - # K                                     \ K = 0x8000000000000000
-o W S K g S K g j q                             \ u< ( a b -- a<u b )
-o 5 D g D g D g D g D g q                       \ shl5 ( n -- n<<5 )
-o * D g D D g D g g q                           \ mul10 ( n -- n*10 )
-o $ D 5 g q                                     \ mul33 ( h -- h*33 )
-n E E g B g g # Y                               \ Y = V+80 (scratch cells)
-o Q p q                                         \ 1-cell stub for execute
-o ! L Q B g c d Q q                             \ execute ( xt -- )
-n F g c 4 5 5 g # T                             \ T = dict + 4096 (65536-slot hash table)
+M M g - # K                                     \ K = 0x8000000000000000
+m W S K e S K e h o                             \ u< ( a b -- a<u b )
+m * D e D D e D e e o                           \ mul10 ( n -- n*10 )
+m $ D 5 e o                                     \ mul33 ( h -- h*33 )
+l E E e B e e # Y                               \ Y = V+80 (scratch cells)
+m Q n o                                         \ 1-cell stub for execute
+m ! L Q B e c d Q o                             \ execute ( xt -- )
+l F e c 4 5 5 e # T                             \ T = dict + 4096 (65536-slot hash table)
 2 5 5 5 1 - # %                                 \ % = 0xffff (hash mask)
-o V Y F g c q                                   \ V = multi-char vars (V2)
+m V Y F e c o                                   \ V = multi-char vars (V2)
 
 \ w ( -- xt ): read next whitespace-delimited word from V+24 (src), hash with
 \ DJB2 (h*33+c) into T, and parse decimal value into Y+8 (Y+16 = non-digit flag).
-o w V C g c { D e D Z ( a a 0 S 0 0 m ) E 1 g W [ 1 g ]
-    0 Y d 0 Y 8 g d 0 Y B g d
-    { D e D E S j [ D Y c $ g Y d G - D Y 8 g c * g Y 8 g d A W Z ( 1 Y B g d ) 1 g ]
-    a 1 g V C g d
-    Y c % & 5 T g { D c D Y c = Z [ D Z ( a Y c O d p ) a E g ] a q
+m w V C e c { D r D Z ( a a 0 S 0 0 k ) E 1 e W [ 1 e ]
+    0 Y d 0 Y 8 e d 0 Y B e d
+    { D r D E S h [ D Y c $ e Y d G - D Y 8 e c * e Y 8 e d A W Z ( 1 Y B e d ) 1 e ]
+    a 1 e V C e d
+    Y c % & 5 T e { D c D Y c = Z [ D Z ( a Y c O d n ) a E e ] a o
 
 \ Multi-char : and ;, P (register 1-char word into hash table), and outer loop R.
-o : w L D 8 g c O 8 g d V c O B g d D V B g d A V 8 g d a q
-o ; L p V c d V c 8 g V d 0 V 8 g d q
-o P w O 8 g c O 8 g d S B g c S B g d q
-o R { 1 [ w D 8 g c Z ( Y B g c ( 0 E E g E g 8 g 4 g 2 g 1 g 0 0 m ) L n 8 g c O 8 g d Y 8 g c O B g d )
-          V 8 g c O C g c S j ( V c d V c 8 g V d U ! ) ] q
+m : w L D 8 e c O 8 e d V c O B e d D V B e d A V 8 e d a o
+m ; L n V c d V c 8 e V d 0 V 8 e d o
+m P w O 8 e c O 8 e d S B e c S B e d o
+m R { 1 [ w D 8 e c Z ( Y B e c ( 0 E E e E e 8 e 4 e 2 e 1 e 0 0 k ) L l 8 e c O 8 e d Y 8 e c O B e d )
+          V 8 e c O C e c S h ( V c d V c 8 e V d U ! ) ] o
 
-\ Initialize V2 (64 bytes at here), register primitives, and enter multi-char Forth R.
-o _ H c Y F g d H c 4 5 g H d H c V d 0 V 8 g d n E g c V C g d
-    L a P L b P L c P L d P L e P L f P L g P L h P L i P L & P L j P L k P L l P L m P L V P L : P L p P
-    L ; w D k O 8 g c O 8 g d S B g c S B g d A l C g d R q
+\ Initialize V2 (128 bytes at here), register primitives, and enter multi-char Forth R.
+m _ H c Y F e d H c 4 5 e H d H c V d 0 V 8 e d l E e c V C e d
+    L a P L b P L c P L d P L r P L e P L f P L g P L & P L h P L i P L j P L k P L V P L : P L n P
+    L ; w D i O 8 e c O 8 e d S B e c S B e d A j C e d R o
 
-_ drop 0branch @ ! c@ c! + nand u2/ and < >r r> sys vars : exit ;
+_ drop 0branch @ ! c@ + nand u2/ and < >r r> sys vars : exit ;
 
 : dup vars 32 + ! vars 32 + @ vars 32 + @ ;
 : swap vars 32 + ! vars 40 + ! vars 32 + @ vars 40 + @ ;
@@ -99,8 +104,21 @@ _ drop 0branch @ ! c@ c! + nand u2/ and < >r r> sys vars : exit ;
 : abs dup 0 < if negate then ;
 : \ vars 24 + @ 1 - c@ 10 = if exit then vars 24 + @ 1 + vars 24 + ! \ ; immediate
 
-\ ------------------------------------------------------------ software * and /
-\ Synthesized from +, nand, u2/ and < so the seed0 kernel needs no mul/div.
+\ ------------------------------------------------------------ software c!, * and /
+\ Synthesized from @, !, +, nand, u2/ and < so the seed0 kernel stays at 15 words.
+
+: 8shl dup + dup + dup + dup + dup + dup + dup + dup + ;
+
+: c!                                            \ ( c a -- ) store low byte via aligned @/!
+  dup 7 and >r                                  \ save byte lane (0..7)
+  7 not and                                     \ aligned 8-byte address
+  swap 255 and                                  \ ( addr byte )
+  255 r>                                        \ ( addr byte mask lane )
+  begin dup while
+    1 - >r 8shl swap 8shl swap r>
+  repeat
+  drop                                          \ ( addr shifted_byte shifted_mask )
+  not >r >r dup @ r> swap r> and or swap ! ;
 
 : u<                                            \ ( a b -- a<u b )
   swap 9223372036854775808 + swap 9223372036854775808 + < ;

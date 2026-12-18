@@ -7,10 +7,10 @@ hash-table Forth (with `*`, `/`, and decimal numbers) in ~50 lines of
 platform-independent Forth, and then compiles a T program (`T.md`) to threaded
 code and runs it. This file is the interface between the kernel and `t.fs`.
 
-The kernel itself is intentionally tiny: **17 single-character primitives**
-(`a`..`q`), no hash table, no string table, no decimal number parser, and no
-`*` or `/`. Everything else is built in platform-independent Forth at the top
-of `t.fs`.
+The kernel itself is intentionally tiny: **15 single-character primitives**
+(`a`..`o`), no hash table, no string table, no decimal number parser, no
+`c@`/`c!`, and no `*`/`/`. Everything else is built in platform-independent
+Forth at the top of `t.fs`.
 
 ## Cells, words and threads
 
@@ -59,9 +59,9 @@ of `t.fs`.
 | V + 64 .. V + 79 | | the kernel's own outer-interpreter thread |
 | V + 80 .. V + 127 | | free for programs |
 
-## The 17 primitives of the kernel
+## The 15 primitives of the kernel
 
-Assigned to consecutive ASCII letters `'a'`..`'q'`. Stack effects are written
+Assigned to consecutive ASCII letters `'a'`..`'o'`. Stack effects are written
 `( before -- after )`, top of the stack on the right.
 
 | char | role | effect | |
@@ -70,19 +70,17 @@ Assigned to consecutive ASCII letters `'a'`..`'q'`. Stack effects are written
 | `b` | `0branch` | `( f -- )` | branch to the address in the next cell of the thread if f is 0, else skip that cell |
 | `c` | `@` | `( a -- n )` | load a 64-bit cell |
 | `d` | `!` | `( n a -- )` | store a 64-bit cell |
-| `e` | `c@` | `( a -- c )` | load unsigned byte (0..255) |
-| `f` | `c!` | `( c a -- )` | store the low byte |
-| `g` | `+` | `( a b -- a+b )` | modulo 2^64 |
-| `h` | `nand` | `( a b -- ~(a&b) )` | bitwise NAND (used to synthesize `not`, `and`, `or`, `-1`, `0`) |
-| `i` | `u2/` | `( a -- a>>1 )` | unsigned logical right shift by 1 (used to synthesize `*` and `/`) |
-| `j` | `<` | `( a b -- f )` | signed; f is 1 or 0 (used to synthesize `1` via `-1 0 <`) |
-| `k` | `>r` | `( a -- )` | to the return stack |
-| `l` | `r>` | `( -- a )` | from the return stack |
-| `m` | `sys` | `( n a b c -- r )` | host function n with arguments a, b, c (see `VM.md`) |
-| `n` | `vars` | `( -- V )` | pushes the variables base V |
-| `o` | `:` | `( -- )` | reads the next non-space char `c`, makes `dict[c]` a colon definition at `here`, sets `latest` and `state = 10` |
-| `p` | `exit` | `( -- )` | returns from the colon definition |
-| `q` | `;` | `( -- )` | immediate (`flag = 10`): compiles `p` (`exit`) and sets `state = 0` |
+| `e` | `+` | `( a b -- a+b )` | modulo 2^64 |
+| `f` | `nand` | `( a b -- ~(a&b) )` | bitwise NAND (used to synthesize `not`, `and`, `or`, `-1`, `0`) |
+| `g` | `u2/` | `( a -- a>>1 )` | unsigned logical right shift by 1 (used to synthesize `c@`, `c!`, `*`, `/`) |
+| `h` | `<` | `( a b -- f )` | signed; f is 1 or 0 (used to synthesize `1` via `-1 0 <`) |
+| `i` | `>r` | `( a -- )` | to the return stack |
+| `j` | `r>` | `( -- a )` | from the return stack |
+| `k` | `sys` | `( n a b c -- r )` | host function n with arguments a, b, c (see `VM.md`) |
+| `l` | `vars` | `( -- V )` | pushes the variables base V |
+| `m` | `:` | `( -- )` | reads the next non-space char `c`, makes `dict[c]` a colon definition at `here`, sets `latest` and `state = 10` |
+| `n` | `exit` | `( -- )` | returns from the colon definition |
+| `o` | `;` | `( -- )` | immediate (`flag = 10`): compiles `n` (`exit`) and sets `state = 0` |
 
 At the start, the data stack holds one cell: `argv` (`argv[0]` is FILE). The
 data stack has room for at least 4 MiB, and the return stack for at least

@@ -15,20 +15,11 @@
 #     rcx = FILE, followed by zero bytes, in the 1 GiB of memory
 # and never return: they end by calling host function 0, exit.
 #
-# The host functions are everything that depends on the operating system;
-# all code after the loader reaches the system only through them. Function
-# n is called at rdx + 8 * n, arguments in rdi, rsi, rdx, result in rax
-# (negative on error). They preserve rbx, rbp, rsp, r12-r15.
-#   0 exit(code)
-#   1 read(fd, buf, n)
-#   2 write(fd, buf, n)
-#   3 open(path, mode)     mode 0: read, 1: write (create, truncate, 0644)
-#   4 close(fd)
-#   5 alloc(n)             n zero bytes of read+write memory (or exit 111)
-#
-# Linux x86_64 system calls (syscall, number in rax, args rdi, rsi, rdx,
-# r10, r8, r9, result in rax, negative -errno on error): 0 read, 1 write,
-# 2 open, 3 close, 9 mmap, 10 mprotect, 60 exit.
+# Function n is called at rdx + 8 * n, arguments in rdi, rsi, rdx, result in
+# rax (negative on error). They preserve rbx, rbp, rsp, r12-r15.
+#   0 exit(code)    1 read(fd, buf, n)    2 write(fd, buf, n)
+#   3 open(path, mode)  mode 0: read, 1: write (create, truncate, 0644)
+#   4 close(fd)     5 alloc(n)  n zero bytes of RW memory (or exit 111)
 .intel_syntax noprefix
 _start:
     mov     r12, [rsp]          # r12 = argc - 1
@@ -55,8 +46,10 @@ _start:
     jne     Lrun
     mov     rdi, r15            # mprotect(base, size, PROT_READ|PROT_EXEC)
     mov     rsi, rbx
-    mov     edx, 5
-    mov     eax, 10
+    push    5
+    pop     rdx
+    push    10
+    pop     rax
     syscall
     mov     r9, r15
 Lrun:
@@ -66,33 +59,40 @@ Lrun:
     mov     rcx, r15            # FILE
     jmp     r9
 Lfail:
-    mov     edi, 111            # exit(111): falls into the table
+    push    111                 # exit(111): falls into the table
+    pop     rdi
 Lhost:
 Lexit:
-    mov     eax, 60             # 0: exit(code)
+    push    60                  # 0: exit(code)
+    pop     rax
     syscall
-    nop
+    .byte   0x90, 0x90, 0x90
 Lread_fd:
     xor     eax, eax            # 1: read(fd, buf, n)
     syscall
     ret
     .byte   0x90, 0x90, 0x90
 Lwrite_fd:
-    mov     eax, 1              # 2: write(fd, buf, n)
+    push    1                   # 2: write(fd, buf, n)
+    pop     rax
     syscall
     ret
+    .byte   0x90, 0x90
 Lopen_ent:
     jmp     Lopen               # 3: open(path, mode)
     .byte   0x90, 0x90, 0x90, 0x90, 0x90, 0x90
 Lclose:
-    mov     eax, 3              # 4: close(fd)
+    push    3                   # 4: close(fd)
+    pop     rax
     syscall
     ret
+    .byte   0x90, 0x90
 Lalloc_ent:
     jmp     Lalloc              # 5: alloc(n)
     .byte   0x90, 0x90, 0x90, 0x90, 0x90, 0x90
 Lopen:
-    mov     eax, 2              # sys_open
+    push    2                   # sys_open
+    pop     rax
     test    rsi, rsi            # mode 0: O_RDONLY (rsi = 0)
     jz      Lsyscall
     mov     esi, 0x241          # O_WRONLY|O_CREAT|O_TRUNC
@@ -103,11 +103,14 @@ Lsyscall:
 Lalloc:
     mov     rsi, rdi
     xor     edi, edi
-    mov     edx, 3              # PROT_READ|PROT_WRITE
+    push    3                   # PROT_READ|PROT_WRITE
+    pop     rdx
     mov     r10d, 0x4022        # MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
-    mov     r8, -1
+    push    -1
+    pop     r8
     xor     r9d, r9d
-    mov     eax, 9              # sys_mmap
+    push    9                   # sys_mmap
+    pop     rax
     syscall
     test    rax, rax
     js      Lfail
