@@ -4,8 +4,8 @@
 Assemble an aarch64 .s file with clang and print an annotated listing in which
 every instruction of the source appears as its 4 machine code bytes, its
 offset and the source line as a comment; a branch also shows the offset it
-goes to. dev/mkseed.py uses it for seed0.hex, so anyone can re-run it to
-check that the committed hex matches seed0.s, using an assembler independent
+goes to. dev/mkseed.py uses it for the hex files of seed0, so anyone can re-run
+it to check that the committed hex matches the .s files, using an assembler independent
 from the bootstrap.
 
 usage: asmlisting.py FILE.s            -> listing on stdout
@@ -40,6 +40,8 @@ LABEL = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*):$')
 def data_size(body):
     if body.startswith('.word'):
         return 4 * len(body[5:].split(','))
+    if body.startswith('.byte'):
+        return len(body[5:].split(','))
     return len(ast.literal_eval(body.split(None, 1)[1])) + body.startswith('.asciz')
 
 def listing(path):

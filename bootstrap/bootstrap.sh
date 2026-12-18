@@ -3,13 +3,16 @@
 # Bootstrap tinyc on macOS arm64 from a 16 KiB hand-checkable seed.
 #
 #     sh bootstrap/bootstrap.sh [OUTDIR]        (default: bootstrap/out)
+#     KERNEL=t sh bootstrap/bootstrap.sh       (seed0 with the T kernel)
 #
 # Uses only the base system: sh, sed, xxd, dd, cat, cmp, chmod, mkdir, cp
 # (and bash for the existing selfhost script). No compiler, no root, no
 # packages. Every stage is built by the previous one and checked; see
 # bootstrap/README.md for what each step proves.
 #
-#   stage0/macos-arm64/seed0.hex  --sed|xxd|dd->  seed0  (Mach-O: runs an image, or interprets a T program)
+#   stage0/macos-arm64/loader.hex + stage0/arm64/KERNEL.hex
+#                           --sed|xxd|dd->  seed0  (Mach-O: runs an image, or a Forth program / a T program)
+#   stage1/t.fs             (Forth: compiles and runs a T program; with KERNEL=t, seed0 interprets T itself)
 #   stage1/cc0.c            --cc_s----->  cc0.vm  (cc_s.c: L0 -> VM text, a T program)
 #   cc0.vm                  --vm2arm--->  cc0     (vm2arm.c: VM text -> aarch64 image, a T program)
 #                                                                       check: tests/c0_features.c
@@ -27,16 +30,19 @@ O=${1:-$B/out}
 mkdir -p "$O"
 O=$(cd "$O" && pwd)
 OS=$B/stage0/macos-arm64
+CPU=$B/stage0/arm64
+KERNEL=${KERNEL:-forth}
+case $KERNEL in forth|t) ;; *) printf 'KERNEL must be forth or t\n' >&2; exit 1;; esac
 
 say() { printf '[bootstrap] %s\n' "$*"; }
 fail() { printf '[bootstrap] FAILED: %s\n' "$*" >&2; exit 1; }
 # Remove comments (# or ; to the end of the line) and turn hex into bytes.
-unhex() { sed 's/[#;].*//' "$1" | xxd -r -p; }
+unhex() { sed 's/[#;].*//' "$@" | xxd -r -p; }
 
 # ---------------------------------------------------------------- stage 0
-say "seed0: assemble the Mach-O seed from seed0.hex + seed0-sig.hex"
-unhex "$OS/seed0.hex" | dd bs=16384 conv=sync 2>/dev/null > "$O/seed0"
-unhex "$OS/seed0-sig.hex" >> "$O/seed0"
+say "seed0: assemble the Mach-O seed from loader.hex + $KERNEL.hex + $KERNEL-sig.hex"
+unhex "$OS/loader.hex" "$CPU/$KERNEL.hex" | dd bs=16384 conv=sync 2>/dev/null > "$O/seed0"
+unhex "$OS/$KERNEL-sig.hex" >> "$O/seed0"
 chmod +x "$O/seed0"
 # The kernel checks the page hashes in the signature; a wrong byte means SIGKILL.
 set +e
@@ -46,12 +52,19 @@ set -e
 [ "$rc" = 111 ] || fail "seed0 does not run (exit code $rc, expected 111)"
 SEED="$O/seed0"
 
-# VM program -> native image: vm2arm (interpreted by seed0)
-v2a() { "$SEED" "$B/stage1/vm2arm.c" < "$1" > "$2"; }
+# Run a T program: seed0 runs t.fs (Forth), which compiles and runs it, or
+# with the T kernel seed0 interprets it.
+if [ "$KERNEL" = forth ]; then
+    T() { "$SEED" "$B/stage1/t.fs" "$@"; }
+else
+    T() { "$SEED" "$@"; }
+fi
+# VM program -> native image: vm2arm (a T program)
+v2a() { T "$B/stage1/vm2arm.c" < "$1" > "$2"; }
 
 # ---------------------------------------------------------------- stage 1
-say "cc0: compile stage1/cc0.c with cc_s, translate it with vm2arm (T programs, interpreted by seed0)"
-"$SEED" "$B/stage1/cc_s.c" < "$B/stage1/cc0.c" > "$O/cc0.vm"
+say "cc0: compile stage1/cc0.c with cc_s, translate it with vm2arm (T programs, run by seed0 with $KERNEL)"
+T "$B/stage1/cc_s.c" < "$B/stage1/cc0.c" > "$O/cc0.vm"
 v2a "$O/cc0.vm" "$O/cc0"
 "$SEED" "$O/cc0" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
 v2a "$O/c0_features.vm" "$O/c0_features"

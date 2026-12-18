@@ -1,0 +1,233 @@
+# forth.hex -- the Forth kernel of seed0 for aarch64, from forth.s. The loader
+# (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
+# byte. The code is listed instruction by instruction with its offset (from
+# the start of the kernel) and assembly, with the labels and comments of
+# forth.s; a branch also shows the offset it goes to.
+# forth.s -- the Forth kernel of seed0 (aarch64): runs a Forth program,
+# such as stage1/t.fs. The loader (stage0/<os>/loader.s) jumps to its
+# first byte when FILE is not an image, with x0 = argc - 1, x1 = &argv[1]
+# (argv[0] is FILE), x2 = the host function table and x3 = FILE (see
+# stage0/README.md). The Forth itself, which is the same on every CPU, is
+# described in stage1/FORTH.md.
+#
+# This Forth is indirect threaded. Every word is a 32-byte slot of a hash
+# table:
+#     [hash of the name] [code] [body] [flag: 10 if immediate]
+# and the slot's address is the word's execution token (xt). A word runs by
+# jumping to its code with the xt in x8; the code of a colon definition
+# (Ldocol) runs the list of xts at its body.
+#
+# Registers: x0 the top of the data stack, x20 the rest of it (8-byte cells,
+# growing down), sp the return stack (16-byte slots), x19 the instruction
+# pointer, x23 the variables, x24 the hash table, x26 the xt of exit, x28
+# the host table, x12 and x14 constants of Lword.
+# The variables, at x23:  0 here (where the next cell is compiled),
+# 8 state (10: compiling), 16 latest (the last word defined by :),
+# 24 src (where the outer interpreter reads); at 64 a thread that runs it.
+#
+# The outer interpreter (Linterp) reads a word: if it is in the hash table
+# it is compiled (if state > the word's flag) or run. A new word must be a
+# decimal number n: it becomes a word that pushes n. At the end of the
+# source the kernel exits with the top of the stack as the status.
+#
+# Memory, in the loader's 1 GiB after FILE (which must be less than 8 MiB):
+# at x23 = FILE + 8 MiB the variables and the definitions, at x24 = x23 +
+# 4 MiB the hash table, and at x23 + 12 MiB the top of the data stack,
+# which starts with argv (so argv[0] is FILE).
+#Lforth:     ; offset 0x0000
+fc 03 02 aa                                      # 0000:     mov     x28, x2             // the host table
+e0 03 01 aa                                      # 0004:     mov     x0, x1              // the data stack: argv
+77 00 60 91                                      # 0008:     add     x23, x3, #0x800, lsl #12
+f8 02 50 91                                      # 000c:     add     x24, x23, #1024, lsl #12
+f4 02 70 91                                      # 0010:     add     x20, x23, #3072, lsl #12
+e1 02 02 91                                      # 0014:     add     x1, x23, #128       // here
+e1 02 00 f9                                      # 0018:     str     x1, [x23]
+e1 02 01 91                                      # 001c:     add     x1, x23, #64        // the thread at 64: [x23+64] is its own xt,
+42 02 00 10                                      # 0020:     adr     x2, Linterp         // whose code (at +72) is Linterp (-> 0068)
+21 08 00 a9                                      # 0024:     stp     x1, x2, [x1]
+6c 36 80 d2                                      # 0028:     mov     x12, #0x1b3         // the hash: h = h * 0x100000001b3 + c
+0c 20 c0 f2                                      # 002c:     movk    x12, #0x100, lsl #32
+4e 01 80 d2                                      # 0030:     mov     x14, #10
+62 0f 00 10                                      # 0034:     adr     x2, Snames          // define the primitives: read their names (-> 0220)
+e2 0e 00 f9                                      # 0038:     str     x2, [x23, #24]
+f5 10 00 50                                      # 003c:     adr     x21, Soffsets (-> 025a)
+1b 07 00 10                                      # 0040:     adr     x27, Ldocol (-> 0120)
+#Linit:      ; offset 0x0044
+a5 16 40 38                                      # 0044:     ldrb    w5, [x21], #1       // its code: Ldocol + 4 * offset; its body
+c5 00 00 34                                      # 0048:     cbz     w5, Linit_done      // x23 (for vars) (-> 0060)
+fa 03 01 aa                                      # 004c:     mov     x26, x1             // the one before the last: exit
+19 00 00 94                                      # 0050:     bl      Lword (-> 00b4)
+64 0b 05 8b                                      # 0054:     add     x4, x27, x5, lsl #2
+24 dc 00 a9                                      # 0058:     stp     x4, x23, [x1, #8]
+fa ff ff 17                                      # 005c:     b       Linit (-> 0044)
+#Linit_done: ; offset 0x0060
+2e 0c 00 f9                                      # 0060:     str     x14, [x1, #24]      // the last, ;, is immediate
+e3 0e 00 f9                                      # 0064:     str     x3, [x23, #24]      // src = FILE
+#Linterp:    ; offset 0x0068
+13 00 00 94                                      # 0068:     bl      Lword               // x1 = the word's slot (-> 00b4)
+29 04 40 f9                                      # 006c:     ldr     x9, [x1, #8]
+89 00 00 b5                                      # 0070:     cbnz    x9, Lfound (-> 0080)
+cf 01 00 b5                                      # 0074:     cbnz    x15, Lfail          // a new word that is not a number (-> 00ac)
+69 06 00 10                                      # 0078:     adr     x9, Pconst          // a number: a word that pushes it (-> 0144)
+29 ac 00 a9                                      # 007c:     stp     x9, x11, [x1, #8]
+#Lfound:     ; offset 0x0080
+e2 06 40 f9                                      # 0080:     ldr     x2, [x23, #8]       // compile it if state > immediate
+23 0c 40 f9                                      # 0084:     ldr     x3, [x1, #24]
+5f 00 03 eb                                      # 0088:     cmp     x2, x3
+88 00 00 54                                      # 008c:     b.hi    Lcompile (-> 009c)
+e8 03 01 aa                                      # 0090:     mov     x8, x1              // run it, then come back here
+f3 02 01 91                                      # 0094:     add     x19, x23, #64
+20 01 1f d6                                      # 0098:     br      x9
+#Lcompile:   ; offset 0x009c
+e2 02 40 f9                                      # 009c:     ldr     x2, [x23]
+41 84 00 f8                                      # 00a0:     str     x1, [x2], #8
+e2 02 00 f9                                      # 00a4:     str     x2, [x23]
+f0 ff ff 17                                      # 00a8:     b       Linterp (-> 0068)
+#
+# Lfail: exit(111). Lbye: exit(x0).
+#Lfail:      ; offset 0x00ac
+e0 0d 80 d2                                      # 00ac:     mov     x0, #111
+#Lbye:       ; offset 0x00b0
+80 03 1f d6                                      # 00b0:     br      x28
+#
+# Lword: read the next word at src; x1 = its slot (a new one if the name is
+# new), x11 = its value as a decimal number, x15 = 0 if it is one. At the
+# end of the source: exit(x0).
+#Lword:      ; offset 0x00b4
+f0 0e 40 f9                                      # 00b4:     ldr     x16, [x23, #24]
+#Lword_skip: ; offset 0x00b8
+09 16 40 38                                      # 00b8:     ldrb    w9, [x16], #1
+a9 ff ff 34                                      # 00bc:     cbz     w9, Lbye (-> 00b0)
+3f 81 00 71                                      # 00c0:     cmp     w9, #' '
+a9 ff ff 54                                      # 00c4:     b.ls    Lword_skip (-> 00b8)
+0a 00 80 d2                                      # 00c8:     mov     x10, #0
+0b 00 80 d2                                      # 00cc:     mov     x11, #0
+0f 00 80 d2                                      # 00d0:     mov     x15, #0
+#Lword_char: ; offset 0x00d4
+4a 25 0c 9b                                      # 00d4:     madd    x10, x10, x12, x9   // the hash
+2d c1 00 51                                      # 00d8:     sub     w13, w9, #'0'       // the number
+6b 35 0e 9b                                      # 00dc:     madd    x11, x11, x14, x13
+bf 29 00 71                                      # 00e0:     cmp     w13, #10
+ef 31 89 9a                                      # 00e4:     csel    x15, x15, x9, lo    // not a digit
+09 16 40 38                                      # 00e8:     ldrb    w9, [x16], #1
+3f 81 00 71                                      # 00ec:     cmp     w9, #' '
+28 ff ff 54                                      # 00f0:     b.hi    Lword_char (-> 00d4)
+f0 0e 00 f9                                      # 00f4:     str     x16, [x23, #24]     // src: after the character that ended it
+41 3d 7b d3                                      # 00f8:     ubfiz   x1, x10, #5, #16    // the slot: number h & 0xffff, or the next
+01 03 01 8b                                      # 00fc:     add     x1, x24, x1         // one that is free or has the same hash
+#Lword_find: ; offset 0x0100
+22 00 40 f9                                      # 0100:     ldr     x2, [x1]
+5f 00 0a eb                                      # 0104:     cmp     x2, x10
+a0 00 00 54                                      # 0108:     b.eq    Lword_ret (-> 011c)
+21 80 00 91                                      # 010c:     add     x1, x1, #32
+82 ff ff b5                                      # 0110:     cbnz    x2, Lword_find (-> 0100)
+21 80 00 d1                                      # 0114:     sub     x1, x1, #32
+2a 00 00 f9                                      # 0118:     str     x10, [x1]
+#Lword_ret:  ; offset 0x011c
+c0 03 5f d6                                      # 011c:     ret
+#
+# ---------------------------------------------------------------- primitives
+# Each is listed with its stack effect. Lnext runs the next xt of the
+# thread; Ldocol (the code of a colon definition) starts its body. Other
+# common words (dup swap over lit - = or branch ...) are defined in Forth
+# at the start of stage1/t.fs.
+#Ldocol:     ; offset 0x0120
+f3 0f 1f f8                                      # 0120:     str     x19, [sp, #-16]!
+13 09 40 f9                                      # 0124:     ldr     x19, [x8, #16]
+#Lnext:      ; offset 0x0128
+68 86 40 f8                                      # 0128:     ldr     x8, [x19], #8
+09 05 40 f9                                      # 012c:     ldr     x9, [x8, #8]
+20 01 1f d6                                      # 0130:     br      x9
+#Pdrop:      ; offset 0x0134
+80 86 40 f8                                      # 0134:     ldr     x0, [x20], #8
+fc ff ff 17                                      # 0138:     b       Lnext (-> 0128)
+#Pexit:      ; offset 0x013c
+f3 07 41 f8                                      # 013c:     ldr     x19, [sp], #16
+fa ff ff 17                                      # 0140:     b       Lnext (-> 0128)
+#Pconst:     ; offset 0x0144
+80 8e 1f f8                                      # 0144:     str     x0, [x20, #-8]!
+00 09 40 f9                                      # 0148:     ldr     x0, [x8, #16]
+f7 ff ff 17                                      # 014c:     b       Lnext (-> 0128)
+#P0branch:   ; offset 0x0150
+69 86 40 f8                                      # 0150:     ldr     x9, [x19], #8
+1f 00 00 f1                                      # 0154:     cmp     x0, #0
+33 01 93 9a                                      # 0158:     csel    x19, x9, x19, eq
+f6 ff ff 17                                      # 015c:     b       Pdrop (-> 0134)
+#Pfetch:     ; offset 0x0160
+00 00 40 f9                                      # 0160:     ldr     x0, [x0]
+f1 ff ff 17                                      # 0164:     b       Lnext (-> 0128)
+#Pstore:     ; offset 0x0168
+81 86 40 f8                                      # 0168:     ldr     x1, [x20], #8
+01 00 00 f9                                      # 016c:     str     x1, [x0]
+f1 ff ff 17                                      # 0170:     b       Pdrop (-> 0134)
+#Pcfetch:    ; offset 0x0174
+00 00 40 39                                      # 0174:     ldrb    w0, [x0]
+ec ff ff 17                                      # 0178:     b       Lnext (-> 0128)
+#Pcstore:    ; offset 0x017c
+81 86 40 f8                                      # 017c:     ldr     x1, [x20], #8
+01 00 00 39                                      # 0180:     strb    w1, [x0]
+ec ff ff 17                                      # 0184:     b       Pdrop (-> 0134)
+#Padd:       ; offset 0x0188
+81 86 40 f8                                      # 0188:     ldr     x1, [x20], #8
+20 00 00 8b                                      # 018c:     add     x0, x1, x0
+e6 ff ff 17                                      # 0190:     b       Lnext (-> 0128)
+#Pmul:       ; offset 0x0194
+81 86 40 f8                                      # 0194:     ldr     x1, [x20], #8
+20 7c 00 9b                                      # 0198:     mul     x0, x1, x0
+e3 ff ff 17                                      # 019c:     b       Lnext (-> 0128)
+#Pdiv:       ; offset 0x01a0
+81 86 40 f8                                      # 01a0:     ldr     x1, [x20], #8
+20 0c c0 9a                                      # 01a4:     sdiv    x0, x1, x0
+e0 ff ff 17                                      # 01a8:     b       Lnext (-> 0128)
+#Pand:       ; offset 0x01ac
+81 86 40 f8                                      # 01ac:     ldr     x1, [x20], #8
+20 00 00 8a                                      # 01b0:     and     x0, x1, x0
+dd ff ff 17                                      # 01b4:     b       Lnext (-> 0128)
+#Plt:        ; offset 0x01b8
+81 86 40 f8                                      # 01b8:     ldr     x1, [x20], #8
+3f 00 00 eb                                      # 01bc:     cmp     x1, x0
+e0 a7 9f 9a                                      # 01c0:     cset    x0, lt
+d9 ff ff 17                                      # 01c4:     b       Lnext (-> 0128)
+#Ptor:       ; offset 0x01c8
+e0 0f 1f f8                                      # 01c8:     str     x0, [sp, #-16]!
+da ff ff 17                                      # 01cc:     b       Pdrop (-> 0134)
+#Pfromr:     ; offset 0x01d0
+80 8e 1f f8                                      # 01d0:     str     x0, [x20, #-8]!
+e0 07 41 f8                                      # 01d4:     ldr     x0, [sp], #16
+d4 ff ff 17                                      # 01d8:     b       Lnext (-> 0128)
+#Psys:       ; offset 0x01dc
+e2 03 00 aa                                      # 01dc:     mov     x2, x0
+81 02 c1 a8                                      # 01e0:     ldp     x1, x0, [x20], #16
+90 86 40 f8                                      # 01e4:     ldr     x16, [x20], #8
+90 0b 10 8b                                      # 01e8:     add     x16, x28, x16, lsl #2
+00 02 3f d6                                      # 01ec:     blr     x16
+ce ff ff 17                                      # 01f0:     b       Lnext (-> 0128)
+#Pcolon:     ; offset 0x01f4
+b0 ff ff 97                                      # 01f4:     bl      Lword (-> 00b4)
+e2 02 40 f9                                      # 01f8:     ldr     x2, [x23]
+3b 88 00 a9                                      # 01fc:     stp     x27, x2, [x1, #8]   // code Ldocol, body here
+e1 0a 00 f9                                      # 0200:     str     x1, [x23, #16]      // latest
+ee 06 00 f9                                      # 0204:     str     x14, [x23, #8]      // state = 10: compiling
+c8 ff ff 17                                      # 0208:     b       Lnext (-> 0128)
+#Psemi:      ; offset 0x020c
+e2 02 40 f9                                      # 020c:     ldr     x2, [x23]
+5a 84 00 f8                                      # 0210:     str     x26, [x2], #8
+e2 02 00 f9                                      # 0214:     str     x2, [x23]
+ff 06 00 f9                                      # 0218:     str     xzr, [x23, #8]
+c3 ff ff 17                                      # 021c:     b       Lnext (-> 0128)
+#
+# ---------------------------------------------------------------- data
+# The names of the primitives, and their offsets from Ldocol in
+# instructions. The last two are exit (x26) and ; (immediate). vars is a
+# constant: its body is x23.
+#Snames:     ; offset 0x0220
+64 72 6f 70 20 30 62 72 61 6e 63 68 20 40 20 21  # 0220: .ascii  "drop 0branch @ ! c@ c! + * / and < >r r> "
+20 63 40 20 63 21 20 2b 20 2a 20 2f 20 61 6e 64  # 0230:
+20 3c 20 3e 72 20 72 3e 20                       # 0240:
+73 79 73 20 76 61 72 73 20 3a 20 65 78 69 74 20  # 0249: .ascii  "sys vars : exit ;"
+3b                                               # 0259:
+#Soffsets:   ; offset 0x025a
+05 0c 10 12 15 17                                # 025a: .byte   (Pdrop-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4, (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4
+1a 1d 20 23 26 2a                                # 0260: .byte   (Padd-Ldocol)/4, (Pmul-Ldocol)/4, (Pdiv-Ldocol)/4, (Pand-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4
+2c 2f 09 35 07 3b                                # 0266: .byte   (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pconst-Ldocol)/4, (Pcolon-Ldocol)/4, (Pexit-Ldocol)/4, (Psemi-Ldocol)/4
+00                                               # 026c: .byte   0

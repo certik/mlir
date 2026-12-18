@@ -1,8 +1,9 @@
-# seed0-sig.hex -- the ad-hoc code signature of seed0, at file offset 0x4000.
+# forth-sig.hex -- the ad-hoc code signature of seed0 with the forth kernel, at
+# file offset 0x4000.
 #
 # It only holds SHA-256 hashes of the four 4096-byte pages that precede it,
 # so that the kernel agrees to run seed0. Each hash can be checked with the
-# command shown next to it. (Pages 1-3 are all zeros.)
+# command shown next to it.
 fa de 0c c0                                      # SuperBlob magic CSMAGIC_EMBEDDED_SIGNATURE (big endian from here on)
 00 00 00 f2                                      # SuperBlob length
 00 00 00 01                                      # count: 1 blob
@@ -22,9 +23,9 @@ fa de 0c 02                                      #   CodeDirectory magic
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00  #   execSegBase 0, execSegLimit 0x4000, execSegFlags CS_EXECSEG_MAIN_BINARY
 00 00 00 00 00 00 00 01                         
 73 65 65 64 30 00                                #   identifier "seed0"
-dc dd 7d 5e a3 0c da 97 33 e4 83 d4 94 2b fb c3  #   SHA-256 of file bytes 0x0000..0x1000: check with
+fc 02 39 b4 7f e5 92 bf 5f 1c 31 91 05 0c 93 cb  #   SHA-256 of file bytes 0x0000..0x1000: check with
 #     head -c 4096 seed0 | tail -c 4096 | shasum -a 256
-42 6d 48 ed a0 2d 27 5e 82 79 d9 0f 8d e6 9e a1 
+52 53 01 7a 66 4b 40 7a b4 c6 30 fd 0b 91 cd bb 
 ad 7f ac b2 58 6f c6 e9 66 c0 04 d7 d1 d1 6b 02  #   SHA-256 of file bytes 0x1000..0x2000: check with
 #     head -c 8192 seed0 | tail -c 4096 | shasum -a 256
 4f 58 05 ff 7c b4 7c 7a 85 da bd 8b 48 89 2c a7 

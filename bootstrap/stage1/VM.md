@@ -71,7 +71,7 @@ that is, `exit(main(argc, argv))`; label 1 is `main`.
 
 The host functions are the only way out of the machine. They are the same
 six functions that seed0 gives to every image (see
-`stage0/macos-arm64/seed0.s`), so on a new operating system only seed0
+`stage0/macos-arm64/loader.s`), so on a new operating system only seed0's loader
 changes. Calls always pass three arguments; unused ones are 0. Errors are
 negative results.
 
@@ -82,7 +82,7 @@ negative results.
 | 2 | `write(fd, buf, n)`  | bytes written |
 | 3 | `open(path, mode)`   | a file descriptor; mode 0: read, 1: write (create or truncate, permissions 0644) |
 | 4 | `close(fd)`          | |
-| 5 | `alloc(n)`           | the address of `n` zero bytes of new memory, or 0 |
+| 5 | `alloc(n)`           | the address of `n` zero bytes of new memory (if there are none, the program ends with exit status 111) |
 
 A C program declares them as
 

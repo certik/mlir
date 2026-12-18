@@ -17,5 +17,6 @@ long host_open(char *path, long mode) {
 long host_close(long fd) { return close((int)fd); }
 char *host_alloc(long n) {
     void *p = mmap(0, (size_t)n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    return p == MAP_FAILED ? 0 : (char *)p;
+    if (p == MAP_FAILED) exit(111);
+    return (char *)p;
 }

@@ -64,7 +64,7 @@ void emit(long b) {
 }
 
 long hexdigit(long c) {
-    if (c < 97) return c - 48;
+    if (c < 97) { return c - 48; }
     return c - 87;
 }
 
@@ -90,8 +90,8 @@ void fix(long kind, long n) {
 void fail(long msg) {
     long n;
     n = 0;
-    while (ldb(msg + n)) n = n + 1;
-    sys(2, 2, (long)"vm2arm: ", 8);
+    while (ldb(msg + n)) { n = n + 1; }
+    sys(2, 2, S("vm2arm: "), 8);
     sys(2, 2, msg, n);
     sys(0, 1, 0, 0);
 }
@@ -110,7 +110,7 @@ void quad(long n) {
 // ldr xR, #8 (given as s); b #12; the 8 bytes of n: xR = n.
 void lit(long s, long n) {
     w(s);
-    w((long)"03000014");
+    w(S("03000014"));
     quad(n);
 }
 
@@ -140,12 +140,12 @@ void patch() {
     while (i < nfix) {
         f = fixes + (24 * i);
         d = ld(lab + (8 * ld(f + 16)));
-        if (d == 0) fail((long)"undefined label");
+        if (d == 0) { fail(S("undefined label")); }
         d = (d - 1) - ld(f);
         v = get4(code + ld(f));
-        if (ld(f + 8) == 'B') v = v | ((d / 4) & 67108863);
-        else if (ld(f + 8) == 'C') v = v | (((d / 4) & 524287) * 32);
-        else v = (v | ((d & 3) * 536870912)) | (((d / 4) & 524287) * 32);
+        if (ld(f + 8) == 'B') { v = v | ((d / 4) & 67108863); }
+        else if (ld(f + 8) == 'C') { v = v | (((d / 4) & 524287) * 32); }
+        else { v = (v | ((d & 3) * 536870912)) | (((d / 4) & 524287) * 32); }
         put4(code + ld(f), v);
         i = i + 1;
     }
@@ -159,7 +159,7 @@ void skip() {
     while (1) {
         c = ldb(pp);
         if (c == '#') {
-            while (((ldb(pp) == 10) == 0) & ((ldb(pp) == 0) == 0)) pp = pp + 1;
+            while (((ldb(pp) == 10) == 0) & ((ldb(pp) == 0) == 0)) { pp = pp + 1; }
         } else if ((c < 33) & ((c == 0) == 0)) {
             pp = pp + 1;
         } else {
@@ -177,13 +177,13 @@ long number() {
         neg = 1;
         pp = pp + 1;
     }
-    if ((ldb(pp) < '0') | ('9' < ldb(pp))) fail((long)"number expected");
+    if ((ldb(pp) < '0') | ('9' < ldb(pp))) { fail(S("number expected")); }
     v = 0;
     while (((ldb(pp) < '0') | ('9' < ldb(pp))) == 0) {
         v = ((v * 10) + ldb(pp)) - '0';
         pp = pp + 1;
     }
-    if (neg) v = 0 - v;
+    if (neg) { v = 0 - v; }
     return v;
 }
 
@@ -203,20 +203,20 @@ long opcode() {
     long t;
     long i;
     long k;
-    t = (long)"LEA IMM JMP JSR BZ BNZ ENT ADJ LEV LI LC SI SC PSH OR XOR AND EQ NE LT GT LE GE SHL SHR ADD SUB MUL DIV MOD SYS ";
+    t = S("LEA IMM JMP JSR BZ BNZ ENT ADJ LEV LI LC SI SC PSH OR XOR AND EQ NE LT GT LE GE SHL SHR ADD SUB MUL DIV MOD SYS ");
     k = 0;
     while (ldb(t)) {
         i = 0;
-        while ((ldb(t + i) == ldb(pp + i)) & ((ldb(t + i) == ' ') == 0)) i = i + 1;
+        while ((ldb(t + i) == ldb(pp + i)) & ((ldb(t + i) == ' ') == 0)) { i = i + 1; }
         if ((ldb(t + i) == ' ') & (ldb(pp + i) < 33)) {
             pp = pp + i;
             return k;
         }
-        while ((ldb(t) == ' ') == 0) t = t + 1;
+        while ((ldb(t) == ' ') == 0) { t = t + 1; }
         t = t + 1;
         k = k + 1;
     }
-    fail((long)"unknown operation");
+    fail(S("unknown operation"));
     return 0;
 }
 
@@ -252,7 +252,7 @@ void codelabels() {
 
 // x1 = pop()
 void pop1() {
-    w((long)"418740f8");                // ldr x1, [x26], #8
+    w(S("418740f8"));                // ldr x1, [x26], #8
 }
 
 // The code of operation k.
@@ -260,100 +260,100 @@ void op(long k) {
     long d;
     if (k == 0) {                       // LEA n
         operand();
-        lit((long)"40000058", arg);     // x0 = n
-        w((long)"a003008b");            // add x0, x29, x0
+        lit(S("40000058"), arg);     // x0 = n
+        w(S("a003008b"));            // add x0, x29, x0
     } else if (k == 1) {                // IMM n, IMM @N
         operand();
         if (isl) {
             d = ld(dlab + (8 * arg));
             if (d) {
-                lit((long)"40000058", d - 1);
-                w((long)"00001c8b");    // add x0, x0, x28
+                lit(S("40000058"), d - 1);
+                w(S("00001c8b"));    // add x0, x0, x28
             } else {
-                w((long)"00000010");    // adr x0, N
+                w(S("00000010"));    // adr x0, N
                 fix('A', arg);
             }
         } else {
-            lit((long)"40000058", arg);
+            lit(S("40000058"), arg);
         }
     } else if (k == 2) {                // JMP @N
         operand();
-        w((long)"00000014");            // b N
+        w(S("00000014"));            // b N
         fix('B', arg);
     } else if (k == 3) {                // JSR @N
         operand();
-        w((long)"00000094");            // bl N
+        w(S("00000094"));            // bl N
         fix('B', arg);
     } else if (k == 4) {                // BZ @N
         operand();
-        w((long)"000000b4");            // cbz x0, N
+        w(S("000000b4"));            // cbz x0, N
         fix('C', arg);
     } else if (k == 5) {                // BNZ @N
         operand();
-        w((long)"000000b5");            // cbnz x0, N
+        w(S("000000b5"));            // cbnz x0, N
         fix('C', arg);
     } else if (k == 6) {                // ENT n
         operand();
-        w((long)"5e8f1ff8");            // str x30, [x26, #-8]!
-        w((long)"5d8f1ff8");            // str x29, [x26, #-8]!
-        w((long)"fd031aaa");            // mov x29, x26
-        lit((long)"50000058", arg);     // x16 = n
-        w((long)"5a0310cb");            // sub x26, x26, x16
+        w(S("5e8f1ff8"));            // str x30, [x26, #-8]!
+        w(S("5d8f1ff8"));            // str x29, [x26, #-8]!
+        w(S("fd031aaa"));            // mov x29, x26
+        lit(S("50000058"), arg);     // x16 = n
+        w(S("5a0310cb"));            // sub x26, x26, x16
     } else if (k == 7) {                // ADJ n
         operand();
-        lit((long)"50000058", arg);     // x16 = n
-        w((long)"5a03108b");            // add x26, x26, x16
+        lit(S("50000058"), arg);     // x16 = n
+        w(S("5a03108b"));            // add x26, x26, x16
     } else if (k == 8) {                // LEV
-        w((long)"fa031daa");            // mov x26, x29
-        w((long)"5d8740f8");            // ldr x29, [x26], #8
-        w((long)"5e8740f8");            // ldr x30, [x26], #8
-        w((long)"c0035fd6");            // ret
+        w(S("fa031daa"));            // mov x26, x29
+        w(S("5d8740f8"));            // ldr x29, [x26], #8
+        w(S("5e8740f8"));            // ldr x30, [x26], #8
+        w(S("c0035fd6"));            // ret
     } else if (k == 9) {                // LI
-        w((long)"000040f9");            // ldr x0, [x0]
+        w(S("000040f9"));            // ldr x0, [x0]
     } else if (k == 10) {               // LC
-        w((long)"00008039");            // ldrsb x0, [x0]
+        w(S("00008039"));            // ldrsb x0, [x0]
     } else if (k == 11) {               // SI
         pop1();
-        w((long)"200000f9");            // str x0, [x1]
+        w(S("200000f9"));            // str x0, [x1]
     } else if (k == 12) {               // SC
         pop1();
-        w((long)"20000039");            // strb w0, [x1]
-        w((long)"001c4093");            // sxtb x0, w0
+        w(S("20000039"));            // strb w0, [x1]
+        w(S("001c4093"));            // sxtb x0, w0
     } else if (k == 13) {               // PSH
-        w((long)"408f1ff8");            // str x0, [x26, #-8]!
+        w(S("408f1ff8"));            // str x0, [x26, #-8]!
     } else if (k == 30) {               // SYS n
         operand();
-        w((long)"428740f8");            // ldr x2, [x26], #8
-        w((long)"418740f8");            // ldr x1, [x26], #8
-        w((long)"408740f8");            // ldr x0, [x26], #8
+        w(S("428740f8"));            // ldr x2, [x26], #8
+        w(S("418740f8"));            // ldr x1, [x26], #8
+        w(S("408740f8"));            // ldr x0, [x26], #8
         emit(112);                      // add x16, x27, #4 * n: 70 (3 + 16 * n) 00 91
         emit(3 + (16 * arg));           // (the 3: the high bits of x27)
         emit(0);
         emit(145);
-        w((long)"00023fd6");            // blr x16
+        w(S("00023fd6"));            // blr x16
     } else {                            // a = pop() OP a
         pop1();
-        if (k == 14) w((long)"200000aa");               // OR: orr x0, x1, x0
-        else if (k == 15) w((long)"200000ca");          // XOR: eor x0, x1, x0
-        else if (k == 16) w((long)"2000008a");          // AND: and x0, x1, x0
+        if (k == 14) { w(S("200000aa")); }               // OR: orr x0, x1, x0
+        else if (k == 15) { w(S("200000ca")); }          // XOR: eor x0, x1, x0
+        else if (k == 16) { w(S("2000008a")); }          // AND: and x0, x1, x0
         else if (k < 23) {
-            w((long)"3f0000eb");                        // cmp x1, x0
-            if (k == 17) w((long)"e0179f9a");           // EQ: cset x0, eq
-            else if (k == 18) w((long)"e0079f9a");      // NE: cset x0, ne
-            else if (k == 19) w((long)"e0a79f9a");      // LT: cset x0, lt
-            else if (k == 20) w((long)"e0d79f9a");      // GT: cset x0, gt
-            else if (k == 21) w((long)"e0c79f9a");      // LE: cset x0, le
-            else w((long)"e0b79f9a");                   // GE: cset x0, ge
+            w(S("3f0000eb"));                        // cmp x1, x0
+            if (k == 17) { w(S("e0179f9a")); }           // EQ: cset x0, eq
+            else if (k == 18) { w(S("e0079f9a")); }      // NE: cset x0, ne
+            else if (k == 19) { w(S("e0a79f9a")); }      // LT: cset x0, lt
+            else if (k == 20) { w(S("e0d79f9a")); }      // GT: cset x0, gt
+            else if (k == 21) { w(S("e0c79f9a")); }      // LE: cset x0, le
+            else { w(S("e0b79f9a")); }                   // GE: cset x0, ge
         }
-        else if (k == 23) w((long)"2020c09a");          // SHL: lsl x0, x1, x0
-        else if (k == 24) w((long)"2028c09a");          // SHR: asr x0, x1, x0
-        else if (k == 25) w((long)"2000008b");          // ADD: add x0, x1, x0
-        else if (k == 26) w((long)"200000cb");          // SUB: sub x0, x1, x0
-        else if (k == 27) w((long)"207c009b");          // MUL: mul x0, x1, x0
-        else if (k == 28) w((long)"200cc09a");          // DIV: sdiv x0, x1, x0
+        else if (k == 23) { w(S("2020c09a")); }          // SHL: lsl x0, x1, x0
+        else if (k == 24) { w(S("2028c09a")); }          // SHR: asr x0, x1, x0
+        else if (k == 25) { w(S("2000008b")); }          // ADD: add x0, x1, x0
+        else if (k == 26) { w(S("200000cb")); }          // SUB: sub x0, x1, x0
+        else if (k == 27) { w(S("207c009b")); }          // MUL: mul x0, x1, x0
+        else if (k == 28) { w(S("200cc09a")); }          // DIV: sdiv x0, x1, x0
         else {
-            w((long)"300cc09a");                        // MOD: sdiv x16, x1, x0
-            w((long)"0086009b");                        //      msub x0, x16, x0, x1
+            w(S("300cc09a"));                        // MOD: sdiv x16, x1, x0
+            w(S("0086009b"));                        //      msub x0, x16, x0, x1
         }
     }
 }
@@ -367,7 +367,7 @@ void token() {
     if (c == ':') {                     // :N
         pp = pp + 1;
         n = number();
-        if (n == 0) fail((long)"label 0");
+        if (n == 0) { fail(S("label 0")); }
         st(pend + (8 * npend), n);
         npend = npend + 1;
     } else if (((64 < c) & (c < 91)) == 1) {
@@ -377,7 +377,7 @@ void token() {
         datalabels();
         pp = pp + 1;
         while ((ldb(pp) == 34) == 0) {
-            if (ldb(pp) == 0) fail((long)"unterminated string");
+            if (ldb(pp) == 0) { fail(S("unterminated string")); }
             db(ldb(pp));
             pp = pp + 1;
         }
@@ -397,7 +397,7 @@ void token() {
     }
 }
 
-long start(long argc, long argv) {
+long start() {
     long n;
     long r;
     src = sys(5, 16777216, 0, 0);
@@ -408,31 +408,29 @@ long start(long argc, long argv) {
     fixes = sys(5, 67108864, 0, 0);
     pend = sys(5, 8388608, 0, 0);
     tmp = sys(5, 8, 0, 0);
-    if (((src == 0) | (code == 0)) | ((data == 0) | ((dlab == 0) | (lab == 0)))) fail((long)"out of memory");
-    if (((fixes == 0) | (pend == 0)) | (tmp == 0)) fail((long)"out of memory");
     n = 0;
     r = 1;
     while (0 < r) {
         r = sys(1, 0, src + n, (16777216 - 1) - n);
-        if (r < 0) fail((long)"read error");
+        if (r < 0) { fail(S("read error")); }
         n = n + r;
     }
     // start up: an image starts with a b instruction (seed0 checks it);
     // x27 = the host table, the VM stack (256 MiB) at x26, the data at x28
     // (label 0), then push argc and argv.
-    w((long)"01000014");                // b #4
-    w((long)"fb0302aa");                // mov x27, x2
-    w((long)"f30300aa");                // mov x19, x0
-    w((long)"f40301aa");                // mov x20, x1
-    w((long)"0000a2d2");                // mov x0, #0x10000000
-    w((long)"70530091");                // add x16, x27, #20
-    w((long)"00023fd6");                // blr x16: alloc
-    w((long)"1000a2d2");                // mov x16, #0x10000000
-    w((long)"1a00108b");                // add x26, x0, x16
-    w((long)"00000094");                // bl 0
+    w(S("01000014"));                // b #4
+    w(S("fb0302aa"));                // mov x27, x2
+    w(S("f30300aa"));                // mov x19, x0
+    w(S("f40301aa"));                // mov x20, x1
+    w(S("0000a2d2"));                // mov x0, #0x10000000
+    w(S("70530091"));                // add x16, x27, #20
+    w(S("00023fd6"));                // blr x16: alloc
+    w(S("1000a2d2"));                // mov x16, #0x10000000
+    w(S("1a00108b"));                // add x26, x0, x16
+    w(S("00000094"));                // bl 0
     fix('B', 0);
-    w((long)"538f1ff8");                // str x19, [x26, #-8]!
-    w((long)"548f1ff8");                // str x20, [x26, #-8]!
+    w(S("538f1ff8"));                // str x19, [x26, #-8]!
+    w(S("548f1ff8"));                // str x20, [x26, #-8]!
     pp = src;
     skip();
     while (ldb(pp)) {
@@ -442,7 +440,7 @@ long start(long argc, long argv) {
     codelabels();
     // the data, at least 8 bytes and a multiple of 8
     db(0);
-    while (dlen & 7) db(0);
+    while (dlen & 7) { db(0); }
     n = 0;
     while (n < dlen) {
         emit(ldb(data + n));
@@ -450,24 +448,24 @@ long start(long argc, long argv) {
     }
     // label 0: copy the data before it to x28 = alloc(size)
     st(lab, clen + 1);
-    w((long)"09000010");                // adr x9, #0
-    lit((long)"4a000058", dlen);        // x10 = the size of the data
-    w((long)"29010acb");                // sub x9, x9, x10
-    w((long)"f5031eaa");                // mov x21, x30
-    w((long)"e0030aaa");                // mov x0, x10
-    w((long)"70530091");                // add x16, x27, #20
-    w((long)"00023fd6");                // blr x16: alloc
-    w((long)"fc0300aa");                // mov x28, x0
-    w((long)"2b154038");                // ldrb w11, [x9], #1
-    w((long)"0b140038");                // strb w11, [x0], #1
-    w((long)"4a0500f1");                // subs x10, x10, #1
-    w((long)"a1ffff54");                // b.ne #-12
-    w((long)"a0025fd6");                // ret x21
+    w(S("09000010"));                // adr x9, #0
+    lit(S("4a000058"), dlen);        // x10 = the size of the data
+    w(S("29010acb"));                // sub x9, x9, x10
+    w(S("f5031eaa"));                // mov x21, x30
+    w(S("e0030aaa"));                // mov x0, x10
+    w(S("70530091"));                // add x16, x27, #20
+    w(S("00023fd6"));                // blr x16: alloc
+    w(S("fc0300aa"));                // mov x28, x0
+    w(S("2b154038"));                // ldrb w11, [x9], #1
+    w(S("0b140038"));                // strb w11, [x0], #1
+    w(S("4a0500f1"));                // subs x10, x10, #1
+    w(S("a1ffff54"));                // b.ne #-12
+    w(S("a0025fd6"));                // ret x21
     patch();
     n = 0;
     while (n < clen) {
         r = sys(2, 1, code + n, clen - n);
-        if ((0 < r) == 0) fail((long)"write error");
+        if ((0 < r) == 0) { fail(S("write error")); }
         n = n + r;
     }
     return 0;

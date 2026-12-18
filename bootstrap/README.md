@@ -17,45 +17,57 @@ the tinyc that `pixi run selfhost_tinyc_macho_llvm_stage2` builds from clang
 
 | step | input (in this directory) | built by | output | check |
 |---|---|---|---|---|
-| 0 | `stage0/macos-arm64/seed0.hex` + `seed0-sig.hex` (474 instructions) | `sed`, `xxd`, `dd` | `seed0`, 16 KiB Mach-O: runs images, interprets T | the kernel verifies the signature's page hashes |
-| 1 | `stage1/cc0.c` (1.5k lines of L0) | cc_s (`stage1/cc_s.c`, 920 lines of T, run by seed0) | `cc0.vm`, VM text | |
-| 2 | `cc0.vm` | vm2arm (`stage1/vm2arm.c`, 470 lines of T, run by seed0) | `cc0`, the C0 compiler, native | `tests/c0_features.c` |
+| 0 | `stage0/macos-arm64/loader.hex` + `stage0/arm64/forth.hex` + `forth-sig.hex` (207 instructions) | `sed`, `xxd`, `dd` | `seed0`, 16 KiB Mach-O: runs images and Forth | the kernel verifies the signature's page hashes |
+| 1 | `stage1/cc0.c` (1.5k lines of L0) | cc_s (`stage1/cc_s.c`, 920 lines of T, run by `t.fs` on seed0) | `cc0.vm`, VM text | |
+| 2 | `cc0.vm` | vm2arm (`stage1/vm2arm.c`, 470 lines of T, run by `t.fs` on seed0) | `cc0`, the C0 compiler, native | `tests/c0_features.c` |
 | 3 | `stage2/cc1_*.c` (6.5k lines of C0) | cc0, then vm2arm | `cc1a`, native | |
 | 4 | `stage2/cc1_*.c` | cc1a | `cc1`, 258 KB native | `tests/cc1_basic.c`; cc1 compiles itself to a fixpoint |
 | 5 | tinyc + corec, about 100k lines of C | cc1 | `tinyc0`, a flat image run by seed0 | |
 | 6 | tinyc + corec | tinyc0 | `tinyc1`, Mach-O | |
 | 7 | tinyc + corec | tinyc1 | `tinyc2`, Mach-O | `tinyc1 == tinyc2`, and equal to the clang-bootstrapped tinyc |
 
-seed0 is the only hand-written code; everything after it is C source: there
-is no generated code in this directory. Each step is a small increase in what
-the language can express:
+seed0 is the only hand-written machine code; after it come `t.fs` (170
+lines of Forth) and C source: there is no generated code in this directory.
+Each step is a small increase in what the language can express:
 
 * **seed0** is the only real Mach-O file, the only code that knows about
-  macOS, and the only hand-written code. macOS on Apple silicon only runs
-  binaries that are signed and loaded through dyld. seed0 therefore has the
-  minimal set of load commands dyld accepts, plus an ad-hoc signature that
-  is only a list of SHA-256 page hashes. Its code
-  (`stage0/macos-arm64/seed0.s`, 474 instructions) reads the file named by
+  macOS, and the only hand-written machine code. macOS on Apple silicon
+  only runs binaries that are signed and loaded through dyld. seed0
+  therefore has the minimal set of load commands dyld accepts, plus an
+  ad-hoc signature that is only a list of SHA-256 page hashes. Its code has
+  two parts (`stage0/README.md`): the **loader** (`stage0/macos-arm64/
+  loader.s`, 71 instructions, the only part that depends on macOS) and a
+  **kernel** (only depends on the CPU). The loader reads the file named by
   `argv[1]` into memory. Then:
   * If the file starts with a `b` instruction, it is a flat,
-    position-independent aarch64 **image**: seed0 (80 instructions for this
-    part, with the host functions) marks the memory executable and jumps to
-    it, passing the remaining arguments and a table of six **host
-    functions**: exit, read, write, open, close and alloc. Every later stage
-    is such an image, run as `seed0 IMAGE args...`, that reaches the system
-    only through these six functions. So no later stage deals with Mach-O,
-    code signing or system calls.
-  * Otherwise it is a **T program**, which seed0 interprets (394
-    instructions). T (`stage1/T.md`) is the smallest C subset that is still
-    comfortable to write a compiler in: every value is a `long`, there are
-    functions, globals, locals, `if`/`while`/`return`, the binary operators
-    `+ - * / & | < ==` (without precedence), numbers, characters and
-    strings, and the built in functions `ld`, `st`, `ldb`, `stb` (memory)
-    and `sys` (the host functions). seed0 splits the program into tokens and
-    then runs it from the tokens, so it needs no code generation and knows
-    only the 9 instructions of the operators. Names are known by a 64-bit
-    hash. A T program is also a C program: with `stage1/t.h` it builds with
-    clang, and `stage1/tint.c` is seed0's interpreter in C.
+    position-independent aarch64 **image**: the loader marks the memory
+    executable and jumps to it, passing the remaining arguments and a
+    table of six **host functions**: exit, read, write, open, close and
+    alloc. Every later stage is such an image, run as `seed0 IMAGE
+    args...`, that reaches the system only through these six functions. So
+    no later stage deals with Mach-O, code signing or system calls.
+  * Otherwise it runs the kernel, which is entered the same way. The
+    kernel (`stage0/arm64/forth.s`, 136 instructions) is a small Forth
+    (`stage1/FORTH.md`): 18 words, numbers, and an outer interpreter. It
+    knows nothing about T or C.
+* **t.fs** (`stage1/t.fs`, 170 lines of Forth) first defines the Forth it
+  needs (`dup`, `if`, comments and so on), then compiles a **T program** to
+  threaded code and runs it: `seed0 t.fs PROGRAM.c`. T (`stage1/T.md`) is
+  the smallest C subset that is still comfortable to write a compiler in:
+  every value is a `long`, there are functions, globals, locals,
+  `if`/`else`/`while` (with `{ }` bodies) and `return`, the binary
+  operators `+ - * / & | < ==` (without precedence), numbers, characters
+  and strings, and the built in functions `ld`, `st`, `ldb`, `stb`
+  (memory), `S` (a string as a number) and `sys` (the host functions). A T
+  program is also a C program: with `stage1/t.h` it builds with clang.
+  `stage1/tint.c` is a T interpreter in C, which also checks the rules that
+  the T kernel relies on without checking them.
+* **The T kernel** (`stage0/arm64/t.s`, 277 instructions) is the
+  alternative to Forth and `t.fs`: it interprets T directly (`KERNEL=t sh
+  bootstrap.sh`, then `seed0 PROGRAM.c`). It splits the program into tokens
+  and runs it from the tokens, knowing names only by a hash. It makes seed0
+  bigger (348 instructions) but needs no other language. Both kernels give
+  byte-identical results, which `dev/check_with_clang.sh` checks.
 * **cc_s** compiles L0, a small subset of C (long, char, pointers, enums,
   if/while/return, the usual operators with precedence), to VM text: a
   c4-style stack machine with 31 operations (`stage1/VM.md`). It is written
@@ -87,16 +99,16 @@ the language can express:
 ## What is compiled and what is interpreted
 
 Every program in the chain is a flat aarch64 image that seed0 loads and
-runs, except two: `cc_s.c` and `vm2arm.c` are never turned into machine
-code. seed0, the only interpreter in the chain, runs them from their source
-each time they are used. Nothing interprets VM text: vm2arm translates it
-into machine code.
+runs, except three: `t.fs`, `cc_s.c` and `vm2arm.c` are never turned into
+machine code. seed0's Forth runs `t.fs`, which compiles the T program to
+threaded code (lists of Forth words) every time it is used, and runs it.
+Nothing interprets VM text: vm2arm translates it into machine code.
 
 ```
-seed0 runs cc_s.c:    cc0.c     → cc0.vm     (L0 source → VM text)
-seed0 runs vm2arm.c:  cc0.vm    → cc0        (VM text → native C0 compiler)
+t.fs runs cc_s.c:     cc0.c     → cc0.vm     (L0 source → VM text)
+t.fs runs vm2arm.c:   cc0.vm    → cc0        (VM text → native C0 compiler)
 cc0:                  cc1_*.c   → cc1.vm
-seed0 runs vm2arm.c:  cc1.vm    → cc1a       (native cc1; each VM operation expanded)
+t.fs runs vm2arm.c:   cc1.vm    → cc1a       (native cc1; each VM operation expanded)
 cc1a:                 cc1_*.c   → cc1        (cc1 rebuilt with its own aarch64 backend)
 cc1:                  cc1_*.c   → cc1b       check: cc1b == cc1
 cc1:                  tinyc     → tinyc0 → tinyc1 → tinyc2
@@ -104,9 +116,10 @@ cc1:                  tinyc     → tinyc0 → tinyc1 → tinyc2
 
 | program | how it is built | what it does |
 |---|---|---|
-| seed0 | hand-written hex (`sed`, `xxd`, `dd`) | runs images; **interprets** T |
-| cc_s | none: T source, **interpreted** by seed0 | compiles L0 to VM text |
-| vm2arm | none: T source, **interpreted** by seed0 | translates VM text to an aarch64 image |
+| seed0 | hand-written hex (`sed`, `xxd`, `dd`) | runs images; **interprets** Forth |
+| t.fs | none: Forth source, **interpreted** by seed0 | compiles T to threaded code and runs it |
+| cc_s | none: T source, compiled by t.fs each time | compiles L0 to VM text |
+| vm2arm | none: T source, compiled by t.fs each time | translates VM text to an aarch64 image |
 | cc0 | cc_s, then vm2arm | native; compiles C0 to VM text |
 | cc1a | cc0, then vm2arm | native; the full C compiler, which emits aarch64 directly |
 | cc1 | cc1a | native; the same compiler, now compiled by itself |
@@ -123,11 +136,12 @@ You have to trust the macOS kernel, dyld, `/bin/sh`, `sed`, `xxd` and `dd`.
 `bash`, `cat`, `cmp`, `cp` and `mkdir` are only used for plumbing. No byte
 enters the chain without its explanation next to it:
 
-* `seed0.hex` describes every header field, and lists every instruction with
-  its offset and assembly; a branch also shows the offset it goes to. The
-  signature's page hashes can be recomputed with the
-  `head -c ... | tail -c 4096 | shasum -a 256` commands written next to them.
-* Everything else is source code: cc_s, vm2arm, cc0, cc1 and tinyc.
+* `loader.hex` describes every header field, and `loader.hex` and
+  `forth.hex` list every instruction with its offset and assembly; a
+  branch also shows the offset it goes to. The signature's page hashes can
+  be recomputed with the `head -c ... | tail -c 4096 | shasum -a 256`
+  commands written next to them.
+* Everything else is source code: t.fs, cc_s, vm2arm, cc0, cc1 and tinyc.
   `dev/check_with_clang.sh` checks that clang builds of them, and the
   reference interpreter `tint.c`, produce byte-identical results at every
   step.
@@ -136,7 +150,7 @@ enters the chain without its explanation next to it:
 
 * seed0 maps the image read-write, then changes it to read-execute, and jumps
   to offset 0. x0 holds argc and x1 holds argv (both without seed0's own
-  entry). x2 holds the host function table: function n is at x2 + 4n, takes
+  entry; x3 holds the image itself). x2 holds the host function table: function n is at x2 + 4n, takes
   x0..x2, returns x0 (negative on error) and changes only x0..x5, x16, x30
   and the flags.
 * VM programs are described in `stage1/VM.md`. vm2arm keeps the VM's `a`
@@ -181,12 +195,17 @@ The following was established by experiment (`dev/mkseed.py` produces
 ## Files
 
     bootstrap.sh                   the whole chain
-    stage0/macos-arm64/seed0.hex   Mach-O header + loader + host functions + T interpreter (generated by dev/mkseed.py from seed0.s)
-    stage0/macos-arm64/seed0-sig.hex   its ad-hoc code signature
-    stage0/macos-arm64/seed0.s     assembly source of seed0
-    stage1/T.md                    T, the language seed0 interprets
+    stage0/README.md               how seed0 is put together, and what other platforms need
+    stage0/macos-arm64/loader.hex  Mach-O header + loader + host functions (generated by dev/mkseed.py from loader.s)
+    stage0/macos-arm64/loader.s    assembly source of the loader
+    stage0/arm64/forth.hex, forth.s    the Forth kernel (hex generated from the assembly)
+    stage0/arm64/t.hex, t.s        the T kernel, the alternative (KERNEL=t)
+    stage0/macos-arm64/forth-sig.hex, t-sig.hex   the ad-hoc code signature of seed0 with each kernel
+    stage1/FORTH.md                the Forth that every Forth kernel implements
+    stage1/t.fs                    T to threaded code, in Forth
+    stage1/T.md                    T, the language of cc_s and vm2arm
     stage1/t.h                     builds a T program with an ordinary C compiler (dev only)
-    stage1/tint.c                  seed0's T interpreter in standard C (dev only)
+    stage1/tint.c                  a T interpreter in standard C, like the T kernel, that checks T's rules (dev only)
     stage1/cc_s.c                  the L0 compiler, written in T
     stage1/vm2arm.c                VM text -> aarch64 image, written in T
     stage1/VM.md                   the VM, its text format and the host functions
@@ -214,18 +233,20 @@ floating point). cc_s and the VM follow Robert Swierczek's
   `cc1_proto.c`) and `dev/build_cc1_host.sh` for a fast clang build.
 * After changing a T program (`cc_s.c`, `vm2arm.c`), build it with clang
   (`clang -fwrapv stage1/cc_s.c`) to test it, then run `bootstrap.sh`.
-* After changing `seed0.s`, run `dev/mkseed.py`; `dev/asmlisting.py
-  seed0.s | dev/hexcount.py /dev/stdin` counts its instructions and data.
-* `sh dev/check_with_clang.sh` (after `bootstrap.sh`) checks that clang-built
-  tint, cc_s, vm2arm, cc0 and cc1 produce byte-identical results.
+* After changing `loader.s`, `forth.s` or `t.s`, run `dev/mkseed.py`;
+  `dev/asmlisting.py FILE.s | dev/hexcount.py /dev/stdin` counts its
+  instructions and data.
+* `sh dev/check_with_clang.sh` (after `bootstrap.sh`) checks that both
+  kernels, and clang-built tint, cc_s, vm2arm, cc0 and cc1, produce
+  byte-identical results.
 
 ## Possible next steps
 
-* Shrink seed0's interpreter further, or add operator precedence to T
-  (about 8 instructions) so that the T programs need fewer parentheses.
+* Shrink the Forth kernel further, or add operator precedence to T (in
+  `t.fs`) so that the T programs need fewer parentheses.
 * Our own `sed`/`xxd` replacements so that only seed0 and the shell come
   from the system, on every platform (including Windows).
-* Linux (x86_64 and aarch64) and Windows: write a seed0 for the OS (its
-  host functions and, per architecture, the T interpreter), and for x86_64 a
-  vm2x64 and a cc1 backend. cc_s, cc0, the rest of cc1 and `platform_bootstrap.c` stay the
-  same.
+* Linux (x86_64 and aarch64) and Windows: write a loader for the OS, and
+  for x86_64 a Forth kernel, a vm2x64 and a cc1 backend. `t.fs`, cc_s, cc0,
+  the rest of cc1 and `platform_bootstrap.c` stay the same (see
+  `stage0/README.md`).

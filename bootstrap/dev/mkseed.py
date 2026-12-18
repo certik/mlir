@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Development aid (NOT part of the bootstrap chain).
 
-Writes stage0/seed0.hex and stage0/seed0-sig.hex: the annotated hexadecimal
-source of the only Mach-O executable of the bootstrap. The chain itself only
-runs `sed` and `xxd -r -p` on these files (see bootstrap.sh). This script
-documents how every byte was chosen and lets anyone regenerate and diff them.
+Writes the annotated hexadecimal source of seed0, the only Mach-O executable
+of the bootstrap, from the assembly sources:
+  stage0/macos-arm64/loader.hex    the Mach-O header and the loader (loader.s)
+  stage0/arm64/KERNEL.hex          a kernel (KERNEL.s: forth or t)
+  stage0/macos-arm64/KERNEL-sig.hex  the code signature of seed0 with KERNEL
+The chain itself only runs `sed` and `xxd -r -p` on these files (see
+bootstrap.sh). This script documents how every byte was chosen and lets
+anyone regenerate and diff them.
 
 File layout of seed0 (16384 + 256 bytes):
   0x0000  mach_header_64 + load commands
-  0x0300  __TEXT,__text : the loader (seed0.s)
+  0x0300  __TEXT,__text : the loader, then the kernel
   ....    zero padding up to 0x4000 (done by `dd conv=sync` in bootstrap.sh)
-  0x4000  __LINKEDIT    : the ad-hoc code signature (seed0-sig.hex)
+  0x4000  __LINKEDIT    : the ad-hoc code signature (KERNEL-sig.hex)
 macOS on Apple silicon only runs this if: it is code signed (ad-hoc is
 enough), loaded by dyld (LC_LOAD_DYLINKER + LC_MAIN + libSystem), PIE, has
 a 4 GiB __PAGEZERO, has LC_SYMTAB + LC_DYSYMTAB, and every segment starts at
@@ -22,6 +26,8 @@ import asmlisting
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 S0 = os.path.join(HERE, '..', 'stage0', 'macos-arm64')
+CPU = os.path.join(HERE, '..', 'stage0', 'arm64')
+KERNELS = ['forth', 't']
 PAGE = 0x4000
 BASE = 0x100000000
 CODE_OFF = 0x300
@@ -34,8 +40,7 @@ def u64(v, c): f('<Q', v, c)
 def name(s, n, c): rows.append((s.encode().ljust(n, b'\0'), c))
 def section(title): rows.append((None, title))
 
-code = asmlisting.text_bytes(os.path.join(S0, 'seed0.s'))
-code_len = len(code)
+loader = asmlisting.text_bytes(os.path.join(S0, 'loader.s'))
 SIG_SIZE = 256  # SuperBlob(12) + index(8) + CodeDirectory(88 + 6 + 4*32) = 242, padded
 
 section('mach_header_64')
@@ -60,7 +65,7 @@ name('__TEXT', 16, 'segname')
 u64(BASE, 'vmaddr'); u64(PAGE, 'vmsize'); u64(0, 'fileoff'); u64(PAGE, 'filesize')
 u32(5, 'maxprot r-x'); u32(5, 'initprot r-x'); u32(1, 'nsects'); u32(0, 'flags')
 name('__text', 16, '  sectname'); name('__TEXT', 16, '  segname')
-u64(BASE + CODE_OFF, '  addr'); u64(code_len, '  size')
+u64(BASE + CODE_OFF, '  addr'); u64(PAGE - CODE_OFF, '  size: the rest of the page')
 u32(CODE_OFF, '  offset'); u32(2, '  align 2^2'); u32(0, '  reloff'); u32(0, '  nreloc')
 u32(0x80000400, '  flags S_ATTR_PURE_INSTRUCTIONS|S_ATTR_SOME_INSTRUCTIONS')
 u32(0, '  reserved1'); u32(0, '  reserved2'); u32(0, '  reserved3')
@@ -98,43 +103,44 @@ u32(0x1d, 'cmd LC_CODE_SIGNATURE'); u32(16, 'cmdsize'); u32(PAGE, 'dataoff'); u3
 hdr = b''.join(b for b, _ in rows if b is not None)
 assert len(hdr) == 32 + 0x210, hex(len(hdr))
 rows.append((b'\0' * (CODE_OFF - len(hdr)), 'zero padding up to the code at 0x300'))
-image = bytearray(b''.join(b for b, _ in rows if b is not None))
-assert len(image) == CODE_OFF
-image += code
-image += b'\0' * (PAGE - len(image))
+header = b''.join(b for b, _ in rows if b is not None)
+assert len(header) == CODE_OFF
 
-# ---- the code signature --------------------------------------------------
-be = lambda fmt, *v: struct.pack('>' + fmt, *v)
-ident = b'seed0\0'
-nslots = PAGE // 4096
-hash_off = 88 + len(ident)
-cd_len = hash_off + 32 * nslots
-hashes = [hashlib.sha256(bytes(image[i * 4096:(i + 1) * 4096])).digest() for i in range(nslots)]
-sig = []
-def s(b, c): sig.append((b, c))
-s(be('I', 0xfade0cc0), 'SuperBlob magic CSMAGIC_EMBEDDED_SIGNATURE (big endian from here on)')
-s(be('I', 12 + 8 + cd_len), 'SuperBlob length')
-s(be('I', 1), 'count: 1 blob')
-s(be('II', 0, 20), 'index[0]: type CSSLOT_CODEDIRECTORY, offset 20')
-s(be('I', 0xfade0c02), '  CodeDirectory magic')
-s(be('I', cd_len), '  length')
-s(be('I', 0x20400), '  version')
-s(be('I', 0x2), '  flags CS_ADHOC')
-s(be('I', hash_off), '  hashOffset')
-s(be('I', 88), '  identOffset')
-s(be('I', 0), '  nSpecialSlots')
-s(be('I', nslots), '  nCodeSlots: 4 pages of 4096 bytes')
-s(be('I', PAGE), '  codeLimit: everything before the signature')
-s(bytes([32, 2, 0, 12]), '  hashSize 32, hashType SHA-256, platform 0, pageSize 2^12')
-s(be('IIII', 0, 0, 0, 0), '  spare2, scatterOffset, teamOffset, spare3')
-s(be('Q', 0), '  codeLimit64')
-s(be('QQQ', 0, PAGE, 1), '  execSegBase 0, execSegLimit 0x4000, execSegFlags CS_EXECSEG_MAIN_BINARY')
-s(ident, '  identifier "seed0"')
-for i, h in enumerate(hashes):
-    s(h, '  SHA-256 of file bytes 0x%04x..0x%04x: check with\n#     head -c %d seed0 | tail -c 4096 | shasum -a 256' % (i * 4096, (i + 1) * 4096, (i + 1) * 4096))
-sigb = b''.join(b for b, _ in sig)
-assert len(sigb) <= SIG_SIZE
-s(b'\0' * (SIG_SIZE - len(sigb)), 'zero padding')
+def signature(image):
+    # ---- the code signature --------------------------------------------------
+    be = lambda fmt, *v: struct.pack('>' + fmt, *v)
+    ident = b'seed0\0'
+    nslots = PAGE // 4096
+    hash_off = 88 + len(ident)
+    cd_len = hash_off + 32 * nslots
+    hashes = [hashlib.sha256(bytes(image[i * 4096:(i + 1) * 4096])).digest() for i in range(nslots)]
+    sig = []
+    def s(b, c): sig.append((b, c))
+    s(be('I', 0xfade0cc0), 'SuperBlob magic CSMAGIC_EMBEDDED_SIGNATURE (big endian from here on)')
+    s(be('I', 12 + 8 + cd_len), 'SuperBlob length')
+    s(be('I', 1), 'count: 1 blob')
+    s(be('II', 0, 20), 'index[0]: type CSSLOT_CODEDIRECTORY, offset 20')
+    s(be('I', 0xfade0c02), '  CodeDirectory magic')
+    s(be('I', cd_len), '  length')
+    s(be('I', 0x20400), '  version')
+    s(be('I', 0x2), '  flags CS_ADHOC')
+    s(be('I', hash_off), '  hashOffset')
+    s(be('I', 88), '  identOffset')
+    s(be('I', 0), '  nSpecialSlots')
+    s(be('I', nslots), '  nCodeSlots: 4 pages of 4096 bytes')
+    s(be('I', PAGE), '  codeLimit: everything before the signature')
+    s(bytes([32, 2, 0, 12]), '  hashSize 32, hashType SHA-256, platform 0, pageSize 2^12')
+    s(be('IIII', 0, 0, 0, 0), '  spare2, scatterOffset, teamOffset, spare3')
+    s(be('Q', 0), '  codeLimit64')
+    s(be('QQQ', 0, PAGE, 1), '  execSegBase 0, execSegLimit 0x4000, execSegFlags CS_EXECSEG_MAIN_BINARY')
+    s(ident, '  identifier "seed0"')
+    for i, h in enumerate(hashes):
+        s(h, '  SHA-256 of file bytes 0x%04x..0x%04x: check with\n#     head -c %d seed0 | tail -c 4096 | shasum -a 256' % (i * 4096, (i + 1) * 4096, (i + 1) * 4096))
+    sigb = b''.join(b for b, _ in sig)
+    assert len(sigb) <= SIG_SIZE
+    s(b'\0' * (SIG_SIZE - len(sigb)), 'zero padding')
+
+    return sig, sigb
 
 def write(path, title, rows):
     with open(path, 'w') as fp:
@@ -143,7 +149,7 @@ def write(path, title, rows):
             if b is None:
                 fp.write('\n# ---- %s\n' % c)
                 continue
-            if not b:                   # a label or a comment of seed0.s
+            if not b:                   # a label or a comment of the .s
                 fp.write(('#%s\n' % c).rstrip() + '\n')
                 continue
             for k in range(0, len(b), 16):
@@ -151,31 +157,52 @@ def write(path, title, rows):
                 fp.write('%-48s' % ' '.join('%02x' % x for x in chunk))
                 fp.write(' # %s\n' % c if k == 0 else '\n')
 
-seed_title = '''# seed0.hex -- the Mach-O header and code of seed0, the bootstrap seed.
+
+def listing_rows(path):
+    out = []
+    for line in asmlisting.listing(path).splitlines():
+        if line and line[0] in '0123456789abcdef':
+            hx, c = line.split(';', 1)
+            out.append((bytes.fromhex(hx), c.strip()))
+        elif line.startswith('#'):
+            out.append((b'', line[1:].rstrip()))
+        elif not line and out and out[-1][0] != b'':
+            out.append((b'', ''))
+    return out
+
+write(os.path.join(S0, 'loader.hex'), '''# loader.hex -- the Mach-O header and the loader of seed0, the bootstrap seed.
 #
-# Build (bootstrap.sh):  sed 's/[#;].*//' seed0.hex | xxd -r -p | dd bs=16384 conv=sync
-# i.e. these bytes, zero padded to 16384 bytes, followed by seed0-sig.hex.
-# Every byte is explained by the comment next to it. The code is listed
-# instruction by instruction with its offset and assembly, with the labels
-# and comments of seed0.s; a branch also shows the offset it goes to.
-'''
-code_rows = [(None, '__TEXT,__text at file offset 0x300: the loader, the host functions and the T interpreter (seed0.s); offsets are from 0x300')]
-for line in asmlisting.listing(os.path.join(S0, 'seed0.s')).splitlines():
-    if line and line[0] in '0123456789abcdef':
-        hx, c = line.split(';', 1)
-        code_rows.append((bytes.fromhex(hx), c.strip()))
-    elif line.startswith('#'):
-        code_rows.append((b'', line[1:].rstrip()))
-    elif not line and code_rows[-1][0] != b'':
-        code_rows.append((b'', ''))
-write(os.path.join(S0, 'seed0.hex'), seed_title, rows + code_rows)
-write(os.path.join(S0, 'seed0-sig.hex'), '''# seed0-sig.hex -- the ad-hoc code signature of seed0, at file offset 0x4000.
+# Build (bootstrap.sh), with KERNEL forth or t:
+#     sed 's/[#;].*//' loader.hex ../arm64/KERNEL.hex | xxd -r -p | dd bs=16384 conv=sync
+# then append KERNEL-sig.hex the same way. Every byte is explained by the
+# comment next to it. The code is listed instruction by instruction with its
+# offset and assembly, with the labels and comments of loader.s; a branch
+# also shows the offset it goes to.
+''', rows + [(None, '__TEXT,__text at file offset 0x300: the loader and the host functions (loader.s); offsets are from 0x300')]
+      + listing_rows(os.path.join(S0, 'loader.s')))
+
+out = sys.argv[1] if len(sys.argv) > 1 else None   # optionally write the expected seeds
+for k in KERNELS:
+    src = os.path.join(CPU, k + '.s')
+    code = asmlisting.text_bytes(src)
+    write(os.path.join(CPU, k + '.hex'), '''# %s.hex -- the %s kernel of seed0 for aarch64, from %s.s. The loader
+# (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
+# byte. The code is listed instruction by instruction with its offset (from
+# the start of the kernel) and assembly, with the labels and comments of
+# %s.s; a branch also shows the offset it goes to.
+''' % (k, {'forth': 'Forth', 't': 'T'}[k], k, k), listing_rows(src))
+    image = bytearray(header + loader + code)
+    assert len(image) <= PAGE
+    image += b'\0' * (PAGE - len(image))
+    sig, sigb = signature(image)
+    write(os.path.join(S0, k + '-sig.hex'), '''# %s-sig.hex -- the ad-hoc code signature of seed0 with the %s kernel, at
+# file offset 0x4000.
 #
 # It only holds SHA-256 hashes of the four 4096-byte pages that precede it,
 # so that the kernel agrees to run seed0. Each hash can be checked with the
-# command shown next to it. (Pages 1-3 are all zeros.)
-''', sig)
-if len(sys.argv) > 1:   # optionally write the expected seed0 for comparison
-    with open(sys.argv[1], 'wb') as fp:
-        fp.write(bytes(image) + sigb + b'\0' * (SIG_SIZE - len(sigb)))
-print('seed0: %d code bytes, signature %d bytes' % (code_len, len(sigb)))
+# command shown next to it.
+''' % (k, k), sig)
+    if out:
+        with open(os.path.join(out, 'seed0-' + k), 'wb') as fp:
+            fp.write(bytes(image) + sigb + b'\0' * (SIG_SIZE - len(sigb)))
+    print('seed0 with %s: %d loader + %d kernel code bytes, signature %d bytes' % (k, len(loader), len(code), len(sigb)))

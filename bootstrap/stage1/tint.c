@@ -1,16 +1,23 @@
-// tint.c -- the T interpreter of seed0, in standard C (for development).
+// tint.c -- the T kernel of seed0, in standard C (for development).
 //
 //     tint PROGRAM.c [ARGS...] < INPUT
 //
 // Runs the T program (see T.md) directly from its tokens: there is no code
-// generation. seed0 (stage0/macos-arm64/seed0.s) contains the same
-// interpreter in assembly, and `seed0 PROGRAM.c` must behave the same.
+// generation. seed0's T kernel (stage0/arm64/t.s) is the same interpreter
+// in assembly, and `seed0 PROGRAM.c` with it must behave the same, as must
+// `seed0 t.fs PROGRAM.c` with the Forth kernel.
 //
-// seed0 knows a name only by a 64-bit hash of its characters; this version
-// computes the same hash and fails if two names of the program collide.
+// The kernel checks almost nothing; this version checks the rules of T.md
+// that it relies on, so that a program that runs here runs the same there:
+//   * the T kernel knows a name only by its slot, picked by a hash of its
+//     characters; two names of a program must not get the same slot;
+//   * the body of an if, else (other than else if) and while is a { } block;
+//   * a function is found from its name at the top level, so the definition
+//     must be the last time its name appears at the top level;
+//   * local variables start with no particular value (here: a poison value).
 //
 // The program is first split into tokens. Every name is a symbol with a
-// value (a variable) and a position (a function: its '(' token). Variables
+// value (a variable) and a position (a function: its name token). Variables
 // use shallow binding: a call saves the values of the parameter and local
 // symbols, sets them and restores them on return. That is why T forbids a
 // local with the name of a global variable.
@@ -23,11 +30,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-enum { T_EOF, T_NUM, T_STR, T_ID };
-enum { S_START, S_LD, S_ST, S_LDB, S_STB, S_SYS, S_LONG, S_IF, S_ELSE, S_WHILE, S_RETURN };
+enum { T_EOF, T_NUM, T_ID = 3 };
+enum { S_START, S_LD, S_ST, S_LDB, S_STB, S_S, S_SYS, S_LONG, S_IF, S_ELSE, S_WHILE, S_RETURN, S_ARGV };
+#define NBUILTIN 7                      // start and the built in functions
+#define POISON 0x5eed5eed5eed5eedL      // the value of a new local variable
 
-typedef struct { long tk, val; } Tok;   // T_NUM: the value, T_STR: the address, T_ID: the symbol
-typedef struct { char *name; long len, value, pos; unsigned long hash; } Sym;
+typedef struct { long tk, val; } Tok;   // T_NUM: the value (a string: its address), T_ID: the symbol
+typedef struct { char *name; long len, value, pos; unsigned long slot; } Sym;
 
 static Tok *toks, *t;                   // the tokens, the current one
 static Sym syms[1 << 16];
@@ -40,22 +49,24 @@ static void fail(const char *msg) {
     exit(1);
 }
 
-// seed0's hash of a name: h = h * 0x100000001b3 + c, starting with h = 0.
-static unsigned long hash(const char *s, long n) {
+// seed0's slot of a name: h = h * K + c, starting with h = 0, then the top
+// 24 bits of h * K, where K = 0x100000001b3.
+static unsigned long slot(const char *s, long n) {
     unsigned long h = 0;
     for (long i = 0; i < n; i++) h = h * 0x100000001b3UL + (unsigned char)s[i];
-    return h;
+    return (h * 0x100000001b3UL) >> 40;
 }
 
 static long intern(char *s, long n) {
-    unsigned long h = hash(s, n);
+    unsigned long k = slot(s, n);
     for (long i = 0; i < nsym; i++) {
         if (syms[i].len == n && memcmp(syms[i].name, s, n) == 0) return i;
-        if (syms[i].hash == h) fail("two names have the same hash");
+        if (syms[i].slot == k) fail("two names have the same slot: rename one");
     }
+    if (nsym == (1 << 16)) fail("too many names");
     syms[nsym].name = s;
     syms[nsym].len = n;
-    syms[nsym].hash = h;
+    syms[nsym].slot = k;
     return nsym++;
 }
 
@@ -70,7 +81,10 @@ static void lex(char *p, Tok *o) {
         if (c == 0) break;
         if (c <= ' ') { p++; continue; }
         if (c == '#' || (c == '/' && p[1] == '/')) {
-            while (*p != '\n' && *p != 0) p++;
+            while (*p != '\n') {
+                if (*p == 0) fail("a comment must end with a new line");
+                p++;
+            }
             continue;
         }
         if (isdig(c)) {
@@ -87,13 +101,15 @@ static void lex(char *p, Tok *o) {
             o->val = (unsigned char)p[1];
             p += 3;
         } else if (c == '"') {
-            o->tk = T_STR;
+            o->tk = T_NUM;
             o->val = (long)++p;
             while (*p != '"') p++;
             *p++ = 0;                   // the string ends here
-        } else {
+        } else if (strchr("(){};,=+-*/&|<", c)) {
             o->tk = c;                  // == is two = tokens
             p++;
+        } else {
+            fail("a character that is not T (seed0 would take it for part of a name)");
         }
         o++;
     }
@@ -107,43 +123,58 @@ static void expect(long tk) {
     t++;
 }
 
-// Skip ( ... ) or { ... } at t.
+// Skip everything up to the next { and to its matching }.
 static void skipgroup(void) {
     long depth = 0;
+    while (t->tk != '{') {
+        if (t->tk == T_EOF) fail("{ expected");
+        t++;
+    }
     do {
-        if (t->tk == '(' || t->tk == '{') depth++;
-        if (t->tk == ')' || t->tk == '}') depth--;
+        if (t->tk == '{') depth++;
+        if (t->tk == '}') depth--;
         if (t->tk == T_EOF) fail("unbalanced");
         t++;
     } while (depth);
 }
 
-// Skip a statement without running it.
-static void skipstmt(void) {
-    if (t->tk == '{') {
-        skipgroup();
-    } else if (is(S_IF)) {
+static long expr(void);
+static void stmt(void);
+static void block(void);
+
+// The parameters and local variables of the function whose name token is
+// at pos: swap the symbols' values with vals[]. Returns their number; t is
+// then at the first statement.
+static long swap(long pos, long *vals, long n) {
+    long i = 0;
+    t = toks + pos + 1;
+    expect('(');
+    while (t->tk != ')') {              // ( long a , long b )
+        if (!is(S_LONG)) fail("long expected");
         t++;
-        skipgroup();
-        skipstmt();
-        if (is(S_ELSE)) {
-            t++;
-            skipstmt();
-        }
-    } else if (is(S_WHILE)) {
+        if (t->tk != T_ID || i == n) fail("bad parameters");
+        long v = syms[t->val].value;
+        syms[t->val].value = vals[i];
+        vals[i++] = v;
         t++;
-        skipgroup();
-        skipstmt();
-    } else {
-        while (t->tk != ';') t++;
-        t++;
+        if (t->tk == ',') t++;
     }
+    t++;
+    expect('{');
+    while (is(S_LONG)) {                // long x ;
+        t++;
+        if (t->tk != T_ID || i == n) fail("bad local variable");
+        long v = syms[t->val].value;
+        syms[t->val].value = vals[i];
+        vals[i++] = v;
+        t++;
+        expect(';');
+    }
+    return i;
 }
 
-static long expr(void);
-
 static long call(long s) {
-    long args[16];
+    long args[64];
     long n = 0;
     t++;
     while (t->tk != ')') {
@@ -154,9 +185,10 @@ static long call(long s) {
     t++;
     switch (s) {                        // the built in functions
     case S_LD: return *(long *)args[0];
-    case S_ST: return *(long *)args[0] = args[1];
+    case S_ST: *(long *)args[0] = args[1]; return POISON;
     case S_LDB: return *(unsigned char *)args[0];
-    case S_STB: return *(unsigned char *)args[0] = (unsigned char)args[1];
+    case S_STB: *(unsigned char *)args[0] = (unsigned char)args[1]; return POISON;
+    case S_S: return args[0];
     case S_SYS:
         switch (args[0]) {
         case 0: exit((int)args[1]);
@@ -166,75 +198,37 @@ static long call(long s) {
         case 4: return close((int)args[1]);
         default: {
             void *m = mmap(0, (size_t)args[1], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-            return m == MAP_FAILED ? 0 : (long)m;
+            if (m == MAP_FAILED) exit(111);
+            return (long)m;
         }
         }
     }
     if (!syms[s].pos) fail("undefined function");
     Tok *back = t;
-    long saved[64];
-    long nsaved = 0;
-    // the parameters: ( long a , long b )
-    t = toks + syms[s].pos + 1;
-    for (long i = 0; t->tk != ')'; i++) {
-        t++;
-        if (t->tk != T_ID || i >= n) fail("bad parameters");
-        saved[nsaved++] = syms[t->val].value;
-        syms[t->val].value = args[i];
-        t++;
-        if (t->tk == ',') t++;
-    }
-    t += 2;                             // ) {
-    // the local variables: long x ;
-    Tok *locals = t;
-    while (is(S_LONG)) {
-        t++;
-        if (nsaved == 64) fail("too many locals");
-        saved[nsaved++] = syms[t->val].value;
-        syms[t->val].value = 0;
-        t += 2;
-    }
+    for (long i = n; i < 64; i++) args[i] = POISON;
+    long nparams = 0;
+    for (Tok *p = toks + syms[s].pos + 2; p->tk != ')'; p++)
+        if (p->tk == T_ID && p->val != S_LONG) nparams++;
+    if (nparams != n) fail("wrong number of arguments");
+    long nvars = swap(syms[s].pos, args, 64);
     jmp_buf here, *outer = retjmp;
     retjmp = &here;
     retval = 0;
-    if (!setjmp(here)) {
-        while (t->tk != '}') {
-            extern void stmt(void);
-            stmt();
-        }
-    }
+    if (!setjmp(here)) block();
     retjmp = outer;
     long r = retval;
-    // restore the saved values
-    nsaved = 0;
-    t = toks + syms[s].pos + 1;
-    while (t->tk != ')') {
-        t++;
-        syms[t->val].value = saved[nsaved++];
-        t++;
-        if (t->tk == ',') t++;
-    }
-    t = locals;
-    while (is(S_LONG)) {
-        syms[t[1].val].value = saved[nsaved++];
-        t += 3;
-    }
+    if (swap(syms[s].pos, args, 64) != nvars) fail("internal error");
     t = back;
     return r;
 }
 
 static long unary(void) {
     long v;
-    if (t->tk == T_NUM || t->tk == T_STR) {
+    if (t->tk == T_NUM) {
         v = t->val;
         t++;
     } else if (t->tk == '(') {
         t++;
-        if (is(S_LONG)) {               // (long): a cast that does nothing
-            t++;
-            expect(')');
-            return unary();
-        }
         v = expr();
         expect(')');
     } else if (t->tk == T_ID) {
@@ -252,12 +246,7 @@ static long unary(void) {
 static long expr(void) {
     long a = unary();
     long op = t->tk;
-    switch (op) {
-    case '+': case '-': case '*': case '/': case '&': case '|': case '<': case '=':
-        break;
-    default:
-        return a;
-    }
+    if (!strchr("+-*/&|<=", (int)op) || op == 0) return a;
     t++;
     if (op == '=') expect('=');         // ==
     long b = unary();
@@ -273,21 +262,32 @@ static long expr(void) {
     }
 }
 
-void stmt(void) {
+// Statements up to the }, then skip it.
+static void block(void) {
+    while (t->tk != '}') stmt();
+    t++;
+}
+
+// The body of an if, else or while: a { } block.
+static void body(void) {
+    expect('{');
+    block();
+}
+
+static void stmt(void) {
     if (t->tk == '{') {
         t++;
-        while (t->tk != '}') stmt();
-        t++;
+        block();
     } else if (is(S_IF)) {
         t++;
         if (unary()) {
-            stmt();
-            if (is(S_ELSE)) {
+            body();
+            while (is(S_ELSE)) {        // skip else { ... } and else if ( ... ) { ... }
                 t++;
-                skipstmt();
+                skipgroup();
             }
         } else {
-            skipstmt();
+            skipgroup();
             if (is(S_ELSE)) {
                 t++;
                 stmt();
@@ -297,10 +297,10 @@ void stmt(void) {
         t++;
         Tok *cond = t;
         while (unary()) {
-            stmt();
+            body();
             t = cond;
         }
-        skipstmt();
+        skipgroup();
     } else if (is(S_RETURN)) {
         t++;
         retval = 0;
@@ -321,43 +321,83 @@ void stmt(void) {
     }
 }
 
+// Check the statements of a function body before running anything: the
+// body of an if, else (other than else if) and while must be a { } block,
+// which is what lets seed0 skip a statement by skipping to the end of the
+// next block.
+static void check_group(long open, long close) {
+    long depth = 0;
+    do {
+        if (t->tk == open) depth++;
+        if (t->tk == close) depth--;
+        if (t->tk == T_EOF) fail("unbalanced");
+        t++;
+    } while (depth);
+}
+
+static void check_stmt(void) {
+    if (t->tk == '{') {
+        t++;
+        while (t->tk != '}') check_stmt();
+        t++;
+    } else if (is(S_IF) || is(S_WHILE)) {
+        int isif = is(S_IF);
+        t++;
+        if (t->tk != '(') fail("( expected");
+        check_group('(', ')');
+        if (t->tk != '{') fail("the body of an if or while must be a { } block");
+        check_stmt();
+        if (isif && is(S_ELSE)) {
+            t++;
+            if (!is(S_IF) && t->tk != '{') fail("the body of an else must be a { } block");
+            check_stmt();
+        }
+    } else {
+        while (t->tk != ';') {
+            if (t->tk == T_EOF || t->tk == '{' || t->tk == '}') fail("; expected");
+            t++;
+        }
+        t++;
+    }
+}
+
 int main(int argc, char **argv) {
-    static char src[1 << 24];
+    static char src[1 << 20];
     if (argc < 2) fail("usage: tint PROGRAM.c [ARGS...]");
     FILE *f = fopen(argv[1], "rb");
     if (!f) fail("cannot open the program");
-    fread(src, 1, sizeof(src) - 1, f);
+    if (fread(src, 1, sizeof(src), f) == sizeof(src)) fail("the program must be smaller than 1 MiB");
     fclose(f);
-    static const char names[] = "start ld st ldb stb sys long if else while return ";
+    static const char names[] = "start ld st ldb stb S sys long if else while return argv ";
     for (const char *p = names; *p; p++) {
         const char *s = p;
         while (*p != ' ') p++;
         intern((char *)s, p - s);
     }
-    toks = calloc(1 << 22, sizeof(Tok));
+    toks = calloc(1 << 20, sizeof(Tok));
     lex(src, toks);
     // the top level: long NAME ;   or   long NAME ( ... ) ;   or   long NAME ( ... ) { ... }
     t = toks;
     while (t->tk != T_EOF) {
-        t++;
-        long s = t->val;
-        t++;
-        if (t->tk == '(') {
-            long pos = t - toks;
-            skipgroup();
-            if (t->tk == '{') {
-                syms[s].pos = pos;
-                skipgroup();
-            } else {
-                expect(';');
-            }
+        if (t->tk == T_ID && syms[t->val].pos) fail("a name at the top level after its function");
+        if (t->tk == T_ID && t->val < NBUILTIN && t->val != S_START) fail("a built in function at the top level");
+        if (t->tk == '{') {
+            if (t[-1].tk != ')') fail("syntax error");
+            Tok *p = t - 1;
+            while (p->tk != '(') p--;
+            if (p[-1].tk != T_ID) fail("function name expected");
+            syms[p[-1].val].pos = p - 1 - toks;
+            t++;
+            while (is(S_LONG)) t += 3;  // the local variables
+            while (t->tk != '}') check_stmt();
+            t++;
         } else {
-            expect(';');
+            t++;
         }
     }
-    // start(argc, argv): argv[0] is the program
-    long a[2] = {argc - 1, (long)(argv + 1)};
-    Tok callt[] = {{'(', 0}, {T_NUM, a[0]}, {',', 0}, {T_NUM, a[1]}, {')', 0}};
+    (void)argc;
+    syms[S_ARGV].value = (long)(argv + 1);  // argv[0] is the program
+    Tok callt[] = {{'(', 0}, {')', 0}};
     t = callt;
     return (int)call(S_START);
 }
