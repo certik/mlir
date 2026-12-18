@@ -5,10 +5,10 @@
 // Undefined non-digit words (such as '(', ')', ';', '{', 'N', '#include', '"fc.h"')
 // are ignored as immediate no-ops; undefined digit-starting words become Pconst.
 //
-// 21 primitives registered at 'a'..'u' (zero string table) plus '}' (ASCII 125):
-//   a drop  b dup  c jz  d @  e !  f c@  g c!  h +  i and  j *  k /  l <
-//   m >r  n r>  o sys  p vars(Pconst)  q exit  r void(:)  s XT  t IF  u THEN  } end(;)
-// Immediate flag = 1 for >= 's' (s t u }).
+// 15 primitives registered at 'a'..'o' (zero string table) plus '}' (ASCII 125):
+//   a vars(Pconst)  b drop  c dup  d jz  e @  f !  g +  h and  i *  j <
+//   k >r  l r>  m sys  n exit  o void(:)  } end(;)
+// Immediate flag = 1 for >= 't' (t u }).
 Lforth:
     mov     x28, x2             // host table
     mov     x0, x1              // data stack starts with argv
@@ -100,7 +100,7 @@ Lprobe_new:
 Lprobe_ret:
     ret
 
-// ---------------------------------------------------------------- primitives ('a'..'u' + '}')
+// ---------------------------------------------------------------- primitives ('a'..'o' + '}')
 Ldocol:
     str     x19, [sp, #-16]!
     ldr     x19, [x8, #8]
@@ -108,74 +108,63 @@ Lnext:
     ldr     x8, [x19], #8
     ldr     x9, [x8]
     br      x9
-Pdrop:
+Pconst:                         // a
+    str     x0, [x20, #-8]!
+    ldr     x0, [x8, #8]
+    b       Lnext
+Pdrop:                          // b
     ldr     x0, [x20], #8
     b       Lnext
-Pdup:
+Pdup:                           // c
     str     x0, [x20, #-8]!
     b       Lnext
-P0branch:
+P0branch:                       // d
     ldr     x9, [x19], #8
     cmp     x0, #0
     csel    x19, x9, x19, eq
     b       Pdrop
-Pfetch:
+Pfetch:                         // e
     ldr     x0, [x0]
     b       Lnext
-Pstore:
+Pstore:                         // f
     ldr     x1, [x20], #8
     str     x1, [x0]
     b       Pdrop
-Pcfetch:
-    ldrb    w0, [x0]
-    b       Lnext
-Pcstore:
-    ldr     x1, [x20], #8
-    strb    w1, [x0]
-    b       Pdrop
-Padd:
+Padd:                           // g
     ldr     x1, [x20], #8
     add     x0, x1, x0
     b       Lnext
-Pand:
+Pand:                           // h
     ldr     x1, [x20], #8
     and     x0, x1, x0
     b       Lnext
-Pmul:
+Pmul:                           // i
     ldr     x1, [x20], #8
     mul     x0, x1, x0
     b       Lnext
-Pdiv:
-    ldr     x1, [x20], #8
-    sdiv    x0, x1, x0
-    b       Lnext
-Plt:
+Plt:                            // j
     ldr     x1, [x20], #8
     cmp     x1, x0
     cset    x0, lt
     b       Lnext
-Ptor:
+Ptor:                           // k
     str     x0, [sp, #-16]!
     b       Pdrop
-Pfromr:
+Pfromr:                         // l
     str     x0, [x20, #-8]!
     ldr     x0, [sp], #16
     b       Lnext
-Psys:
+Psys:                           // m
     mov     x2, x0
     ldp     x1, x0, [x20], #16
     ldr     x16, [x20], #8
     add     x16, x28, x16, lsl #2
     blr     x16
     b       Lnext
-Pconst:
-    str     x0, [x20, #-8]!
-    ldr     x0, [x8, #8]
-    b       Lnext
-Pexit:
+Pexit:                          // n
     ldr     x19, [sp], #16
     b       Lnext
-Pvoid:                          // r: void NAME ( ) {
+Pvoid:                          // o: void NAME ( ) {
     bl      Lword
     ldr     x2, [x23]
     stp     x27, x2, [x8]
@@ -183,13 +172,12 @@ Pvoid:                          // r: void NAME ( ) {
     str     x2, [x23, #8]
     b       Lnext
 Pend:                           // }: end function (immediate)
-    add     x8, x24, #('q' * 32)
+    add     x8, x24, #('n' * 32)
     str     xzr, [x23, #8]
     b       Lcompile
 
 Soffsets:
-    .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
-    .byte   (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4, (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4
-    .byte   (Pdiv-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4
-    .byte   (Pconst-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4
-    .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (Pend-Ldocol)/4
+    .byte   (Pconst-Ldocol)/4, (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4
+    .byte   (Pstore-Ldocol)/4, (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4, (Plt-Ldocol)/4
+    .byte   (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4
+    .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (Pend-Ldocol)/4

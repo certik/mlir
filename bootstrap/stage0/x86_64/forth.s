@@ -5,11 +5,11 @@
 # Undefined non-digit words (such as '(', ')', ';', '{', 'N', '#include', '"fc.h"')
 # are ignored as immediate no-ops; undefined digit-starting words become Pconst.
 #
-# 21 primitives registered at 'a'..'u' (zero string table, 1-byte delta offsets)
+# 15 primitives registered at 'a'..'o' (zero string table, 1-byte delta offsets)
 # plus '}' (ASCII 125 = end function):
-#   a drop  b dup  c jz  d @  e !  f c@  g c!  h +  i and  j *  k /  l <
-#   m >r  n r>  o sys  p vars(Pconst)  q exit  r void(:)  s XT  t IF  u THEN  } end(;)
-# Immediate flag = 1 for >= 's' (s t u }).
+#   a vars(Pconst)  b drop  c dup  d jz  e @  f !  g +  h and  i *  j <
+#   k >r  l r>  m sys  n exit  o void(:)  } end(;)
+# Immediate flag = 1 for >= 't' (t u }).
 .intel_syntax noprefix
 Lforth:
     mov     rbp, rdx            # host table
@@ -74,7 +74,7 @@ Lbye:
     jmp     rbp
 
 # Lword: read next whitespace-delimited word from src;
-# returns rax = xt, r9 = decimal value, r10d = 1 if first char is '0'..'9'.
+# returns rax = xt, r9 = decimal value, r10b = 1 if first char is '0'..'9'.
 Lword:
     mov     rcx, [r13 + 24]
 Lword_skip:
@@ -116,76 +116,64 @@ Lprobe_new:
 Lprobe_ret:
     ret
 
-# ---------------------------------------------------------------- primitives ('a'..'u' + '}')
+# ---------------------------------------------------------------- primitives ('a'..'o' + '}')
 Ldocol:
     push    rsi
     mov     rsi, [rax + 8]
 Lnext:
     lodsq
     jmp     qword ptr [rax]
-Pdrop:                          # a
+Pconst:                         # a: vars / decimal literals
+    sub     r14, 8
+    mov     [r14], rbx
+    mov     rbx, [rax + 8]
+    jmp     Lnext
+Pdrop:                          # b
     mov     rbx, [r14]
     add     r14, 8
     jmp     Lnext
-Pdup:                           # b
+Pdup:                           # c
     sub     r14, 8
     mov     [r14], rbx
     jmp     Lnext
-P0branch:                       # c
+P0branch:                       # d
     lodsq
     test    rbx, rbx
     cmovz   rsi, rax
     jmp     Pdrop
-Pfetch:                         # d
+Pfetch:                         # e
     mov     rbx, [rbx]
     jmp     Lnext
-Pstore:                         # e
+Pstore:                         # f
     mov     rax, [r14]
     add     r14, 8
     mov     [rbx], rax
     jmp     Pdrop
-Pcfetch:                        # f
-    movzx   ebx, byte ptr [rbx]
-    jmp     Lnext
-Pcstore:                        # g
-    mov     rax, [r14]
-    add     r14, 8
-    mov     [rbx], al
-    jmp     Pdrop
-Padd:                           # h
+Padd:                           # g
     add     rbx, [r14]
-    add     r14, 8
-    jmp     Lnext
-Pand:                           # i
+    jmp     Lpop1
+Pand:                           # h
     and     rbx, [r14]
-    add     r14, 8
-    jmp     Lnext
-Pmul:                           # j
+    jmp     Lpop1
+Pmul:                           # i
     imul    rbx, [r14]
-    add     r14, 8
-    jmp     Lnext
-Pdiv:                           # k
-    mov     rax, [r14]
-    add     r14, 8
-    cqo
-    idiv    rbx
-    mov     rbx, rax
-    jmp     Lnext
-Plt:                            # l
+    jmp     Lpop1
+Plt:                            # j
     cmp     [r14], rbx
     setl    bl
     movzx   ebx, bl
+Lpop1:
     add     r14, 8
     jmp     Lnext
-Ptor:                           # m
+Ptor:                           # k
     push    rbx
     jmp     Pdrop
-Pfromr:                         # n
+Pfromr:                         # l
     sub     r14, 8
     mov     [r14], rbx
     pop     rbx
     jmp     Lnext
-Psys:                           # o
+Psys:                           # m
     push    rsi
     mov     rdx, rbx
     mov     rsi, [r14]
@@ -197,15 +185,10 @@ Psys:                           # o
     mov     rbx, rax
     pop     rsi
     jmp     Lnext
-Pconst:                         # p: vars / decimal literals
-    sub     r14, 8
-    mov     [r14], rbx
-    mov     rbx, [rax + 8]
-    jmp     Lnext
-Pexit:                          # q: ret
+Pexit:                          # n: ret
     pop     rsi
     jmp     Lnext
-Pvoid:                          # r: void NAME ( ) {
+Pvoid:                          # o: void NAME ( ) {
     call    Lword
     mov     [rax], r12
     mov     rcx, [r13]
@@ -213,13 +196,12 @@ Pvoid:                          # r: void NAME ( ) {
     mov     qword ptr [r13 + 8], 1
     jmp     Lnext
 Pend:                           # }: end function (immediate)
-    lea     rax, [r15 + 'q' * 32]
+    lea     rax, [r15 + 'n' * 32]
     mov     qword ptr [r13 + 8], 0
     jmp     Lcompile
 
 Soffsets:
-    .byte   Pdrop-Ldocol, Pdup-Pdrop, P0branch-Pdup, Pfetch-P0branch, Pstore-Pfetch     # a b c d e
-    .byte   Pcfetch-Pstore, Pcstore-Pcfetch, Padd-Pcstore, Pand-Padd, Pmul-Pand         # f g h i j
-    .byte   Pdiv-Pmul, Plt-Pdiv, Ptor-Plt, Pfromr-Ptor, Psys-Pfromr                     # k l m n o
-    .byte   Pconst-Psys, Pexit-Pconst, Pvoid-Pexit                                      # p q r
-    .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Pend-Pvoid                                    # s t u v w x y z { | }
+    .byte   Pconst-Ldocol, Pdrop-Pconst, Pdup-Pdrop, P0branch-Pdup, Pfetch-P0branch     # a b c d e
+    .byte   Pstore-Pfetch, Padd-Pstore, Pand-Padd, Pmul-Pand, Plt-Pmul                  # f g h i j
+    .byte   Ptor-Plt, Pfromr-Ptor, Psys-Pfromr, Pexit-Psys, Pvoid-Pexit                 # k l m n o
+    .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Pend-Pvoid                           # p..| }
