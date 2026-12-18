@@ -1,0 +1,60 @@
+// C0 feature test: prints a checksum line per feature; must match clang.
+long rt_write(long fd, char *buf, long n);
+char *rt_alloc(long n);
+struct Pt { char c; long x; int y; struct Pt *next; char name[5]; };
+enum { A, B = 7, C, NEG = -3 };
+long g;
+long garr[10];
+struct Pt gpt;
+char buf[64];
+long blen;
+void out(long v) {
+    char tmp[24];
+    long n;
+    long neg;
+    n = 0; neg = v < 0;
+    if (neg) v = -v;
+    do { tmp[n++] = '0' + v % 10; v = v / 10; } while (v);
+    if (neg) tmp[n++] = '-';
+    while (n) buf[blen++] = tmp[--n];
+    buf[blen++] = ' ';
+}
+void nl() { buf[blen++] = '\n'; rt_write(1, buf, blen); blen = 0; }
+long fib(long n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+long many(long a, long b, long c, long d, long e, long f, long g2, long h, long i) {
+    return a - b * c + d / e - f % g2 + (h << 3) - (i >> 1);
+}
+int main(int argc, char **argv) {
+    long i;
+    long s;
+    char *p;
+    int iv;
+    char cv;
+    struct Pt *q;
+    long *lp;
+    out(A); out(B); out(C); out(NEG); out(sizeof(struct Pt)); out(sizeof(int)); out(sizeof(char *)); nl();
+    s = 0;
+    for (i = 0; i < 10; i++) { if (i == 3) continue; if (i == 8) break; s += i * i; }
+    out(s); out(i); nl();
+    i = 0; s = 0;
+    while (1) { i++; if (i > 100) break; if (i % 3) continue; s = s + i; }
+    out(s); nl();
+    out(fib(20)); out(many(100, 3, 4, 50, 7, 23, 5, 9, -17)); nl();
+    cv = 200; iv = 3000000000; out(cv); out(iv); cv = 'a'; cv += 1; out(cv); nl();
+    out(-7 / 2); out(-7 % 2); out(7 % -2); out(-1 >> 1); s = 1; out(s << 40); out(~5); out(!0); out(!9); nl();
+    out(3 < 4); out(4 < 3); out(3 <= 3); out(5 >= 6); out(5 == 5); out(5 != 5); out(-1 < 0); nl();
+    out(1 && 2); out(0 && 1); out(0 || 0); out(0 || 7); out(5 & 3); out(5 | 3); out(5 ^ 3); nl();
+    q = (struct Pt *)rt_alloc(sizeof(struct Pt) * 3);
+    q->x = 11; q[1].x = 22; (q + 2)->x = 33; q->next = q + 2; q->next->y = -5;
+    q->name[0] = 'h'; q->name[4] = 'z';
+    out(q->x + q[1].x + q[2].x); out(q[2].y); out(q->name[4]); out(&q[2] - q); nl();
+    gpt.x = 9; gpt.c = -1; garr[3] = 44; g = garr[3] + gpt.x + gpt.c; out(g); nl();
+    lp = garr; lp = lp + 3; out(*lp); lp--; *lp = 7; out(garr[2]); out(lp[1]); nl();
+    p = "hello" " world"; s = 0; while (*p) s = s * 31 + *p++; out(s); nl();
+    s = 1; s <<= 10; s |= 5; s ^= 1; s -= 2; s *= 3; s /= 2; s %= 1000; s &= 255; s >>= 1; out(s); nl();
+    i = 5; out(i++ + ++i); out(i--); out(--i); nl();
+    out("abc"[1]); out('\n'); out('\\'); out('\''); out(0x1F); out(0xffffffff); out(-65536); out(-65537); out(1234567890123); nl();
+    i = 0; do { i += 2; } while (i < 7); out(i); nl();
+    { long i; i = 99; out(i); } out(i); nl();
+    return 3;
+}

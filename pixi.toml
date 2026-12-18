@@ -201,6 +201,9 @@ clang = ">=20.1.4,<21"
 # macOS
 #=============================================================================
 [feature.macos.tasks]
+# Bootstrap tinyc from a 16 KiB hex seed using only the base system (sh, sed,
+# xxd, dd): seed0 -> hex0 -> hex1 -> cc0 -> cc1 -> tinyc. See bootstrap/README.md.
+bootstrap_macos = { cmd = "sh bootstrap/bootstrap.sh", description = "Bootstrap tinyc on macOS arm64 from the hex seed in bootstrap/ (no compiler needed; Darwin/arm64 only)" }
 build_macos = { cmd = """
 clang \
     -g \
