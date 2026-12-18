@@ -1,0 +1,106 @@
+# forth.hex -- the Forth kernel of seed0 for aarch64, from forth.s. The loader
+# (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
+# byte. The code is listed instruction by instruction with its offset (from
+# the start of the kernel) and assembly, with the labels and comments of
+# forth.s; a branch also shows the offset it goes to.
+# forth.s -- minimal 11-word interpret-only 1-char Forth kernel (aarch64).
+#
+# Runs a Forth program (stage1/t.fs), which bootstraps 0branch, a compiler,
+# a full multi-char Forth, and a T compiler. Entered by the loader with
+# x0 = argc-1, x1 = &argv[1], x2 = host table, x3 = FILE.
+#
+# Every word is a single byte c at dict + 16 * c ([0 code] [8 body]).
+# The 11 primitives are 'a'..'k':
+#   a drop  b dup  c @  d !  e +  f nand  g u2/  h >r  i r>  j sys  k exit
+# Data stack starts with ( argv V ), where V = FILE + 8 MiB:
+#   [V+8] src, [V+16] Ldocol, [V+24] &xt, [V+32] Linterp; dict = V + 4 MiB.
+#
+# Registers: x0 TOS, x20 data stack, sp return stack (16-byte slots),
+# x19 ip, x23 V, x24 dict, x28 host table.
+#Lforth:     ; offset 0x0000
+fc 03 02 aa                                      # 0000:     mov     x28, x2             // host table
+77 00 60 91                                      # 0004:     add     x23, x3, #0x800, lsl #12
+f8 02 50 91                                      # 0008:     add     x24, x23, #1024, lsl #12
+f4 02 70 91                                      # 000c:     add     x20, x23, #3072, lsl #12
+81 8e 1f f8                                      # 0010:     str     x1, [x20, #-8]!     // push argv
+e0 03 17 aa                                      # 0014:     mov     x0, x23             // TOS = V
+bb 02 00 10                                      # 0018:     adr     x27, Ldocol (-> 006c)
+e3 ee 00 a9                                      # 001c:     stp     x3, x27, [x23, #8]  // [V+8] = src = FILE, [V+16] = Ldocol
+e1 82 00 91                                      # 0020:     add     x1, x23, #32        // [V+24] = V+32, [V+32] = Linterp
+22 01 00 10                                      # 0024:     adr     x2, Linterp (-> 0048)
+e1 8a 01 a9                                      # 0028:     stp     x1, x2, [x23, #24]
+95 06 00 10                                      # 002c:     adr     x21, Soffsets (-> 00fc)
+01 43 18 91                                      # 0030:     add     x1, x24, #('a' * 16)
+#Linit:      ; offset 0x0034
+a5 16 40 38                                      # 0034:     ldrb    w5, [x21], #1
+85 00 00 34                                      # 0038:     cbz     w5, Linterp (-> 0048)
+64 0b 05 8b                                      # 003c:     add     x4, x27, x5, lsl #2
+24 04 01 f8                                      # 0040:     str     x4, [x1], #16
+fc ff ff 17                                      # 0044:     b       Linit (-> 0034)
+#Linterp:    ; offset 0x0048
+f0 06 40 f9                                      # 0048:     ldr     x16, [x23, #8]      // read next byte from src (no whitespace skip)
+09 16 40 38                                      # 004c:     ldrb    w9, [x16], #1
+c9 00 00 34                                      # 0050:     cbz     w9, Lbye (-> 0068)
+f0 06 00 f9                                      # 0054:     str     x16, [x23, #8]
+08 13 09 8b                                      # 0058:     add     x8, x24, x9, lsl #4
+f3 62 00 91                                      # 005c:     add     x19, x23, #24
+09 01 40 f9                                      # 0060:     ldr     x9, [x8]
+20 01 1f d6                                      # 0064:     br      x9
+#Lbye:       ; offset 0x0068
+80 03 1f d6                                      # 0068:     br      x28
+#
+# ---------------------------------------------------------------- primitives
+#Ldocol:     ; offset 0x006c
+f3 0f 1f f8                                      # 006c:     str     x19, [sp, #-16]!
+13 05 40 f9                                      # 0070:     ldr     x19, [x8, #8]
+#Lnext:      ; offset 0x0074
+68 86 40 f8                                      # 0074:     ldr     x8, [x19], #8
+09 01 40 f9                                      # 0078:     ldr     x9, [x8]
+20 01 1f d6                                      # 007c:     br      x9
+#Pdrop:      ; offset 0x0080
+80 86 40 f8                                      # 0080:     ldr     x0, [x20], #8
+fc ff ff 17                                      # 0084:     b       Lnext (-> 0074)
+#Pdup:       ; offset 0x0088
+80 8e 1f f8                                      # 0088:     str     x0, [x20, #-8]!
+fa ff ff 17                                      # 008c:     b       Lnext (-> 0074)
+#Pexit:      ; offset 0x0090
+f3 07 41 f8                                      # 0090:     ldr     x19, [sp], #16
+f8 ff ff 17                                      # 0094:     b       Lnext (-> 0074)
+#Pfetch:     ; offset 0x0098
+00 00 40 f9                                      # 0098:     ldr     x0, [x0]
+f6 ff ff 17                                      # 009c:     b       Lnext (-> 0074)
+#Pstore:     ; offset 0x00a0
+81 86 40 f8                                      # 00a0:     ldr     x1, [x20], #8
+01 00 00 f9                                      # 00a4:     str     x1, [x0]
+f6 ff ff 17                                      # 00a8:     b       Pdrop (-> 0080)
+#Padd:       ; offset 0x00ac
+81 86 40 f8                                      # 00ac:     ldr     x1, [x20], #8
+20 00 00 8b                                      # 00b0:     add     x0, x1, x0
+f0 ff ff 17                                      # 00b4:     b       Lnext (-> 0074)
+#Pnand:      ; offset 0x00b8
+81 86 40 f8                                      # 00b8:     ldr     x1, [x20], #8
+20 00 00 8a                                      # 00bc:     and     x0, x1, x0
+e0 03 20 aa                                      # 00c0:     mvn     x0, x0
+ec ff ff 17                                      # 00c4:     b       Lnext (-> 0074)
+#Pu2div:     ; offset 0x00c8
+00 fc 41 d3                                      # 00c8:     lsr     x0, x0, #1
+ea ff ff 17                                      # 00cc:     b       Lnext (-> 0074)
+#Ptor:       ; offset 0x00d0
+e0 0f 1f f8                                      # 00d0:     str     x0, [sp, #-16]!
+eb ff ff 17                                      # 00d4:     b       Pdrop (-> 0080)
+#Pfromr:     ; offset 0x00d8
+80 8e 1f f8                                      # 00d8:     str     x0, [x20, #-8]!
+e0 07 41 f8                                      # 00dc:     ldr     x0, [sp], #16
+e5 ff ff 17                                      # 00e0:     b       Lnext (-> 0074)
+#Psys:       ; offset 0x00e4
+e2 03 00 aa                                      # 00e4:     mov     x2, x0
+81 02 c1 a8                                      # 00e8:     ldp     x1, x0, [x20], #16
+90 86 40 f8                                      # 00ec:     ldr     x16, [x20], #8
+90 0b 10 8b                                      # 00f0:     add     x16, x28, x16, lsl #2
+00 02 3f d6                                      # 00f4:     blr     x16
+df ff ff 17                                      # 00f8:     b       Lnext (-> 0074)
+#
+#Soffsets:   ; offset 0x00fc
+05 07 0b 0d                                      # 00fc: .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
+10 13 17 19                                      # 0100: .byte   (Padd-Ldocol)/4, (Pnand-Ldocol)/4, (Pu2div-Ldocol)/4, (Ptor-Ldocol)/4
+1b 1e 09 00                                      # 0104: .byte   (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4, 0

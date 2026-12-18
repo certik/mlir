@@ -1,0 +1,147 @@
+# loader.hex -- the ELF64 header and the loader of seed0 on Linux x86_64.
+#
+# Build (bootstrap.sh), with KERNEL forth or t:
+#     sed 's/[#;].*//' loader.hex ../x86_64/KERNEL.hex | xxd -r -p | dd bs=4096 conv=sync
+# Every byte is explained by the comment next to it. The code is listed
+# instruction by instruction with its offset and assembly, with the labels
+# and comments of loader.s; a branch also shows the offset it goes to.
+
+# ---- Elf64_Ehdr (64 bytes)
+7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00  # e_ident: ELF64 little-endian
+02 00                                            # e_type ET_EXEC
+3e 00                                            # e_machine EM_X86_64
+01 00 00 00                                      # e_version EV_CURRENT
+78 00 40 00 00 00 00 00                          # e_entry 0x400078 (right after the headers)
+40 00 00 00 00 00 00 00                          # e_phoff 64
+00 00 00 00 00 00 00 00                          # e_shoff 0
+00 00 00 00                                      # e_flags 0
+40 00                                            # e_ehsize 64
+38 00                                            # e_phentsize 56
+01 00                                            # e_phnum 1
+00 00                                            # e_shentsize 0
+00 00                                            # e_shnum 0
+00 00                                            # e_shstrndx 0
+
+# ---- Elf64_Phdr (56 bytes): PT_LOAD file bytes 0..0x1000 mapped read+execute
+01 00 00 00                                      # p_type PT_LOAD
+05 00 00 00                                      # p_flags PF_R|PF_X
+00 00 00 00 00 00 00 00                          # p_offset 0
+00 00 40 00 00 00 00 00                          # p_vaddr 0x400000
+00 00 40 00 00 00 00 00                          # p_paddr 0x400000
+00 10 00 00 00 00 00 00                          # p_filesz 4096
+00 10 00 00 00 00 00 00                          # p_memsz 4096
+00 10 00 00 00 00 00 00                          # p_align 4096
+
+# ---- code at file offset 0x78: the loader and the host functions (loader.s); offsets are from 0x78
+# loader -- the Linux x86_64 part of seed0: reads a file and runs it, and
+# provides the host functions. A kernel (stage0/x86_64/forth.s or t.s)
+# follows it directly in seed0; see stage0/README.md.
+#
+#   seed0 FILE [ARGS...]
+#
+# Reads FILE into 1 GiB of freshly mmap'ed (zero) memory. If FILE starts
+# with a `jmp rel32` instruction (its first byte is 0xe9), it is a flat,
+# position independent x86_64 image: the loader makes the memory
+# read+execute and jumps to its first byte. Otherwise it jumps to the
+# kernel. Both are entered with
+#     rdi = argc - 1,  rsi = &argv[1]  (so FILE sees itself as argv[0];
+#                                       the list ends with a 0 pointer)
+#     rdx = the host function table
+#     rcx = FILE, followed by zero bytes, in the 1 GiB of memory
+# and never return: they end by calling host function 0, exit.
+#
+# Function n is called at rdx + 2 * n, arguments in rdi, rsi, rdx, result in
+# rax (negative on error). They preserve rbx, rbp, rsp, r12-r15.
+#   0 exit(code)    1 read(fd, buf, n)    2 write(fd, buf, n)
+#   3 open(path, mode)  mode 0: read, 1: write (create, truncate, 0644)
+#   4 close(fd)     5 alloc(n)  n zero bytes of RW memory (or exit 111)
+# .intel_syntax noprefix
+#_start:     ; offset 0x0000
+41 5c                                            # 0000:     pop     r12                 # r12 = argc - 1
+49 ff cc                                         # 0002:     dec     r12
+4c 8d 6c 24 08                                   # 0005:     lea     r13, [rsp + 8]      # r13 = &argv[1]
+49 8b 7d 00                                      # 000a:     mov     rdi, [r13]          # open(argv[1], O_RDONLY); without FILE,
+31 f6                                            # 000e:     xor     esi, esi            # argv[1] is 0 and open fails
+e8 7e 00 00 00                                   # 0010:     call    Lopen (-> 0093)
+48 85 c0                                         # 0015:     test    rax, rax
+78 57                                            # 0018:     js      Lfail (-> 0071)
+49 89 c6                                         # 001a:     mov     r14, rax            # r14 = fd
+bb 00 00 00 40                                   # 001d:     mov     ebx, 0x40000000     # 1 GiB
+48 89 df                                         # 0022:     mov     rdi, rbx
+e8 7e 00 00 00                                   # 0025:     call    Lalloc (-> 00a8)
+49 89 c7                                         # 002a:     mov     r15, rax            # r15 = alloc(1 GiB)
+4c 89 f7                                         # 002d:     mov     rdi, r14            # read(fd, r15, 1 GiB)
+4c 89 fe                                         # 0030:     mov     rsi, r15
+48 89 da                                         # 0033:     mov     rdx, rbx
+e8 4a 00 00 00                                   # 0036:     call    Lread_fd (-> 0085)
+48 85 c0                                         # 003b:     test    rax, rax
+78 31                                            # 003e:     js      Lfail (-> 0071)
+4c 8d 0d 81 00 00 00                             # 0040:     lea     r9, [rip + Lkernel] # r9 = where to go: the kernel, or (-> 00c8)
+41 80 3f e9                                      # 0047:     cmp     byte ptr [r15], 0xe9 # the image if FILE starts with jmp rel32
+75 11                                            # 004b:     jne     Lrun (-> 005e)
+4c 89 ff                                         # 004d:     mov     rdi, r15            # mprotect(base, size, PROT_READ|PROT_EXEC)
+48 89 c6                                         # 0050:     mov     rsi, rax
+6a 05                                            # 0053:     push    5
+5a                                               # 0055:     pop     rdx
+6a 0a                                            # 0056:     push    10
+58                                               # 0058:     pop     rax
+0f 05                                            # 0059:     syscall
+4d 89 f9                                         # 005b:     mov     r9, r15
+#Lrun:       ; offset 0x005e
+4c 89 e7                                         # 005e:     mov     rdi, r12            # argc - 1
+4c 89 ee                                         # 0061:     mov     rsi, r13            # &argv[1]
+48 8d 15 09 00 00 00                             # 0064:     lea     rdx, [rip + Lhost]  # the host function table (-> 0074)
+4c 89 f9                                         # 006b:     mov     rcx, r15            # FILE
+41 ff e1                                         # 006e:     jmp     r9
+#Lfail:      ; offset 0x0071
+6a 6f                                            # 0071:     push    111                 # exit(111): falls into the table
+5f                                               # 0073:     pop     rdi
+#Lhost:      ; offset 0x0074
+eb 0a                                            # 0074:     jmp     Lexit               # 0: exit(code) (-> 0080)
+eb 0d                                            # 0076:     jmp     Lread_fd            # 1: read(fd, buf, n) (-> 0085)
+eb 0f                                            # 0078:     jmp     Lwrite_fd           # 2: write(fd, buf, n) (-> 0089)
+eb 17                                            # 007a:     jmp     Lopen               # 3: open(path, mode) (-> 0093)
+eb 10                                            # 007c:     jmp     Lclose              # 4: close(fd) (-> 008e)
+eb 28                                            # 007e:     jmp     Lalloc              # 5: alloc(n) (-> 00a8)
+#Lexit:      ; offset 0x0080
+6a 3c                                            # 0080:     push    60
+58                                               # 0082:     pop     rax
+0f 05                                            # 0083:     syscall
+#Lread_fd:   ; offset 0x0085
+31 c0                                            # 0085:     xor     eax, eax
+eb 1c                                            # 0087:     jmp     Lsyscall (-> 00a5)
+#Lwrite_fd:  ; offset 0x0089
+6a 01                                            # 0089:     push    1
+58                                               # 008b:     pop     rax
+eb 17                                            # 008c:     jmp     Lsyscall (-> 00a5)
+#Lclose:     ; offset 0x008e
+6a 03                                            # 008e:     push    3
+58                                               # 0090:     pop     rax
+eb 12                                            # 0091:     jmp     Lsyscall (-> 00a5)
+#Lopen:      ; offset 0x0093
+6a 02                                            # 0093:     push    2                   # sys_open
+58                                               # 0095:     pop     rax
+48 85 f6                                         # 0096:     test    rsi, rsi            # mode 0: O_RDONLY (rsi = 0)
+74 0a                                            # 0099:     jz      Lsyscall (-> 00a5)
+be 41 02 00 00                                   # 009b:     mov     esi, 0x241          # O_WRONLY|O_CREAT|O_TRUNC
+ba a4 01 00 00                                   # 00a0:     mov     edx, 420            # 0644
+#Lsyscall:   ; offset 0x00a5
+0f 05                                            # 00a5:     syscall
+c3                                               # 00a7:     ret
+#Lalloc:     ; offset 0x00a8
+48 89 fe                                         # 00a8:     mov     rsi, rdi
+31 ff                                            # 00ab:     xor     edi, edi
+6a 03                                            # 00ad:     push    3                   # PROT_READ|PROT_WRITE
+5a                                               # 00af:     pop     rdx
+41 ba 22 40 00 00                                # 00b0:     mov     r10d, 0x4022        # MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+6a ff                                            # 00b6:     push    -1
+41 58                                            # 00b8:     pop     r8
+45 31 c9                                         # 00ba:     xor     r9d, r9d
+6a 09                                            # 00bd:     push    9                   # sys_mmap
+58                                               # 00bf:     pop     rax
+0f 05                                            # 00c0:     syscall
+48 85 c0                                         # 00c2:     test    rax, rax
+78 aa                                            # 00c5:     js      Lfail (-> 0071)
+c3                                               # 00c7:     ret
+# The kernel follows.
+#Lkernel:    ; offset 0x00c8
