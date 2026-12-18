@@ -30,11 +30,11 @@ Linit:
     ldrb    w5, [x22], #1
     cbz     w5, Linit_skip
     add     x4, x27, x5, lsl #2
-    cmp     x6, #'s'
-    cset    x7, ge              // flag = 1 for s t u }
     stp     x4, x23, [x1]
-    stp     x6, x7, [x1, #16]
 Linit_skip:
+    cmp     x6, #'t'
+    cset    x7, ge              // flag = 1 for t u }
+    stp     x6, x7, [x1, #16]
     add     x6, x6, #1
     add     x1, x1, #32
     cmp     x6, #('}' + 1)
@@ -55,17 +55,13 @@ Linterp_def:
     add     x19, x23, #64
     br      x9
 Lcompile:
-    bl      Lemit
+    ldr     x2, [x23]
+    str     x8, [x2], #8
+    str     x2, [x23]
     b       Linterp
 
 Lbye:
     br      x28
-
-Lemit:
-    ldr     x2, [x23]
-    str     x8, [x2], #8
-    str     x2, [x23]
-    ret
 
 // Lword: read next whitespace-delimited word from src;
 // returns x8 = xt, x11 = decimal value, x13 = 1 iff first char is '0'..'9'.
@@ -186,34 +182,14 @@ Pvoid:                          // r: void NAME ( ) {
     mov     x2, #1
     str     x2, [x23, #8]
     b       Lnext
-Pxt:                            // s: XT ( NAME ) (immediate; uses 'v' = lit defined in t_cc.c)
-    add     x8, x24, #('v' * 32)
-    bl      Lemit
-    bl      Lword               // skip '('
-    bl      Lword               // NAME
-    bl      Lemit
-    b       Lnext
-Pif:                            // t: IF (immediate)
-    add     x8, x24, #('c' * 32)
-    bl      Lemit
-    str     x0, [x20, #-8]!
-    ldr     x0, [x23]
-    mov     x8, #0
-    bl      Lemit
-    b       Lnext
-Pthen:                          // u: THEN (immediate)
-    ldr     x2, [x23]
-    str     x2, [x0]
-    b       Pdrop
 Pend:                           // }: end function (immediate)
     add     x8, x24, #('q' * 32)
-    bl      Lemit
     str     xzr, [x23, #8]
-    b       Lnext
+    b       Lcompile
 
 Soffsets:
     .byte   (Pdrop-Ldocol)/4, (Pdup-Ldocol)/4, (P0branch-Ldocol)/4, (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4
     .byte   (Pcfetch-Ldocol)/4, (Pcstore-Ldocol)/4, (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4
     .byte   (Pdiv-Ldocol)/4, (Plt-Ldocol)/4, (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4
-    .byte   (Pconst-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4, (Pxt-Ldocol)/4, (Pif-Ldocol)/4, (Pthen-Ldocol)/4
-    .byte   0, 0, 0, 0, 0, 0, 0, (Pend-Ldocol)/4
+    .byte   (Pconst-Ldocol)/4, (Pexit-Ldocol)/4, (Pvoid-Ldocol)/4
+    .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (Pend-Ldocol)/4

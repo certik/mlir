@@ -5,7 +5,7 @@ r stb ( ) { g ( ) ; } r add ( ) { h ( ) ; } r and_ ( ) { i ( ) ; } r mul ( ) { j
 r lt ( ) { l ( ) ; } r sys ( ) { o ( ) ; } r vars ( ) { p ( ) ; }
 
 #ifdef SEED0
-r v ( ) { n ( ) ; b ( ) ; N ( 8 ) ; h ( ) ; m ( ) ; d ( ) ; }
+r s ( ) { n ( ) ; b ( ) ; N ( 8 ) ; h ( ) ; m ( ) ; d ( ) ; }
 r jmp ( ) { n ( ) ; d ( ) ; m ( ) ; }
 r go ( ) { q ( ) ; }
 r exec ( ) { s ( go ) ; N ( 8 ) ; add ( ) ; ld ( ) ; st ( ) ; go ( ) ; }
@@ -15,6 +15,10 @@ r swap ( ) { vars ( ) ; N ( 32 ) ; add ( ) ; st ( ) ; vars ( ) ; N ( 40 ) ; add 
 r over ( ) { m ( ) ; dup ( ) ; n ( ) ; swap ( ) ; }
 r here ( ) { vars ( ) ; ld ( ) ; }
 r emit ( ) { here ( ) ; st ( ) ; here ( ) ; N ( 8 ) ; add ( ) ; vars ( ) ; st ( ) ; }
+#ifdef SEED0
+r t ( ) { s ( c ) ; emit ( ) ; here ( ) ; N ( 0 ) ; emit ( ) ; }
+r u ( ) { here ( ) ; swap ( ) ; st ( ) ; }
+#endif
 r sub ( ) { N ( 18446744073709551615 ) ; mul ( ) ; add ( ) ; }
 r zeq ( ) { t N ( 0 ) ; q ( ) ; u N ( 1 ) ; }
 r eq ( ) { sub ( ) ; zeq ( ) ; }
@@ -59,7 +63,7 @@ r next ( ) {
 r sym_lp ( ) { dup ( ) ; ld ( ) ; zeq ( ) ; t over ( ) ; over ( ) ; st ( ) ; u over ( ) ; over ( ) ; ld ( ) ; eq ( ) ; zeq ( ) ; t N ( 32 ) ; add ( ) ; sym_lp ( ) ; u }
 r sym ( ) { dup ( ) ; N ( 65535 ) ; and_ ( ) ; N ( 32 ) ; mul ( ) ; syms ( ) ; ld ( ) ; add ( ) ; sym_lp ( ) ; swap ( ) ; drop ( ) ; }
 
-r lit_ ( ) { s ( v ) ; emit ( ) ; emit ( ) ; }
+r lit_ ( ) { s ( s ) ; emit ( ) ; emit ( ) ; }
 r mark ( ) { here ( ) ; N ( 0 ) ; emit ( ) ; }
 r resolve ( ) { here ( ) ; swap ( ) ; st ( ) ; }
 

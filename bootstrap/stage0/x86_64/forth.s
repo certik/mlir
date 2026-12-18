@@ -37,11 +37,12 @@ Linit:
     add     rcx, rax
     mov     [rdi], rcx          # [rdi+0] = code
     mov     [rdi + 8], r13      # [rdi+8] = body (V, for vars)
-    mov     [rdi + 16], rdx     # [rdi+16] = hash ('a'..'}')
-    cmp     dl, 's'
-    setge   al
-    mov     [rdi + 24], rax     # [rdi+24] = flag (1 for s t u })
 Linit_skip:
+    mov     [rdi + 16], rdx     # [rdi+16] = hash ('a'..'}')
+    xor     eax, eax
+    cmp     dl, 't'
+    setge   al
+    mov     [rdi + 24], rax     # [rdi+24] = flag (1 for t u })
     inc     edx
     add     rdi, 32
     cmp     dl, '}' + 1
@@ -51,7 +52,7 @@ Linterp:
     call    Lword               # rax = xt, r9 = decimal value, r10b = is_digit
     cmp     qword ptr [rax], 0
     jnz     Linterp_def
-    test    r10d, r10d
+    test    r10b, r10b
     jz      Linterp             # undefined non-digit -> immediate no-op!
     lea     rcx, [r12 + Pconst - Ldocol]
     mov     [rax], rcx
@@ -63,18 +64,14 @@ Linterp_def:
     lea     rsi, [r13 + 64]
     jmp     qword ptr [rax]
 Lcompile:
-    call    Lemit
+    mov     rdx, [r13]
+    mov     [rdx], rax
+    add     qword ptr [r13], 8
     jmp     Linterp
 
 Lbye:
     mov     rdi, rbx
     jmp     rbp
-
-Lemit:
-    mov     rdx, [r13]
-    mov     [rdx], rax
-    add     qword ptr [r13], 8
-    ret
 
 # Lword: read next whitespace-delimited word from src;
 # returns rax = xt, r9 = decimal value, r10d = 1 if first char is '0'..'9'.
@@ -88,7 +85,6 @@ Lword_skip:
     cmp     eax, ' '
     jbe     Lword_skip
     lea     edx, [rax - '0']
-    xor     r10d, r10d
     cmp     edx, 9
     setbe   r10b
     xor     r8d, r8d
@@ -216,35 +212,14 @@ Pvoid:                          # r: void NAME ( ) {
     mov     [rax + 8], rcx
     mov     qword ptr [r13 + 8], 1
     jmp     Lnext
-Pxt:                            # s: XT ( NAME ) (immediate; uses 'v' = lit defined in t_cc.c)
-    lea     rax, [r15 + 'v' * 32]
-    call    Lemit
-    call    Lword               # skip '('
-    call    Lword               # NAME
-    call    Lemit
-    jmp     Lnext
-Pif:                            # t: IF (immediate)
-    lea     rax, [r15 + 'c' * 32]
-    call    Lemit
-    sub     r14, 8
-    mov     [r14], rbx
-    mov     rbx, [r13]
-    xor     eax, eax
-    call    Lemit
-    jmp     Lnext
-Pthen:                          # u: THEN (immediate)
-    mov     rax, [r13]
-    mov     [rbx], rax
-    jmp     Pdrop
 Pend:                           # }: end function (immediate)
     lea     rax, [r15 + 'q' * 32]
-    call    Lemit
     mov     qword ptr [r13 + 8], 0
-    jmp     Lnext
+    jmp     Lcompile
 
 Soffsets:
     .byte   Pdrop-Ldocol, Pdup-Pdrop, P0branch-Pdup, Pfetch-P0branch, Pstore-Pfetch     # a b c d e
     .byte   Pcfetch-Pstore, Pcstore-Pcfetch, Padd-Pcstore, Pand-Padd, Pmul-Pand         # f g h i j
     .byte   Pdiv-Pmul, Plt-Pdiv, Ptor-Plt, Pfromr-Ptor, Psys-Pfromr                     # k l m n o
-    .byte   Pconst-Psys, Pexit-Pconst, Pvoid-Pexit, Pxt-Pvoid, Pif-Pxt, Pthen-Pif       # p q r s t u
-    .byte   0, 0, 0, 0, 0, 0, 0, Pend-Pthen                                             # v w x y z { | }
+    .byte   Pconst-Psys, Pexit-Pconst, Pvoid-Pexit                                      # p q r
+    .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Pend-Pvoid                                    # s t u v w x y z { | }

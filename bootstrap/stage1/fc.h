@@ -46,7 +46,7 @@ static void o(void) {
 enum { FC_CALL = 0, FC_DOCOL = 1, FC_RET = 2, FC_LIT = 3, FC_JZ = 4, FC_JMP = 5 };
 static long _xt_docol[2] = { FC_DOCOL, 0 };
 static long _xt_q[2]     = { FC_RET, 0 };
-static long _xt_v[2]     = { FC_LIT, 0 };
+static long _xt_s[2]     = { FC_LIT, 0 };
 static long _xt_c[2]     = { FC_JZ, 0 };
 static long _xt_jmp[2]   = { FC_JMP, 0 };
 
