@@ -316,7 +316,7 @@ eb 53                                            # 02b6:     jmp     Lcall_ret (
 48 89 f7                                         # 02e1:     mov     rdi, rsi
 48 8b 75 e8                                      # 02e4:     mov     rsi, [rbp - 24]
 48 8b 55 e0                                      # 02e8:     mov     rdx, [rbp - 32]
-48 8d 0c cb                                      # 02ec:     lea     rcx, [rbx + rcx * 8]
+48 8d 0c 4b                                      # 02ec:     lea     rcx, [rbx + rcx * 2]
 ff d1                                            # 02f0:     call    rcx
 eb 17                                            # 02f2:     jmp     Lcall_ret (-> 030b)
 #Lbi_ld:     ; offset 0x02f4

@@ -7,15 +7,15 @@ parts, kept in separate files so that each can be shared:
   executable's header, reading FILE, running an image, and the six host
   functions.
   * `macos-arm64/loader.s` (71 instructions, 16 KiB Mach-O + ad-hoc signature)
-  * `linux-x86_64/loader.s` (221 bytes, 4 KiB static ELF64, no signature)
+  * `linux-x86_64/loader.s` (200 bytes, 4 KiB static ELF64, no signature)
 * a **kernel**, which depends only on the CPU: it runs a FILE that is not an
   image. There are two per CPU, and either one bootstraps everything:
-  * `arm64/forth.s` (75 instructions, 14 bytes of data, 314 bytes total) and
-    `x86_64/forth.s` (93 instructions, 14 bytes of data, 324 bytes total): a
-    minimal 13-word interpret-only 1-char Forth (`stage1/FORTH.md`). T programs
-    are run as `seed0 stage1/t.fs PROGRAM.c`: `t.fs`, which is the same on
-    every CPU, bootstraps a compiler, a full multi-char Forth, and compiles T
-    to threaded code. This is the default.
+  * `arm64/forth.s` (63 instructions, 12 bytes of data, 264 bytes total) and
+    `x86_64/forth.s` (79 instructions, 12 bytes of data, 259 bytes total): a
+    minimal 11-word branchless interpret-only 1-char Forth (`stage1/FORTH.md`).
+    T programs are run as `seed0 stage1/t.fs PROGRAM.c`: `t.fs`, which is the
+    same on every CPU, bootstraps `0branch`, a compiler, a full multi-char
+    Forth, and compiles T to threaded code. This is the default.
   * `arm64/t.s` (277 instructions, 121 bytes of data) and `x86_64/t.s`
     (1141 bytes): a T interpreter. T programs are run as `seed0 PROGRAM.c`.
 
@@ -61,13 +61,13 @@ and clobbers only `x0..x5`, `x16`, `x30` and the flags.
 |---|---|
 | rdi | argc - 1 |
 | rsi | &argv[1]: the arguments from FILE on (argv[0] is FILE), ending with 0 |
-| rdx | the host function table: function n is at rdx + 8n (see `stage1/VM.md`) |
+| rdx | the host function table: function n is at rdx + 2n (see `stage1/VM.md`) |
 | rcx | FILE, followed by zero bytes, at the start of 1 GiB of read/write memory that the kernel may use |
 
 An image is a FILE that starts with a `jmp rel32` instruction (its byte 0 is
 `0xe9`); the loader makes it executable and jumps to it instead of the kernel.
-Host function `n` is an 8-byte entry at `rdx + 8n`, takes arguments in
-`rdi`, `rsi`, `rdx`, returns `rax` (negative on error), and preserves
+Host function `n` is a 2-byte `jmp rel8` entry at `rdx + 2n`, takes arguments
+in `rdi`, `rsi`, `rdx`, returns `rax` (negative on error), and preserves
 `rbx`, `rbp`, `rsp`, `r12..r15`.
 
 Both never return: they end by calling host function 0, `exit`.

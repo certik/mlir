@@ -315,7 +315,7 @@ Lbuiltin:
     mov     rdi, rsi
     mov     rsi, [rbp - 24]
     mov     rdx, [rbp - 32]
-    lea     rcx, [rbx + rcx * 8]
+    lea     rcx, [rbx + rcx * 2]
     call    rcx
     jmp     Lcall_ret
 Lbi_ld:

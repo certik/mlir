@@ -488,7 +488,7 @@ void ir_host(long n) {
     xpop_rsi();
     xpop_rdi();
     e4(0x4d, 0x8b, 0x1c, 0x24);                 // mov r11, [r12]: the host table
-    e4(0x4d, 0x8d, 0x5b, 8 * n);                // lea r11, [r11 + 8 * n]
+    e4(0x4d, 0x8d, 0x5b, 2 * n);                // lea r11, [r11 + 2 * n]
     e3(0x41, 0xff, 0xd3);                       // call r11
 }
 
@@ -559,7 +559,7 @@ void ir_leave() {
 
 // rax = host function n (rdi) (the table is in rbx)
 void xstartup_host(long n) {
-    e4(0x4c, 0x8d, 0x5b, 8 * n);                // lea r11, [rbx + 8 * n]
+    e4(0x4c, 0x8d, 0x5b, 2 * n);                // lea r11, [rbx + 2 * n]
     e3(0x41, 0xff, 0xd3);                       // call r11
 }
 

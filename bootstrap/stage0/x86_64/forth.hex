@@ -3,143 +3,122 @@
 # byte. The code is listed instruction by instruction with its offset (from
 # the start of the kernel) and assembly, with the labels and comments of
 # forth.s; a branch also shows the offset it goes to.
-# forth.s -- minimal 13-word interpret-only 1-char Forth kernel (x86_64).
+# forth.s -- minimal 11-word interpret-only 1-char Forth kernel (x86_64).
 #
-# Runs a Forth program (stage1/t.fs), which bootstraps a compiler, a full
-# multi-char Forth, and a T compiler. Entered by the loader with rdi = argc-1,
-# rsi = &argv[1], rdx = host table, rcx = FILE.
+# Runs a Forth program (stage1/t.fs), which bootstraps 0branch, a compiler,
+# a full multi-char Forth, and a T compiler. Entered by the loader with
+# rdi = argc-1, rsi = &argv[1], rdx = host table (fn n at rdx + 2*n),
+# rcx = FILE.
 #
-# Every word is a single printable ASCII character c at dict + 16 * c
-# (16-byte record: [0 code] [8 body]). The 13 primitives are 'a'..'m':
-#   a drop  b 0branch  c @  d !  e +  f nand  g u2/
-#   h >r  i r>  j sys  k vars  l next  m exit
+# Every word is a single byte c at dict + 16 * c ([0 code] [8 body]).
+# The 11 primitives are 'a'..'k':
+#   a drop  b dup  c @  d !  e +  f nand  g u2/  h >r  i r>  j sys  k exit
+# Data stack starts with ( argv V ), where V = FILE + 8 MiB:
+#   [V+8] src, [V+16] Ldocol, [V+24] &xt, [V+32] Linterp; dict = V + 4 MiB.
 #
-# Registers: rbx TOS, r13 data stack, rsp return stack, rsi ip (lodsq),
-# r14 vars (0 scratch, 8 src, 16 Ldocol, 32 thread), r15 dict (V + 4 MiB),
-# rbp host table.
+# Registers: rbx TOS, r14 data stack, rsp return stack, rsi ip (lodsq),
+# r13 V, r15 dict, rbp host table.
 # .intel_syntax noprefix
 #Lforth:     ; offset 0x0000
 48 89 d5                                         # 0000:     mov     rbp, rdx            # host table
-48 89 f3                                         # 0003:     mov     rbx, rsi            # data stack starts with argv
-4c 8d b1 00 00 80 00                             # 0006:     lea     r14, [rcx + 0x800000]
-4d 8d be 00 00 40 00                             # 000d:     lea     r15, [r14 + 0x400000]
-4d 8d ae 00 00 c0 00                             # 0014:     lea     r13, [r14 + 0xc00000]
-49 89 4e 08                                      # 001b:     mov     [r14 + 8], rcx      # src = FILE
-48 8d 0d 6f 00 00 00                             # 001f:     lea     rcx, [rip + Ldocol] (-> 0095)
-49 89 4e 10                                      # 0026:     mov     [r14 + 16], rcx     # Ldocol
-49 8d 56 28                                      # 002a:     lea     rdx, [r14 + 40]     # outer interpreter thread at +32:
-49 89 56 20                                      # 002e:     mov     [r14 + 32], rdx     # [V+32] = &xt, [V+40] = Linterp
-4c 8d 05 2d 00 00 00                             # 0032:     lea     r8, [rip + Linterp] (-> 0066)
-4c 89 02                                         # 0039:     mov     [rdx], r8
-4c 8d 0d f3 00 00 00                             # 003c:     lea     r9, [rip + Soffsets] (-> 0136)
-49 8d bf 10 06 00 00                             # 0043:     lea     rdi, [r15 + 'a' * 16]
-#Linit:      ; offset 0x004a
-41 0f b6 11                                      # 004a:     movzx   edx, byte ptr [r9]
-49 ff c1                                         # 004e:     inc     r9
-85 d2                                            # 0051:     test    edx, edx
-74 11                                            # 0053:     jz      Linterp (-> 0066)
-48 8d 04 11                                      # 0055:     lea     rax, [rcx + rdx]
-48 89 07                                         # 0059:     mov     [rdi], rax
-4c 89 77 08                                      # 005c:     mov     [rdi + 8], r14
-48 83 c7 10                                      # 0060:     add     rdi, 16
-eb e4                                            # 0064:     jmp     Linit (-> 004a)
-#Linterp:    ; offset 0x0066
-e8 0b 00 00 00                                   # 0066:     call    Lchar               # rax = xt of next char (-> 0076)
-49 8d 76 20                                      # 006b:     lea     rsi, [r14 + 32]
-ff 20                                            # 006f:     jmp     qword ptr [rax]
-#
-#Lbye:       ; offset 0x0071
-48 89 df                                         # 0071:     mov     rdi, rbx
-ff e5                                            # 0074:     jmp     rbp
-#
-# Lchar: read next non-space byte from src; rax = dict + 16 * c. Preserves rsi.
-#Lchar:      ; offset 0x0076
-49 8b 4e 08                                      # 0076:     mov     rcx, [r14 + 8]
-#Lchar_skip: ; offset 0x007a
-0f b6 01                                         # 007a:     movzx   eax, byte ptr [rcx]
-48 ff c1                                         # 007d:     inc     rcx
-85 c0                                            # 0080:     test    eax, eax
-74 ed                                            # 0082:     jz      Lbye (-> 0071)
-83 f8 20                                         # 0084:     cmp     eax, ' '
-76 f1                                            # 0087:     jbe     Lchar_skip (-> 007a)
-49 89 4e 08                                      # 0089:     mov     [r14 + 8], rcx
-48 c1 e0 04                                      # 008d:     shl     rax, 4
-4c 01 f8                                         # 0091:     add     rax, r15
-c3                                               # 0094:     ret
+4c 8d a9 00 00 80 00                             # 0003:     lea     r13, [rcx + 0x800000]
+4d 8d bd 00 00 40 00                             # 000a:     lea     r15, [r13 + 0x400000]
+4d 8d b5 f8 ff bf 00                             # 0011:     lea     r14, [r13 + 0xc00000 - 8]
+49 89 36                                         # 0018:     mov     [r14], rsi          # push argv
+4c 89 eb                                         # 001b:     mov     rbx, r13            # TOS = V
+49 89 4d 08                                      # 001e:     mov     [r13 + 8], rcx      # [V+8] = src = FILE
+48 8d 0d 58 00 00 00                             # 0022:     lea     rcx, [rip + Ldocol] (-> 0081)
+49 89 4d 10                                      # 0029:     mov     [r13 + 16], rcx     # [V+16] = Ldocol
+49 8d 55 20                                      # 002d:     lea     rdx, [r13 + 32]     # [V+24] = V+32, [V+32] = Linterp
+49 89 55 18                                      # 0031:     mov     [r13 + 24], rdx
+48 8d 81 dc ff ff ff                             # 0035:     lea     rax, [rcx + Linterp - Ldocol] (-> 005d)
+48 89 02                                         # 003c:     mov     [rdx], rax
+48 8d b1 76 00 00 00                             # 003f:     lea     rsi, [rcx + Soffsets - Ldocol] (-> 00f7)
+49 8d bf 10 06 00 00                             # 0046:     lea     rdi, [r15 + 'a' * 16]
+#Linit:      ; offset 0x004d
+31 c0                                            # 004d:     xor     eax, eax
+ac                                               # 004f:     lodsb
+84 c0                                            # 0050:     test    al, al
+74 09                                            # 0052:     jz      Linterp (-> 005d)
+48 01 c8                                         # 0054:     add     rax, rcx
+48 ab                                            # 0057:     stosq
+48 af                                            # 0059:     scasq                       # rdi += 8 (16-byte stride)
+eb f0                                            # 005b:     jmp     Linit (-> 004d)
+#Linterp:    ; offset 0x005d
+49 8b 4d 08                                      # 005d:     mov     rcx, [r13 + 8]      # read next byte from src (no whitespace skip)
+0f b6 01                                         # 0061:     movzx   eax, byte ptr [rcx]
+48 ff c1                                         # 0064:     inc     rcx
+85 c0                                            # 0067:     test    eax, eax
+74 11                                            # 0069:     jz      Lbye (-> 007c)
+49 89 4d 08                                      # 006b:     mov     [r13 + 8], rcx
+48 c1 e0 04                                      # 006f:     shl     rax, 4
+4c 01 f8                                         # 0073:     add     rax, r15
+49 8d 75 18                                      # 0076:     lea     rsi, [r13 + 24]
+ff 20                                            # 007a:     jmp     qword ptr [rax]
+#Lbye:       ; offset 0x007c
+48 89 df                                         # 007c:     mov     rdi, rbx
+ff e5                                            # 007f:     jmp     rbp
 #
 # ---------------------------------------------------------------- primitives
-#Ldocol:     ; offset 0x0095
-56                                               # 0095:     push    rsi
-48 8b 70 08                                      # 0096:     mov     rsi, [rax + 8]
-#Lnext:      ; offset 0x009a
-48 ad                                            # 009a:     lodsq
-ff 20                                            # 009c:     jmp     qword ptr [rax]
-#Pdrop:      ; offset 0x009e
-49 8b 5d 00                                      # 009e:     mov     rbx, [r13]
-49 83 c5 08                                      # 00a2:     add     r13, 8
-eb f2                                            # 00a6:     jmp     Lnext (-> 009a)
-#Pexit:      ; offset 0x00a8
-5e                                               # 00a8:     pop     rsi
-eb ef                                            # 00a9:     jmp     Lnext (-> 009a)
-#Pconst:     ; offset 0x00ab
-49 83 ed 08                                      # 00ab:     sub     r13, 8
-49 89 5d 00                                      # 00af:     mov     [r13], rbx
-48 8b 58 08                                      # 00b3:     mov     rbx, [rax + 8]
-eb e1                                            # 00b7:     jmp     Lnext (-> 009a)
-#Pnext:      ; offset 0x00b9
-49 83 ed 08                                      # 00b9:     sub     r13, 8
-49 89 5d 00                                      # 00bd:     mov     [r13], rbx
-e8 b0 ff ff ff                                   # 00c1:     call    Lchar (-> 0076)
-48 89 c3                                         # 00c6:     mov     rbx, rax
-eb cf                                            # 00c9:     jmp     Lnext (-> 009a)
-#P0branch:   ; offset 0x00cb
-48 ad                                            # 00cb:     lodsq
-48 85 db                                         # 00cd:     test    rbx, rbx
-48 0f 44 f0                                      # 00d0:     cmovz   rsi, rax
-eb c8                                            # 00d4:     jmp     Pdrop (-> 009e)
-#Pfetch:     ; offset 0x00d6
-48 8b 1b                                         # 00d6:     mov     rbx, [rbx]
-eb bf                                            # 00d9:     jmp     Lnext (-> 009a)
-#Pstore:     ; offset 0x00db
-49 8b 45 00                                      # 00db:     mov     rax, [r13]
-49 83 c5 08                                      # 00df:     add     r13, 8
-48 89 03                                         # 00e3:     mov     [rbx], rax
-eb b6                                            # 00e6:     jmp     Pdrop (-> 009e)
-#Padd:       ; offset 0x00e8
-49 03 5d 00                                      # 00e8:     add     rbx, [r13]
-49 83 c5 08                                      # 00ec:     add     r13, 8
-eb a8                                            # 00f0:     jmp     Lnext (-> 009a)
-#Pnand:      ; offset 0x00f2
-49 23 5d 00                                      # 00f2:     and     rbx, [r13]
-48 f7 d3                                         # 00f6:     not     rbx
-49 83 c5 08                                      # 00f9:     add     r13, 8
-eb 9b                                            # 00fd:     jmp     Lnext (-> 009a)
-#Pu2div:     ; offset 0x00ff
-48 d1 eb                                         # 00ff:     shr     rbx, 1
-eb 96                                            # 0102:     jmp     Lnext (-> 009a)
-#Ptor:       ; offset 0x0104
-53                                               # 0104:     push    rbx
-eb 97                                            # 0105:     jmp     Pdrop (-> 009e)
-#Pfromr:     ; offset 0x0107
-49 83 ed 08                                      # 0107:     sub     r13, 8
-49 89 5d 00                                      # 010b:     mov     [r13], rbx
-5b                                               # 010f:     pop     rbx
-eb 88                                            # 0110:     jmp     Lnext (-> 009a)
-#Psys:       ; offset 0x0112
-56                                               # 0112:     push    rsi
-48 89 da                                         # 0113:     mov     rdx, rbx
-49 8b 75 00                                      # 0116:     mov     rsi, [r13]
-49 8b 7d 08                                      # 011a:     mov     rdi, [r13 + 8]
-49 8b 45 10                                      # 011e:     mov     rax, [r13 + 16]
-49 83 c5 18                                      # 0122:     add     r13, 24
-48 8d 44 c5 00                                   # 0126:     lea     rax, [rbp + rax * 8]
-ff d0                                            # 012b:     call    rax
-48 89 c3                                         # 012d:     mov     rbx, rax
-5e                                               # 0130:     pop     rsi
-e9 64 ff ff ff                                   # 0131:     jmp     Lnext (-> 009a)
+#Ldocol:     ; offset 0x0081
+56                                               # 0081:     push    rsi
+48 8b 70 08                                      # 0082:     mov     rsi, [rax + 8]
+#Lnext:      ; offset 0x0086
+48 ad                                            # 0086:     lodsq
+ff 20                                            # 0088:     jmp     qword ptr [rax]
+#Pdrop:      ; offset 0x008a
+49 8b 1e                                         # 008a:     mov     rbx, [r14]
+49 83 c6 08                                      # 008d:     add     r14, 8
+eb f3                                            # 0091:     jmp     Lnext (-> 0086)
+#Pdup:       ; offset 0x0093
+49 83 ee 08                                      # 0093:     sub     r14, 8
+49 89 1e                                         # 0097:     mov     [r14], rbx
+eb ea                                            # 009a:     jmp     Lnext (-> 0086)
+#Pexit:      ; offset 0x009c
+5e                                               # 009c:     pop     rsi
+eb e7                                            # 009d:     jmp     Lnext (-> 0086)
+#Pfetch:     ; offset 0x009f
+48 8b 1b                                         # 009f:     mov     rbx, [rbx]
+eb e2                                            # 00a2:     jmp     Lnext (-> 0086)
+#Pstore:     ; offset 0x00a4
+49 8b 06                                         # 00a4:     mov     rax, [r14]
+49 83 c6 08                                      # 00a7:     add     r14, 8
+48 89 03                                         # 00ab:     mov     [rbx], rax
+eb da                                            # 00ae:     jmp     Pdrop (-> 008a)
+#Padd:       ; offset 0x00b0
+49 03 1e                                         # 00b0:     add     rbx, [r14]
+49 83 c6 08                                      # 00b3:     add     r14, 8
+eb cd                                            # 00b7:     jmp     Lnext (-> 0086)
+#Pnand:      ; offset 0x00b9
+49 23 1e                                         # 00b9:     and     rbx, [r14]
+48 f7 d3                                         # 00bc:     not     rbx
+49 83 c6 08                                      # 00bf:     add     r14, 8
+eb c1                                            # 00c3:     jmp     Lnext (-> 0086)
+#Pu2div:     ; offset 0x00c5
+48 d1 eb                                         # 00c5:     shr     rbx, 1
+eb bc                                            # 00c8:     jmp     Lnext (-> 0086)
+#Ptor:       ; offset 0x00ca
+53                                               # 00ca:     push    rbx
+eb bd                                            # 00cb:     jmp     Pdrop (-> 008a)
+#Pfromr:     ; offset 0x00cd
+49 83 ee 08                                      # 00cd:     sub     r14, 8
+49 89 1e                                         # 00d1:     mov     [r14], rbx
+5b                                               # 00d4:     pop     rbx
+eb af                                            # 00d5:     jmp     Lnext (-> 0086)
+#Psys:       ; offset 0x00d7
+56                                               # 00d7:     push    rsi
+48 89 da                                         # 00d8:     mov     rdx, rbx
+49 8b 36                                         # 00db:     mov     rsi, [r14]
+49 8b 7e 08                                      # 00de:     mov     rdi, [r14 + 8]
+49 8b 46 10                                      # 00e2:     mov     rax, [r14 + 16]
+49 83 c6 18                                      # 00e6:     add     r14, 24
+48 8d 44 45 00                                   # 00ea:     lea     rax, [rbp + rax * 2]
+ff d0                                            # 00ef:     call    rax
+48 89 c3                                         # 00f1:     mov     rbx, rax
+5e                                               # 00f4:     pop     rsi
+eb 8f                                            # 00f5:     jmp     Lnext (-> 0086)
 #
-#Soffsets:   ; offset 0x0136
-09 36 41 46                                      # 0136: .byte   Pdrop-Ldocol, P0branch-Ldocol, Pfetch-Ldocol, Pstore-Ldocol
-53 5d 6a 6f                                      # 013a: .byte   Padd-Ldocol, Pnand-Ldocol, Pu2div-Ldocol, Ptor-Ldocol
-72 7d 16 24                                      # 013e: .byte   Pfromr-Ldocol, Psys-Ldocol, Pconst-Ldocol, Pnext-Ldocol
-13 00                                            # 0142: .byte   Pexit-Ldocol, 0
+#Soffsets:   ; offset 0x00f7
+09 12 1e 23                                      # 00f7: .byte   Pdrop-Ldocol, Pdup-Ldocol, Pfetch-Ldocol, Pstore-Ldocol
+2f 38 44 49                                      # 00fb: .byte   Padd-Ldocol, Pnand-Ldocol, Pu2div-Ldocol, Ptor-Ldocol
+4c 56 1b 00                                      # 00ff: .byte   Pfromr-Ldocol, Psys-Ldocol, Pexit-Ldocol, 0

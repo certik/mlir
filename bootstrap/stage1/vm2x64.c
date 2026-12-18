@@ -290,8 +290,8 @@ void op(long k) {
         w(S("50"));                     // push rax
     } else if (k == 30) {               // SYS n
         operand();
-        w(S("5a5e5f4d8d5e"));           // pop rdx; pop rsi; pop rdi; lea r11, [r14 + 8*n]
-        emit(8 * arg);
+        w(S("5a5e5f4d8d5e"));           // pop rdx; pop rsi; pop rdi; lea r11, [r14 + 2*n]
+        emit(2 * arg);
         w(S("41ffd3"));                 // call r11
     } else if (k == 14) {               // OR
         w(S("594809c8"));               // pop rcx; or rax, rcx
@@ -390,7 +390,7 @@ long start() {
     w(S("4989fc"));                     // mov r12, rdi (argc)
     w(S("4989f5"));                     // mov r13, rsi (argv)
     w(S("bf00000010"));                 // mov edi, 0x10000000 (256 MiB)
-    w(S("4d8d5e2841ffd3"));             // lea r11, [r14 + 40]; call r11 (alloc)
+    w(S("4d8d5e0a41ffd3"));             // lea r11, [r14 + 10]; call r11 (alloc)
     w(S("488da000000010"));             // lea rsp, [rax + 0x10000000]
     w(S("e800000000"));                 // call label 0
     fix(0);
@@ -419,7 +419,7 @@ long start() {
     w(S("4889f3"));                     // mov rbx, rsi (save src)
     w(S("4889c5"));                     // mov rbp, rax (save dlen)
     w(S("4889c7"));                     // mov rdi, rax
-    w(S("4d8d5e2841ffd3"));             // lea r11, [r14 + 40]; call r11 (alloc)
+    w(S("4d8d5e0a41ffd3"));             // lea r11, [r14 + 10]; call r11 (alloc)
     w(S("4989c7"));                     // mov r15, rax
     w(S("4889c74889de4889e9f3a4c3"));   // mov rdi, rax; mov rsi, rbx; mov rcx, rbp; rep movsb; ret
     patch();

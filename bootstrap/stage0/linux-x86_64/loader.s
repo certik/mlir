@@ -15,37 +15,37 @@
 #     rcx = FILE, followed by zero bytes, in the 1 GiB of memory
 # and never return: they end by calling host function 0, exit.
 #
-# Function n is called at rdx + 8 * n, arguments in rdi, rsi, rdx, result in
+# Function n is called at rdx + 2 * n, arguments in rdi, rsi, rdx, result in
 # rax (negative on error). They preserve rbx, rbp, rsp, r12-r15.
 #   0 exit(code)    1 read(fd, buf, n)    2 write(fd, buf, n)
 #   3 open(path, mode)  mode 0: read, 1: write (create, truncate, 0644)
 #   4 close(fd)     5 alloc(n)  n zero bytes of RW memory (or exit 111)
 .intel_syntax noprefix
 _start:
-    mov     r12, [rsp]          # r12 = argc - 1
+    pop     r12                 # r12 = argc - 1
     dec     r12
-    lea     r13, [rsp + 16]     # r13 = &argv[1]
+    lea     r13, [rsp + 8]      # r13 = &argv[1]
     mov     rdi, [r13]          # open(argv[1], O_RDONLY); without FILE,
     xor     esi, esi            # argv[1] is 0 and open fails
     call    Lopen
     test    rax, rax
     js      Lfail
     mov     r14, rax            # r14 = fd
-    mov     edi, 0x40000000     # r15 = alloc(1 GiB)
+    mov     ebx, 0x40000000     # 1 GiB
+    mov     rdi, rbx
     call    Lalloc
-    mov     r15, rax
+    mov     r15, rax            # r15 = alloc(1 GiB)
     mov     rdi, r14            # read(fd, r15, 1 GiB)
     mov     rsi, r15
-    mov     edx, 0x40000000
+    mov     rdx, rbx
     call    Lread_fd
     test    rax, rax
     js      Lfail
-    mov     rbx, rax            # rbx = size of FILE
     lea     r9, [rip + Lkernel] # r9 = where to go: the kernel, or
     cmp     byte ptr [r15], 0xe9 # the image if FILE starts with jmp rel32
     jne     Lrun
     mov     rdi, r15            # mprotect(base, size, PROT_READ|PROT_EXEC)
-    mov     rsi, rbx
+    mov     rsi, rax
     push    5
     pop     rdx
     push    10
@@ -62,34 +62,27 @@ Lfail:
     push    111                 # exit(111): falls into the table
     pop     rdi
 Lhost:
-Lexit:
-    push    60                  # 0: exit(code)
-    pop     rax
-    syscall
-    .byte   0x90, 0x90, 0x90
-Lread_fd:
-    xor     eax, eax            # 1: read(fd, buf, n)
-    syscall
-    ret
-    .byte   0x90, 0x90, 0x90
-Lwrite_fd:
-    push    1                   # 2: write(fd, buf, n)
-    pop     rax
-    syscall
-    ret
-    .byte   0x90, 0x90
-Lopen_ent:
+    jmp     Lexit               # 0: exit(code)
+    jmp     Lread_fd            # 1: read(fd, buf, n)
+    jmp     Lwrite_fd           # 2: write(fd, buf, n)
     jmp     Lopen               # 3: open(path, mode)
-    .byte   0x90, 0x90, 0x90, 0x90, 0x90, 0x90
-Lclose:
-    push    3                   # 4: close(fd)
+    jmp     Lclose              # 4: close(fd)
+    jmp     Lalloc              # 5: alloc(n)
+Lexit:
+    push    60
     pop     rax
     syscall
-    ret
-    .byte   0x90, 0x90
-Lalloc_ent:
-    jmp     Lalloc              # 5: alloc(n)
-    .byte   0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+Lread_fd:
+    xor     eax, eax
+    jmp     Lsyscall
+Lwrite_fd:
+    push    1
+    pop     rax
+    jmp     Lsyscall
+Lclose:
+    push    3
+    pop     rax
+    jmp     Lsyscall
 Lopen:
     push    2                   # sys_open
     pop     rax
