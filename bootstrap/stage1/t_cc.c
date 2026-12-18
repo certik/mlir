@@ -1,193 +1,194 @@
 #include "fc.h"
 
-o vars ( ) { a ( ) ; } o drop ( ) { b ( ) ; } o dup ( ) { c ( ) ; } o ld ( ) { e ( ) ; } o st ( ) { f ( ) ; }
-o add ( ) { g ( ) ; } o and_ ( ) { h ( ) ; } o mul ( ) { i ( ) ; } o lt ( ) { j ( ) ; } o sys ( ) { m ( ) ; }
+n vars ( ) { a ( ) ; o n drop ( ) { b ( ) ; o n ld ( ) { d ( ) ; o n st ( ) { e ( ) ; o
+n add ( ) { f ( ) ; o n and_ ( ) { g ( ) ; o n mul ( ) { h ( ) ; o n lt ( ) { i ( ) ; o n sys ( ) { l ( ) ; o
+n dup ( ) { vars ( ) ; N ( 48 ) ; f ( ) ; e ( ) ; vars ( ) ; N ( 48 ) ; f ( ) ; d ( ) ; vars ( ) ; N ( 48 ) ; f ( ) ; d ( ) ; o
 
 #ifdef SEED0
-o s ( ) { l ( ) ; c ( ) ; N ( 8 ) ; g ( ) ; k ( ) ; e ( ) ; }
-o jmp ( ) { l ( ) ; e ( ) ; k ( ) ; }
-o go ( ) { n ( ) ; }
-o exec ( ) { s ( go ) ; N ( 8 ) ; add ( ) ; ld ( ) ; st ( ) ; go ( ) ; }
+n r ( ) { k ( ) ; dup ( ) ; N ( 8 ) ; f ( ) ; j ( ) ; d ( ) ; o
+n jmp ( ) { k ( ) ; d ( ) ; j ( ) ; o
+n go ( ) { m ( ) ; o
+n exec ( ) { r ( go ) ; N ( 8 ) ; add ( ) ; ld ( ) ; st ( ) ; go ( ) ; o
 #endif
 
-o swap ( ) { vars ( ) ; N ( 32 ) ; add ( ) ; st ( ) ; vars ( ) ; N ( 40 ) ; add ( ) ; st ( ) ; vars ( ) ; N ( 32 ) ; add ( ) ; ld ( ) ; vars ( ) ; N ( 40 ) ; add ( ) ; ld ( ) ; }
-o over ( ) { k ( ) ; dup ( ) ; l ( ) ; swap ( ) ; }
-o here ( ) { vars ( ) ; ld ( ) ; }
-o emit ( ) { here ( ) ; st ( ) ; here ( ) ; N ( 8 ) ; add ( ) ; vars ( ) ; st ( ) ; }
+n swap ( ) { vars ( ) ; N ( 32 ) ; add ( ) ; st ( ) ; vars ( ) ; N ( 40 ) ; add ( ) ; st ( ) ; vars ( ) ; N ( 32 ) ; add ( ) ; ld ( ) ; vars ( ) ; N ( 40 ) ; add ( ) ; ld ( ) ; o
+n over ( ) { j ( ) ; dup ( ) ; k ( ) ; swap ( ) ; o
+n here ( ) { vars ( ) ; ld ( ) ; o
+n emit ( ) { here ( ) ; st ( ) ; here ( ) ; N ( 8 ) ; add ( ) ; vars ( ) ; st ( ) ; o
 #ifdef SEED0
-o t ( ) { s ( d ) ; emit ( ) ; here ( ) ; N ( 0 ) ; emit ( ) ; }
-o u ( ) { here ( ) ; swap ( ) ; st ( ) ; }
+n p ( ) { r ( c ) ; emit ( ) ; here ( ) ; N ( 0 ) ; emit ( ) ; o
+n q ( ) { here ( ) ; swap ( ) ; st ( ) ; o
 #endif
 
-o sub ( ) { N ( 18446744073709551615 ) ; mul ( ) ; add ( ) ; }
-o zeq ( ) { t N ( 0 ) ; n ( ) ; u N ( 1 ) ; }
-o eq ( ) { sub ( ) ; zeq ( ) ; }
-o or_ ( ) { over ( ) ; over ( ) ; and_ ( ) ; k ( ) ; add ( ) ; l ( ) ; sub ( ) ; }
-o in ( ) { k ( ) ; over ( ) ; swap ( ) ; lt ( ) ; zeq ( ) ; swap ( ) ; l ( ) ; lt ( ) ; and_ ( ) ; }
-o ldb ( ) { e ( ) ; N ( 255 ) ; h ( ) ; }
-o stb ( ) { c ( ) ; e ( ) ; N ( 18446744073709551360 ) ; h ( ) ; swap ( ) ; k ( ) ; swap ( ) ; N ( 255 ) ; h ( ) ; g ( ) ; l ( ) ; f ( ) ; }
+n sub ( ) { N ( 18446744073709551615 ) ; mul ( ) ; add ( ) ; o
+n zeq ( ) { p N ( 0 ) ; m ( ) ; q N ( 1 ) ; o
+n eq ( ) { sub ( ) ; zeq ( ) ; o
+n or_ ( ) { over ( ) ; over ( ) ; and_ ( ) ; j ( ) ; add ( ) ; k ( ) ; sub ( ) ; o
+n in ( ) { j ( ) ; over ( ) ; swap ( ) ; lt ( ) ; zeq ( ) ; swap ( ) ; k ( ) ; lt ( ) ; and_ ( ) ; o
+n ldb ( ) { d ( ) ; N ( 255 ) ; g ( ) ; o
+n stb ( ) { dup ( ) ; d ( ) ; N ( 18446744073709551360 ) ; g ( ) ; swap ( ) ; j ( ) ; swap ( ) ; N ( 255 ) ; g ( ) ; f ( ) ; k ( ) ; e ( ) ; o
 
-o abs_ ( ) { dup ( ) ; N ( 0 ) ; lt ( ) ; t N ( 0 ) ; swap ( ) ; sub ( ) ; u }
-o udiv_rec ( ) {
-    over ( ) ; over ( ) ; lt ( ) ; t drop ( ) ; N ( 0 ) ; n ( ) ; u
-    dup ( ) ; k ( ) ; dup ( ) ; add ( ) ;
-    dup ( ) ; N ( 0 ) ; lt ( ) ; t drop ( ) ; l ( ) ; sub ( ) ; N ( 1 ) ; n ( ) ; u
-    udiv_rec ( ) ; dup ( ) ; add ( ) ; swap ( ) ; l ( ) ;
-    over ( ) ; over ( ) ; lt ( ) ; t drop ( ) ; swap ( ) ; n ( ) ; u
+n abs_ ( ) { dup ( ) ; N ( 0 ) ; lt ( ) ; p N ( 0 ) ; swap ( ) ; sub ( ) ; q o
+n udiv_rec ( ) {
+    over ( ) ; over ( ) ; lt ( ) ; p drop ( ) ; N ( 0 ) ; m ( ) ; q
+    dup ( ) ; j ( ) ; dup ( ) ; add ( ) ;
+    dup ( ) ; N ( 0 ) ; lt ( ) ; p drop ( ) ; k ( ) ; sub ( ) ; N ( 1 ) ; m ( ) ; q
+    udiv_rec ( ) ; dup ( ) ; add ( ) ; swap ( ) ; k ( ) ;
+    over ( ) ; over ( ) ; lt ( ) ; p drop ( ) ; swap ( ) ; m ( ) ; q
     sub ( ) ; swap ( ) ; N ( 1 ) ; add ( ) ;
-}
-o div_ ( ) {
-    over ( ) ; N ( 0 ) ; lt ( ) ; over ( ) ; N ( 0 ) ; lt ( ) ; eq ( ) ; zeq ( ) ; k ( ) ;
+o
+n div_ ( ) {
+    over ( ) ; N ( 0 ) ; lt ( ) ; over ( ) ; N ( 0 ) ; lt ( ) ; eq ( ) ; zeq ( ) ; j ( ) ;
     abs_ ( ) ; swap ( ) ; abs_ ( ) ; swap ( ) ; udiv_rec ( ) ; swap ( ) ; drop ( ) ;
-    l ( ) ; t N ( 0 ) ; swap ( ) ; sub ( ) ; u
-}
+    k ( ) ; p N ( 0 ) ; swap ( ) ; sub ( ) ; q
+o
 
-o alloc ( ) { N ( 5 ) ; swap ( ) ; N ( 0 ) ; N ( 0 ) ; sys ( ) ; }
-o slurp_lp ( ) { over ( ) ; over ( ) ; k ( ) ; k ( ) ; N ( 1 ) ; l ( ) ; l ( ) ; N ( 1048576 ) ; sys ( ) ; dup ( ) ; N ( 0 ) ; swap ( ) ; lt ( ) ; t add ( ) ; slurp_lp ( ) ; n ( ) ; u }
-o slurp ( ) { N ( 3 ) ; swap ( ) ; N ( 0 ) ; N ( 0 ) ; sys ( ) ; N ( 16777216 ) ; alloc ( ) ; dup ( ) ; k ( ) ; slurp_lp ( ) ; drop ( ) ; drop ( ) ; drop ( ) ; l ( ) ; }
+n alloc ( ) { N ( 5 ) ; swap ( ) ; N ( 0 ) ; N ( 0 ) ; sys ( ) ; o
+n slurp_lp ( ) { over ( ) ; over ( ) ; j ( ) ; j ( ) ; N ( 1 ) ; k ( ) ; k ( ) ; N ( 1048576 ) ; sys ( ) ; dup ( ) ; N ( 0 ) ; swap ( ) ; lt ( ) ; p add ( ) ; slurp_lp ( ) ; m ( ) ; q o
+n slurp ( ) { N ( 3 ) ; swap ( ) ; N ( 0 ) ; N ( 0 ) ; sys ( ) ; N ( 16777216 ) ; alloc ( ) ; dup ( ) ; j ( ) ; slurp_lp ( ) ; drop ( ) ; drop ( ) ; drop ( ) ; k ( ) ; o
 
-o tp ( ) { vars ( ) ; N ( 80 ) ; add ( ) ; }
-o tk ( ) { vars ( ) ; N ( 88 ) ; add ( ) ; }
-o tv ( ) { vars ( ) ; N ( 96 ) ; add ( ) ; }
-o syms ( ) { vars ( ) ; N ( 104 ) ; add ( ) ; }
-o rets ( ) { vars ( ) ; N ( 112 ) ; add ( ) ; }
-o sv ( ) { vars ( ) ; N ( 120 ) ; add ( ) ; }
-o nsv ( ) { vars ( ) ; N ( 128 ) ; add ( ) ; }
-o fe ( ) { vars ( ) ; N ( 136 ) ; add ( ) ; }
+n tp ( ) { vars ( ) ; N ( 80 ) ; add ( ) ; o
+n tk ( ) { vars ( ) ; N ( 88 ) ; add ( ) ; o
+n tv ( ) { vars ( ) ; N ( 96 ) ; add ( ) ; o
+n syms ( ) { vars ( ) ; N ( 104 ) ; add ( ) ; o
+n rets ( ) { vars ( ) ; N ( 112 ) ; add ( ) ; o
+n sv ( ) { vars ( ) ; N ( 120 ) ; add ( ) ; o
+n nsv ( ) { vars ( ) ; N ( 128 ) ; add ( ) ; o
+n fe ( ) { vars ( ) ; N ( 136 ) ; add ( ) ; o
 
-o ch ( ) { tp ( ) ; ld ( ) ; ldb ( ) ; }
-o adv ( ) { tp ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; tp ( ) ; st ( ) ; }
-o idch ( ) { dup ( ) ; N ( 48 ) ; N ( 58 ) ; in ( ) ; over ( ) ; N ( 65 ) ; N ( 91 ) ; in ( ) ; or_ ( ) ; over ( ) ; N ( 97 ) ; N ( 123 ) ; in ( ) ; or_ ( ) ; swap ( ) ; N ( 95 ) ; eq ( ) ; or_ ( ) ; }
-o skipline ( ) { ch ( ) ; dup ( ) ; N ( 10 ) ; eq ( ) ; swap ( ) ; zeq ( ) ; or_ ( ) ; zeq ( ) ; t adv ( ) ; skipline ( ) ; u }
-o num_lp ( ) { ch ( ) ; N ( 48 ) ; N ( 58 ) ; in ( ) ; t N ( 10 ) ; mul ( ) ; ch ( ) ; N ( 48 ) ; sub ( ) ; add ( ) ; adv ( ) ; num_lp ( ) ; u }
-o num ( ) { N ( 0 ) ; num_lp ( ) ; tv ( ) ; st ( ) ; N ( 1 ) ; tk ( ) ; st ( ) ; }
-o str_lp ( ) { ch ( ) ; N ( 34 ) ; eq ( ) ; zeq ( ) ; t adv ( ) ; str_lp ( ) ; u }
-o str ( ) { adv ( ) ; tp ( ) ; ld ( ) ; tv ( ) ; st ( ) ; str_lp ( ) ; N ( 0 ) ; tp ( ) ; ld ( ) ; stb ( ) ; adv ( ) ; N ( 2 ) ; tk ( ) ; st ( ) ; }
-o name_lp ( ) { ch ( ) ; idch ( ) ; t N ( 1099511628211 ) ; mul ( ) ; ch ( ) ; add ( ) ; adv ( ) ; name_lp ( ) ; u }
-o name ( ) { N ( 0 ) ; name_lp ( ) ; tv ( ) ; st ( ) ; N ( 3 ) ; tk ( ) ; st ( ) ; }
+n ch ( ) { tp ( ) ; ld ( ) ; ldb ( ) ; o
+n adv ( ) { tp ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; tp ( ) ; st ( ) ; o
+n idch ( ) { dup ( ) ; N ( 48 ) ; N ( 58 ) ; in ( ) ; over ( ) ; N ( 65 ) ; N ( 91 ) ; in ( ) ; or_ ( ) ; over ( ) ; N ( 97 ) ; N ( 123 ) ; in ( ) ; or_ ( ) ; swap ( ) ; N ( 95 ) ; eq ( ) ; or_ ( ) ; o
+n skipline ( ) { ch ( ) ; dup ( ) ; N ( 10 ) ; eq ( ) ; swap ( ) ; zeq ( ) ; or_ ( ) ; zeq ( ) ; p adv ( ) ; skipline ( ) ; q o
+n num_lp ( ) { ch ( ) ; N ( 48 ) ; N ( 58 ) ; in ( ) ; p N ( 10 ) ; mul ( ) ; ch ( ) ; N ( 48 ) ; sub ( ) ; add ( ) ; adv ( ) ; num_lp ( ) ; q o
+n num ( ) { N ( 0 ) ; num_lp ( ) ; tv ( ) ; st ( ) ; N ( 1 ) ; tk ( ) ; st ( ) ; o
+n str_lp ( ) { ch ( ) ; N ( 34 ) ; eq ( ) ; zeq ( ) ; p adv ( ) ; str_lp ( ) ; q o
+n str ( ) { adv ( ) ; tp ( ) ; ld ( ) ; tv ( ) ; st ( ) ; str_lp ( ) ; N ( 0 ) ; tp ( ) ; ld ( ) ; stb ( ) ; adv ( ) ; N ( 2 ) ; tk ( ) ; st ( ) ; o
+n name_lp ( ) { ch ( ) ; idch ( ) ; p N ( 1099511628211 ) ; mul ( ) ; ch ( ) ; add ( ) ; adv ( ) ; name_lp ( ) ; q o
+n name ( ) { N ( 0 ) ; name_lp ( ) ; tv ( ) ; st ( ) ; N ( 3 ) ; tk ( ) ; st ( ) ; o
 
-o next ( ) {
-    ch ( ) ; zeq ( ) ; t N ( 0 ) ; tk ( ) ; st ( ) ; n ( ) ; u
-    ch ( ) ; N ( 33 ) ; lt ( ) ; t adv ( ) ; next ( ) ; n ( ) ; u
-    ch ( ) ; N ( 35 ) ; eq ( ) ; t skipline ( ) ; next ( ) ; n ( ) ; u
-    ch ( ) ; N ( 47 ) ; eq ( ) ; tp ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; ldb ( ) ; N ( 47 ) ; eq ( ) ; and_ ( ) ; t skipline ( ) ; next ( ) ; n ( ) ; u
-    ch ( ) ; N ( 48 ) ; N ( 58 ) ; in ( ) ; t num ( ) ; n ( ) ; u
-    ch ( ) ; N ( 39 ) ; eq ( ) ; t tp ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; ldb ( ) ; tv ( ) ; st ( ) ; tp ( ) ; ld ( ) ; N ( 3 ) ; add ( ) ; tp ( ) ; st ( ) ; N ( 1 ) ; tk ( ) ; st ( ) ; n ( ) ; u
-    ch ( ) ; N ( 34 ) ; eq ( ) ; t str ( ) ; n ( ) ; u
-    ch ( ) ; idch ( ) ; t name ( ) ; n ( ) ; u
+n next ( ) {
+    ch ( ) ; zeq ( ) ; p N ( 0 ) ; tk ( ) ; st ( ) ; m ( ) ; q
+    ch ( ) ; N ( 33 ) ; lt ( ) ; p adv ( ) ; next ( ) ; m ( ) ; q
+    ch ( ) ; N ( 35 ) ; eq ( ) ; p skipline ( ) ; next ( ) ; m ( ) ; q
+    ch ( ) ; N ( 47 ) ; eq ( ) ; tp ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; ldb ( ) ; N ( 47 ) ; eq ( ) ; and_ ( ) ; p skipline ( ) ; next ( ) ; m ( ) ; q
+    ch ( ) ; N ( 48 ) ; N ( 58 ) ; in ( ) ; p num ( ) ; m ( ) ; q
+    ch ( ) ; N ( 39 ) ; eq ( ) ; p tp ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; ldb ( ) ; tv ( ) ; st ( ) ; tp ( ) ; ld ( ) ; N ( 3 ) ; add ( ) ; tp ( ) ; st ( ) ; N ( 1 ) ; tk ( ) ; st ( ) ; m ( ) ; q
+    ch ( ) ; N ( 34 ) ; eq ( ) ; p str ( ) ; m ( ) ; q
+    ch ( ) ; idch ( ) ; p name ( ) ; m ( ) ; q
     ch ( ) ; tk ( ) ; st ( ) ; N ( 0 ) ; tv ( ) ; st ( ) ; adv ( ) ;
-}
+o
 
-o sym_lp ( ) { dup ( ) ; ld ( ) ; zeq ( ) ; t over ( ) ; over ( ) ; st ( ) ; u over ( ) ; over ( ) ; ld ( ) ; eq ( ) ; zeq ( ) ; t N ( 32 ) ; add ( ) ; sym_lp ( ) ; u }
-o sym ( ) { dup ( ) ; N ( 65535 ) ; and_ ( ) ; N ( 32 ) ; mul ( ) ; syms ( ) ; ld ( ) ; add ( ) ; sym_lp ( ) ; swap ( ) ; drop ( ) ; }
+n sym_lp ( ) { dup ( ) ; ld ( ) ; zeq ( ) ; p over ( ) ; over ( ) ; st ( ) ; q over ( ) ; over ( ) ; ld ( ) ; eq ( ) ; zeq ( ) ; p N ( 32 ) ; add ( ) ; sym_lp ( ) ; q o
+n sym ( ) { dup ( ) ; N ( 65535 ) ; and_ ( ) ; N ( 32 ) ; mul ( ) ; syms ( ) ; ld ( ) ; add ( ) ; sym_lp ( ) ; swap ( ) ; drop ( ) ; o
 
-o lit_ ( ) { s ( s ) ; emit ( ) ; emit ( ) ; }
-o mark ( ) { here ( ) ; N ( 0 ) ; emit ( ) ; }
-o resolve ( ) { here ( ) ; swap ( ) ; st ( ) ; }
+n emitlit ( ) { r ( r ) ; emit ( ) ; emit ( ) ; o
+n mark ( ) { here ( ) ; N ( 0 ) ; emit ( ) ; o
+n resolve ( ) { here ( ) ; swap ( ) ; st ( ) ; o
 
 #ifdef SEED0
-o expr ( ) { }
+n expr ( ) { o
 #endif
-o call_lp ( ) { tk ( ) ; ld ( ) ; N ( 41 ) ; eq ( ) ; zeq ( ) ; t expr ( ) ; tk ( ) ; ld ( ) ; N ( 44 ) ; eq ( ) ; t next ( ) ; u call_lp ( ) ; u }
-o call ( ) { next ( ) ; call_lp ( ) ; next ( ) ; N ( 16 ) ; add ( ) ; emit ( ) ; }
+n call_lp ( ) { tk ( ) ; ld ( ) ; N ( 41 ) ; eq ( ) ; zeq ( ) ; p expr ( ) ; tk ( ) ; ld ( ) ; N ( 44 ) ; eq ( ) ; p next ( ) ; q call_lp ( ) ; q o
+n call ( ) { next ( ) ; call_lp ( ) ; next ( ) ; N ( 16 ) ; add ( ) ; emit ( ) ; o
 
-o unary ( ) {
-    tk ( ) ; ld ( ) ; N ( 1 ) ; eq ( ) ; tk ( ) ; ld ( ) ; N ( 2 ) ; eq ( ) ; or_ ( ) ; t tv ( ) ; ld ( ) ; lit_ ( ) ; next ( ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 40 ) ; eq ( ) ; t next ( ) ; expr ( ) ; next ( ) ; n ( ) ; u
+n unary ( ) {
+    tk ( ) ; ld ( ) ; N ( 1 ) ; eq ( ) ; tk ( ) ; ld ( ) ; N ( 2 ) ; eq ( ) ; or_ ( ) ; p tv ( ) ; ld ( ) ; emitlit ( ) ; next ( ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 40 ) ; eq ( ) ; p next ( ) ; expr ( ) ; next ( ) ; m ( ) ; q
     tv ( ) ; ld ( ) ; sym ( ) ; next ( ) ;
-    tk ( ) ; ld ( ) ; N ( 40 ) ; eq ( ) ; t call ( ) ; n ( ) ; u
-    N ( 8 ) ; add ( ) ; lit_ ( ) ; s ( e ) ; emit ( ) ;
-}
+    tk ( ) ; ld ( ) ; N ( 40 ) ; eq ( ) ; p call ( ) ; m ( ) ; q
+    N ( 8 ) ; add ( ) ; emitlit ( ) ; r ( d ) ; emit ( ) ;
+o
 
-o op ( ) {
-    tk ( ) ; ld ( ) ; N ( 43 ) ; eq ( ) ; t s ( g ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 45 ) ; eq ( ) ; t s ( sub ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 42 ) ; eq ( ) ; t s ( i ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 47 ) ; eq ( ) ; t s ( div_ ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 38 ) ; eq ( ) ; t s ( h ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 124 ) ; eq ( ) ; t s ( or_ ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 60 ) ; eq ( ) ; t s ( j ) ; n ( ) ; u
-    tk ( ) ; ld ( ) ; N ( 61 ) ; eq ( ) ; t next ( ) ; s ( eq ) ; n ( ) ; u
+n op ( ) {
+    tk ( ) ; ld ( ) ; N ( 43 ) ; eq ( ) ; p r ( f ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 45 ) ; eq ( ) ; p r ( sub ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 42 ) ; eq ( ) ; p r ( h ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 47 ) ; eq ( ) ; p r ( div_ ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 38 ) ; eq ( ) ; p r ( g ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 124 ) ; eq ( ) ; p r ( or_ ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 60 ) ; eq ( ) ; p r ( i ) ; m ( ) ; q
+    tk ( ) ; ld ( ) ; N ( 61 ) ; eq ( ) ; p next ( ) ; r ( eq ) ; m ( ) ; q
     N ( 0 ) ;
-}
+o
 
-o expr ( ) { unary ( ) ; op ( ) ; dup ( ) ; t next ( ) ; unary ( ) ; emit ( ) ; n ( ) ; u drop ( ) ; }
+n expr ( ) { unary ( ) ; op ( ) ; dup ( ) ; p next ( ) ; unary ( ) ; emit ( ) ; m ( ) ; q drop ( ) ; o
 
 #ifdef SEED0
-o stmt ( ) { }
+n stmt ( ) { o
 #endif
-o block_lp ( ) { tk ( ) ; ld ( ) ; N ( 125 ) ; eq ( ) ; zeq ( ) ; t stmt ( ) ; block_lp ( ) ; u }
-o ret_val ( ) { tk ( ) ; ld ( ) ; N ( 59 ) ; eq ( ) ; t N ( 0 ) ; lit_ ( ) ; n ( ) ; u expr ( ) ; }
+n block_lp ( ) { tk ( ) ; ld ( ) ; N ( 125 ) ; eq ( ) ; zeq ( ) ; p stmt ( ) ; block_lp ( ) ; q o
+n ret_val ( ) { tk ( ) ; ld ( ) ; N ( 59 ) ; eq ( ) ; p N ( 0 ) ; emitlit ( ) ; m ( ) ; q expr ( ) ; o
 
-o stmt ( ) {
-    tk ( ) ; ld ( ) ; N ( 123 ) ; eq ( ) ; t next ( ) ; block_lp ( ) ; next ( ) ; n ( ) ; u
-    tv ( ) ; ld ( ) ; N ( 115448720962257 ) ; eq ( ) ; t
-        next ( ) ; unary ( ) ; s ( d ) ; emit ( ) ; mark ( ) ; stmt ( ) ;
-        tv ( ) ; ld ( ) ; N ( 7803895936660279953 ) ; eq ( ) ; t
-            next ( ) ; s ( jmp ) ; emit ( ) ; mark ( ) ; swap ( ) ; resolve ( ) ; stmt ( ) ;
-        u
-        resolve ( ) ; n ( ) ;
-    u
-    tv ( ) ; ld ( ) ; N ( 16412579264062947481 ) ; eq ( ) ; t
-        next ( ) ; here ( ) ; unary ( ) ; s ( d ) ; emit ( ) ; mark ( ) ; stmt ( ) ;
-        s ( jmp ) ; emit ( ) ; swap ( ) ; emit ( ) ; resolve ( ) ; n ( ) ;
-    u
-    tv ( ) ; ld ( ) ; N ( 12835492275173899944 ) ; eq ( ) ; t
+n stmt ( ) {
+    tk ( ) ; ld ( ) ; N ( 123 ) ; eq ( ) ; p next ( ) ; block_lp ( ) ; next ( ) ; m ( ) ; q
+    tv ( ) ; ld ( ) ; N ( 115448720962257 ) ; eq ( ) ; p
+        next ( ) ; unary ( ) ; r ( c ) ; emit ( ) ; mark ( ) ; stmt ( ) ;
+        tv ( ) ; ld ( ) ; N ( 7803895936660279953 ) ; eq ( ) ; p
+            next ( ) ; r ( jmp ) ; emit ( ) ; mark ( ) ; swap ( ) ; resolve ( ) ; stmt ( ) ;
+        q
+        resolve ( ) ; m ( ) ;
+    q
+    tv ( ) ; ld ( ) ; N ( 16412579264062947481 ) ; eq ( ) ; p
+        next ( ) ; here ( ) ; unary ( ) ; r ( c ) ; emit ( ) ; mark ( ) ; stmt ( ) ;
+        r ( jmp ) ; emit ( ) ; swap ( ) ; emit ( ) ; resolve ( ) ; m ( ) ;
+    q
+    tv ( ) ; ld ( ) ; N ( 12835492275173899944 ) ; eq ( ) ; p
         next ( ) ; ret_val ( ) ;
-        s ( jmp ) ; emit ( ) ; here ( ) ; rets ( ) ; ld ( ) ; emit ( ) ; rets ( ) ; st ( ) ; next ( ) ; n ( ) ;
-    u
+        r ( jmp ) ; emit ( ) ; here ( ) ; rets ( ) ; ld ( ) ; emit ( ) ; rets ( ) ; st ( ) ; next ( ) ; m ( ) ;
+    q
     tv ( ) ; ld ( ) ; sym ( ) ; next ( ) ;
-    tk ( ) ; ld ( ) ; N ( 61 ) ; eq ( ) ; t next ( ) ; expr ( ) ; N ( 8 ) ; add ( ) ; lit_ ( ) ; s ( f ) ; emit ( ) ; next ( ) ; n ( ) ; u
-    call ( ) ; s ( b ) ; emit ( ) ; next ( ) ;
-}
+    tk ( ) ; ld ( ) ; N ( 61 ) ; eq ( ) ; p next ( ) ; expr ( ) ; N ( 8 ) ; add ( ) ; emitlit ( ) ; r ( e ) ; emit ( ) ; next ( ) ; m ( ) ; q
+    call ( ) ; r ( b ) ; emit ( ) ; next ( ) ;
+o
 
-o save ( ) {
+n save ( ) {
     over ( ) ; sv ( ) ; ld ( ) ; nsv ( ) ; ld ( ) ; N ( 8 ) ; mul ( ) ; add ( ) ; st ( ) ;
     nsv ( ) ; ld ( ) ; N ( 1 ) ; add ( ) ; nsv ( ) ; st ( ) ;
-    swap ( ) ; N ( 8 ) ; add ( ) ; dup ( ) ; lit_ ( ) ; s ( e ) ; emit ( ) ; s ( k ) ; emit ( ) ;
-    swap ( ) ; t N ( 0 ) ; lit_ ( ) ; u lit_ ( ) ; s ( f ) ; emit ( ) ;
-}
+    swap ( ) ; N ( 8 ) ; add ( ) ; dup ( ) ; emitlit ( ) ; r ( d ) ; emit ( ) ; r ( j ) ; emit ( ) ;
+    swap ( ) ; p N ( 0 ) ; emitlit ( ) ; q emitlit ( ) ; r ( e ) ; emit ( ) ;
+o
 
-o restore_lp ( ) { dup ( ) ; t N ( 1 ) ; sub ( ) ; dup ( ) ; N ( 8 ) ; mul ( ) ; sv ( ) ; ld ( ) ; add ( ) ; ld ( ) ; N ( 8 ) ; add ( ) ; s ( l ) ; emit ( ) ; lit_ ( ) ; s ( f ) ; emit ( ) ; restore_lp ( ) ; u }
-o restore ( ) { nsv ( ) ; ld ( ) ; restore_lp ( ) ; drop ( ) ; }
-o fixrets_lp ( ) { dup ( ) ; t dup ( ) ; ld ( ) ; swap ( ) ; here ( ) ; swap ( ) ; st ( ) ; fixrets_lp ( ) ; u }
-o fixrets ( ) { rets ( ) ; ld ( ) ; fixrets_lp ( ) ; drop ( ) ; }
-o docol ( ) { }
+n restore_lp ( ) { dup ( ) ; p N ( 1 ) ; sub ( ) ; dup ( ) ; N ( 8 ) ; mul ( ) ; sv ( ) ; ld ( ) ; add ( ) ; ld ( ) ; N ( 8 ) ; add ( ) ; r ( k ) ; emit ( ) ; emitlit ( ) ; r ( e ) ; emit ( ) ; restore_lp ( ) ; q o
+n restore ( ) { nsv ( ) ; ld ( ) ; restore_lp ( ) ; drop ( ) ; o
+n fixrets_lp ( ) { dup ( ) ; p dup ( ) ; ld ( ) ; swap ( ) ; here ( ) ; swap ( ) ; st ( ) ; fixrets_lp ( ) ; q o
+n fixrets ( ) { rets ( ) ; ld ( ) ; fixrets_lp ( ) ; drop ( ) ; o
+n docol ( ) { o
 
-o args_lp ( ) { tk ( ) ; ld ( ) ; N ( 41 ) ; eq ( ) ; zeq ( ) ; t next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; swap ( ) ; N ( 1 ) ; add ( ) ; next ( ) ; tk ( ) ; ld ( ) ; N ( 44 ) ; eq ( ) ; t next ( ) ; u args_lp ( ) ; u }
-o drop_lp ( ) { dup ( ) ; t swap ( ) ; drop ( ) ; N ( 1 ) ; sub ( ) ; drop_lp ( ) ; u }
-o save_lp ( ) { dup ( ) ; t swap ( ) ; N ( 0 ) ; save ( ) ; N ( 1 ) ; sub ( ) ; save_lp ( ) ; u }
-o loc_lp ( ) { tv ( ) ; ld ( ) ; N ( 12175917008111577660 ) ; eq ( ) ; t next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; N ( 1 ) ; save ( ) ; next ( ) ; next ( ) ; loc_lp ( ) ; u }
+n args_lp ( ) { tk ( ) ; ld ( ) ; N ( 41 ) ; eq ( ) ; zeq ( ) ; p next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; swap ( ) ; N ( 1 ) ; add ( ) ; next ( ) ; tk ( ) ; ld ( ) ; N ( 44 ) ; eq ( ) ; p next ( ) ; q args_lp ( ) ; q o
+n drop_lp ( ) { dup ( ) ; p swap ( ) ; drop ( ) ; N ( 1 ) ; sub ( ) ; drop_lp ( ) ; q o
+n save_lp ( ) { dup ( ) ; p swap ( ) ; N ( 0 ) ; save ( ) ; N ( 1 ) ; sub ( ) ; save_lp ( ) ; q o
+n loc_lp ( ) { tv ( ) ; ld ( ) ; N ( 12175917008111577660 ) ; eq ( ) ; p next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; N ( 1 ) ; save ( ) ; next ( ) ; next ( ) ; loc_lp ( ) ; q o
 
-o fn ( ) {
+n fn ( ) {
     fe ( ) ; st ( ) ; N ( 0 ) ; nsv ( ) ; st ( ) ; N ( 0 ) ; rets ( ) ; st ( ) ; next ( ) ;
     N ( 0 ) ; args_lp ( ) ; next ( ) ;
-    tk ( ) ; ld ( ) ; N ( 59 ) ; eq ( ) ; t drop_lp ( ) ; drop ( ) ; next ( ) ; n ( ) ; u
-    s ( docol ) ; ld ( ) ; fe ( ) ; ld ( ) ; N ( 16 ) ; add ( ) ; st ( ) ;
+    tk ( ) ; ld ( ) ; N ( 59 ) ; eq ( ) ; p drop_lp ( ) ; drop ( ) ; next ( ) ; m ( ) ; q
+    r ( docol ) ; ld ( ) ; fe ( ) ; ld ( ) ; N ( 16 ) ; add ( ) ; st ( ) ;
     here ( ) ; fe ( ) ; ld ( ) ; N ( 24 ) ; add ( ) ; st ( ) ;
     save_lp ( ) ; drop ( ) ; next ( ) ;
     loc_lp ( ) ; block_lp ( ) ;
-    N ( 0 ) ; lit_ ( ) ; fixrets ( ) ; restore ( ) ; s ( n ) ; emit ( ) ; next ( ) ;
-}
+    N ( 0 ) ; emitlit ( ) ; fixrets ( ) ; restore ( ) ; r ( m ) ; emit ( ) ; next ( ) ;
+o
 
-o top_item ( ) { tk ( ) ; ld ( ) ; N ( 40 ) ; eq ( ) ; t fn ( ) ; n ( ) ; u drop ( ) ; next ( ) ; }
-o top ( ) { tk ( ) ; ld ( ) ; t next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; next ( ) ; top_item ( ) ; top ( ) ; u }
+n top_item ( ) { tk ( ) ; ld ( ) ; N ( 40 ) ; eq ( ) ; p fn ( ) ; m ( ) ; q drop ( ) ; next ( ) ; o
+n top ( ) { tk ( ) ; ld ( ) ; p next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; next ( ) ; top_item ( ) ; top ( ) ; q o
 
-o st_t ( ) { dup ( ) ; k ( ) ; swap ( ) ; st ( ) ; l ( ) ; }
-o stb_t ( ) { dup ( ) ; k ( ) ; swap ( ) ; stb ( ) ; l ( ) ; }
-o noop ( ) { }
-o alias ( ) { over ( ) ; ld ( ) ; over ( ) ; N ( 16 ) ; add ( ) ; st ( ) ; swap ( ) ; N ( 8 ) ; add ( ) ; ld ( ) ; swap ( ) ; N ( 24 ) ; add ( ) ; st ( ) ; }
+n st_t ( ) { dup ( ) ; j ( ) ; swap ( ) ; st ( ) ; k ( ) ; o
+n stb_t ( ) { dup ( ) ; j ( ) ; swap ( ) ; stb ( ) ; k ( ) ; o
+n noop ( ) { o
+n alias ( ) { over ( ) ; ld ( ) ; over ( ) ; N ( 16 ) ; add ( ) ; st ( ) ; swap ( ) ; N ( 8 ) ; add ( ) ; ld ( ) ; swap ( ) ; N ( 24 ) ; add ( ) ; st ( ) ; o
 
-o builtins ( ) {
-    s ( e ) ; N ( 118747255846888 ) ; sym ( ) ; alias ( ) ;
-    s ( st_t ) ; N ( 126443837244381 ) ; sym ( ) ; alias ( ) ;
-    s ( ldb ) ; N ( 103420063729090458 ) ; sym ( ) ; alias ( ) ;
-    s ( stb_t ) ; N ( 110133681729622249 ) ; sym ( ) ; alias ( ) ;
-    s ( noop ) ; N ( 83 ) ; sym ( ) ; alias ( ) ;
-    s ( m ) ; N ( 110139179287763321 ) ; sym ( ) ; alias ( ) ;
-}
+n builtins ( ) {
+    r ( d ) ; N ( 118747255846888 ) ; sym ( ) ; alias ( ) ;
+    r ( st_t ) ; N ( 126443837244381 ) ; sym ( ) ; alias ( ) ;
+    r ( ldb ) ; N ( 103420063729090458 ) ; sym ( ) ; alias ( ) ;
+    r ( stb_t ) ; N ( 110133681729622249 ) ; sym ( ) ; alias ( ) ;
+    r ( noop ) ; N ( 83 ) ; sym ( ) ; alias ( ) ;
+    r ( l ) ; N ( 110139179287763321 ) ; sym ( ) ; alias ( ) ;
+o
 
-o run ( ) {
+n run ( ) {
     N ( 4194304 ) ; alloc ( ) ; syms ( ) ; st ( ) ;
     N ( 65536 ) ; alloc ( ) ; sv ( ) ; st ( ) ;
     builtins ( ) ;
@@ -195,7 +196,7 @@ o run ( ) {
     ld ( ) ; slurp ( ) ; tp ( ) ; st ( ) ; next ( ) ; top ( ) ;
     N ( 14677543176124493650 ) ; sym ( ) ; N ( 16 ) ; add ( ) ; exec ( ) ;
     N ( 0 ) ; swap ( ) ; N ( 0 ) ; N ( 0 ) ; sys ( ) ;
-}
+o
 
 #ifdef SEED0
 run ( ) ;
