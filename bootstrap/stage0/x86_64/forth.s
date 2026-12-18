@@ -23,7 +23,7 @@ Lforth:
     lea     rdx, [r13 + 72]     # [V+64] = V+72, [V+72] = Linterp
     mov     [r13 + 64], rdx
     lea     r12, [rip + Ldocol]
-    lea     rax, [rip + Linterp]
+    lea     rax, [r12 + Linterp - Ldocol]
     mov     [rdx], rax
     lea     rsi, [rip + Soffsets]
     lea     rdi, [r15 + 'a' * 32]
@@ -37,9 +37,9 @@ Linit:
     add     rcx, rax
     mov     [rdi], rcx          # [rdi+0] = code
     mov     [rdi + 8], r13      # [rdi+8] = body (V, for vars)
-    cmp     dl, 'r'
+    cmp     dl, 'q'
     setge   al
-    mov     [rdi + 24], rax     # [rdi+24] = flag (1 for r s t u)
+    mov     [rdi + 24], al      # [rdi+24] = flag (1 for q r s t)
     inc     edx
     add     rdi, 32
     jmp     Linit
@@ -126,10 +126,7 @@ P0branch:                       # c
     test    rbx, rbx
     cmovz   rsi, rax
     jmp     Pdrop
-Pbranch:                        # d
-    mov     rsi, [rsi]
-    jmp     Lnext
-Plit:                           # e: lit / XT ( NAME )
+Plit:                           # d: lit / XT ( NAME )
     sub     r14, 8
     mov     [r14], rbx
     lodsq
@@ -187,23 +184,22 @@ Pexec:                          # p: exec
     mov     rbx, [r14]
     add     r14, 8
     jmp     qword ptr [rax]
-Pvoid:                          # q: void NAME ( ) {
+Pvoid:                          # p: void NAME ( ) {
     call    Lword
     mov     [rax], r12
     mov     rcx, [r13]
     mov     [rax + 8], rcx
     mov     byte ptr [r13 + 8], 1
     jmp     Lnext
-Pend:                           # r: end function (immediate)
-    lea     rax, [r15 + 'o' * 32]
+Pend:                           # q: end function (immediate)
+    lea     rax, [r15 + 'n' * 32]
     and     qword ptr [r13 + 8], 0
     jmp     Lcompile
-Pfwd:                           # s: FWD ( NAME ) (immediate)
-    call    Lword               # skip '('
+Pfwd:                           # r: void NAME ( ) ; (immediate forward decl)
     call    Lword               # NAME
     mov     [rax], r12          # mark defined (Ldocol)
     jmp     Lnext
-Pif:                            # t: IF (immediate)
+Pif:                            # s: IF (immediate)
     lea     rax, [r15 + 'c' * 32]
     call    Lemit
     sub     r14, 8
@@ -211,13 +207,13 @@ Pif:                            # t: IF (immediate)
     mov     rbx, [r13]
     xor     eax, eax
     jmp     Lcompile
-Pthen:                          # u: THEN (immediate)
+Pthen:                          # t: THEN (immediate)
     mov     rax, [r13]
     mov     [rbx], rax
     jmp     Pdrop
 
 Soffsets:
-    .byte   Pconst-Ldocol, Pdrop-Pconst, P0branch-Pdrop, Pbranch-P0branch, Plit-Pbranch # a b c d e
-    .byte   Pfetch-Plit, Pstore-Pfetch, Padd-Pstore, Pand-Padd, Pmul-Pand               # f g h i j
-    .byte   Plt-Pmul, Ptor-Plt, Pfromr-Ptor, Psys-Pfromr, Pexit-Psys                    # k l m n o
-    .byte   Pexec-Pexit, Pvoid-Pexec, Pend-Pvoid, Pfwd-Pend, Pif-Pfwd, Pthen-Pif, 0     # p q r s t u end
+    .byte   Pconst-Ldocol, Pdrop-Pconst, P0branch-Pdrop, Plit-P0branch, Pfetch-Plit     # a b c d e
+    .byte   Pstore-Pfetch, Padd-Pstore, Pand-Padd, Pmul-Pand, Plt-Pmul                  # f g h i j
+    .byte   Ptor-Plt, Pfromr-Ptor, Psys-Pfromr, Pexit-Psys, Pexec-Pexit                 # k l m n o
+    .byte   Pvoid-Pexec, Pend-Pvoid, Pfwd-Pend, Pif-Pfwd, Pthen-Pif, 0                  # p q r s t end

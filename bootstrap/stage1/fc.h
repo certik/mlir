@@ -19,16 +19,16 @@ static long pop(void) { return *fc_sp--; }
 
 static void a(void) { LIT((unsigned long)fc_V); }
 static void b(void) { fc_sp--; }
-static void f(void) { *fc_sp = *(long *)(*fc_sp); }
-static void g(void) { long a_ = pop(), v_ = pop(); *(long *)a_ = v_; }
-static void h(void) { long b_ = pop(); *fc_sp += b_; }
-static void i(void) { long b_ = pop(); *fc_sp &= b_; }
-static void j(void) { long b_ = pop(); *fc_sp *= b_; }
-static void k(void) { long b_ = pop(); *fc_sp = (*fc_sp < b_) ? 1 : 0; }
-static void l(void) { *++fc_rp = pop(); }
-static void m(void) { LIT((unsigned long)*fc_rp--); }
+static void e(void) { *fc_sp = *(long *)(*fc_sp); }
+static void f(void) { long a_ = pop(), v_ = pop(); *(long *)a_ = v_; }
+static void g(void) { long b_ = pop(); *fc_sp += b_; }
+static void h(void) { long b_ = pop(); *fc_sp &= b_; }
+static void i(void) { long b_ = pop(); *fc_sp *= b_; }
+static void j(void) { long b_ = pop(); *fc_sp = (*fc_sp < b_) ? 1 : 0; }
+static void k(void) { *++fc_rp = pop(); }
+static void l(void) { LIT((unsigned long)*fc_rp--); }
 
-static void n(void) {
+static void m(void) {
     long c_ = pop(), b_ = pop(), a_ = pop(), n_ = pop(), r_ = 0;
     if (n_ == 0) _exit((int)a_);
     else if (n_ == 1) r_ = read((int)a_, (void *)b_, (size_t)c_);
@@ -40,14 +40,13 @@ static void n(void) {
     LIT((unsigned long)r_);
 }
 
-enum { FC_CALL = 0, FC_DOCOL = 1, FC_RET = 2, FC_LIT = 3, FC_JZ = 4, FC_JMP = 5 };
+enum { FC_CALL = 0, FC_DOCOL = 1, FC_RET = 2, FC_LIT = 3, FC_JZ = 4 };
 static long _xt_docol[2] = { FC_DOCOL, 0 };
-static long _xt_o[2]     = { FC_RET, 0 };
-static long _xt_e[2]     = { FC_LIT, 0 };
+static long _xt_n[2]     = { FC_RET, 0 };
+static long _xt_d[2]     = { FC_LIT, 0 };
 static long _xt_c[2]     = { FC_JZ, 0 };
-static long _xt_d[2]     = { FC_JMP, 0 };
 
-static void p(void) {
+static void o(void) {
     long *xt = (long *)pop();
     long *base_rp = fc_rp;
     long *ip = 0;
@@ -61,25 +60,24 @@ static void p(void) {
         else if (op == FC_RET) { if (fc_rp == base_rp) return; ip = (long *)(*fc_rp--); }
         else if (op == FC_LIT) { LIT((unsigned long)*ip++); }
         else if (op == FC_JZ) { long tg = *ip++; if (!pop()) ip = (long *)tg; }
-        else if (op == FC_JMP) { ip = (long *)(*ip); }
     }
 }
 
 #define dup fc_dup_w
-#define q void
-#define r }
-#define s(name) void name(void)
-#define e(name) LIT((unsigned long)_xt_##name)
-#define t if (pop()) {
-#define u }
-#define o() return
+#define p void
+#define q }
+#define r void
+#define d(name) LIT((unsigned long)_xt_##name)
+#define s if (pop()) {
+#define t }
+#define n() return
 #define MAIN(fn) int main(int argc, char **argv) { \
     (void)argc; fc_V[0] = (long)&fc_V[20]; LIT((unsigned long)argv); fn(); return 0; }
 
 #define XT_PRIM(name) static long _xt_##name[2] = { FC_CALL, (long)name };
 void ldb(void); void div_(void); void sub(void); void or_(void); void eq(void);
 void st_t(void); void stb_t(void); void noop(void);
-XT_PRIM(b) XT_PRIM(f) XT_PRIM(g) XT_PRIM(h) XT_PRIM(i)
-XT_PRIM(j) XT_PRIM(k) XT_PRIM(l) XT_PRIM(m) XT_PRIM(n)
+XT_PRIM(b) XT_PRIM(e) XT_PRIM(f) XT_PRIM(g) XT_PRIM(h)
+XT_PRIM(i) XT_PRIM(j) XT_PRIM(k) XT_PRIM(l) XT_PRIM(m)
 XT_PRIM(ldb) XT_PRIM(div_) XT_PRIM(sub) XT_PRIM(or_) XT_PRIM(eq)
 XT_PRIM(st_t) XT_PRIM(stb_t) XT_PRIM(noop)

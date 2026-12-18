@@ -31,8 +31,8 @@ Linit:
     ldrb    w5, [x22], #1
     cbz     w5, Linterp
     add     x4, x27, x5, lsl #2
-    cmp     x6, #'r'
-    cset    x7, ge              // flag = 1 for r s t u
+    cmp     x6, #'q'
+    csel    x7, x14, xzr, ge    // flag = 10 for q r s t
     stp     x4, x23, [x1]
     str     x7, [x1, #24]
     add     x6, x6, #1
@@ -113,10 +113,7 @@ P0branch:                       // c
     cmp     x0, #0
     csel    x19, x9, x19, eq
     b       Pdrop
-Pbranch:                        // d
-    ldr     x19, [x19]
-    b       Lnext
-Plit:                           // e: lit / XT ( NAME )
+Plit:                           // d: lit / XT ( NAME )
     str     x0, [x20, #-8]!
     ldr     x0, [x19], #8
     b       Lnext
@@ -166,36 +163,34 @@ Pexec:                          // p
     ldr     x0, [x20], #8
     ldr     x9, [x8]
     br      x9
-Pvoid:                          // q: void NAME ( ) {
+Pvoid:                          // p: void NAME ( ) {
     bl      Lword
     ldr     x2, [x23]
     stp     x27, x2, [x8]
-    mov     x2, #1
-    str     x2, [x23, #8]
+    str     x14, [x23, #8]
     b       Lnext
-Pend:                           // r: end function (immediate)
-    add     x8, x24, #('o' * 32)
+Pend:                           // q: end function (immediate)
+    add     x8, x24, #('n' * 32)
     str     xzr, [x23, #8]
     b       Lcompile
-Pfwd:                           // s: FWD ( NAME ) (immediate)
-    bl      Lword               // skip '('
+Pfwd:                           // r: void NAME ( ) ; (immediate forward decl)
     bl      Lword               // NAME
     str     x27, [x8]           // mark defined (Ldocol)
     b       Lnext
-Pif:                            // t: IF (immediate)
+Pif:                            // s: IF (immediate)
     add     x8, x24, #('c' * 32)
     bl      Lemit
     str     x0, [x20, #-8]!
     ldr     x0, [x23]
     mov     x8, #0
     b       Lcompile
-Pthen:                          // u: THEN (immediate)
+Pthen:                          // t: THEN (immediate)
     ldr     x2, [x23]
     str     x2, [x0]
     b       Pdrop
 
 Soffsets:
-    .byte   (Pconst-Ldocol)/4, (Pdrop-Ldocol)/4, (P0branch-Ldocol)/4, (Pbranch-Ldocol)/4, (Plit-Ldocol)/4
-    .byte   (Pfetch-Ldocol)/4, (Pstore-Ldocol)/4, (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4
-    .byte   (Plt-Ldocol)/4, (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4
-    .byte   (Pexec-Ldocol)/4, (Pvoid-Ldocol)/4, (Pend-Ldocol)/4, (Pfwd-Ldocol)/4, (Pif-Ldocol)/4, (Pthen-Ldocol)/4, 0
+    .byte   (Pconst-Ldocol)/4, (Pdrop-Ldocol)/4, (P0branch-Ldocol)/4, (Plit-Ldocol)/4, (Pfetch-Ldocol)/4
+    .byte   (Pstore-Ldocol)/4, (Padd-Ldocol)/4, (Pand-Ldocol)/4, (Pmul-Ldocol)/4, (Plt-Ldocol)/4
+    .byte   (Ptor-Ldocol)/4, (Pfromr-Ldocol)/4, (Psys-Ldocol)/4, (Pexit-Ldocol)/4, (Pexec-Ldocol)/4
+    .byte   (Pvoid-Ldocol)/4, (Pend-Ldocol)/4, (Pfwd-Ldocol)/4, (Pif-Ldocol)/4, (Pthen-Ldocol)/4, 0
