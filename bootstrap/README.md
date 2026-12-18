@@ -89,6 +89,43 @@ directory. Each step is a small increase in what the language can express:
   `examples/tinyc/selfhost_tinyc_macho_llvm.sh` to produce an ordinary signed
   Mach-O tinyc.
 
+## What is compiled and what is interpreted
+
+Every program in the chain is a flat aarch64 image that seed0 loads and
+runs, except two: `cc_s.c` and `vm2arm.c` are never turned into machine
+code. tint, the only interpreter in the chain, runs them from their source
+each time they are used. Nothing interprets VM text: vm2arm translates it
+into machine code, and hex1 assembles the result.
+
+```
+hex1:                tint.hex1 → tint       (native; interprets T)
+tint runs cc_s.c:    cc0.c     → cc0.vm     (L0 source → VM text)
+tint runs vm2arm.c:  cc0.vm    → cc0.hex1   (VM text → aarch64 instructions as hex text)
+hex1:                cc0.hex1  → cc0        (native C0 compiler)
+cc0:                 cc1_*.c   → cc1.vm
+tint runs vm2arm.c:  cc1.vm    → cc1a.hex1
+hex1:                cc1a.hex1 → cc1a       (native cc1; each VM operation expanded)
+cc1a:                cc1_*.c   → cc1        (cc1 rebuilt with its own aarch64 backend)
+cc1:                 cc1_*.c   → cc1b       check: cc1b == cc1
+cc1:                 tinyc     → tinyc0 → tinyc1 → tinyc2
+```
+
+| program | how it is built | what it does |
+|---|---|---|
+| hex0, hex1 | hand-written hex (`xxd`, then hex0) | assemble hex text into images |
+| tint | hex1 assembles `tint.hex1` | **interprets** T |
+| cc_s | none: T source, **interpreted** by tint | compiles L0 to VM text |
+| vm2arm | none: T source, **interpreted** by tint | translates VM text to aarch64 hex1 text |
+| cc0 | cc_s, then vm2arm and hex1 | native; compiles C0 to VM text |
+| cc1a | cc0, then vm2arm and hex1 | native; the full C compiler, which emits aarch64 directly |
+| cc1 | cc1a | native; the same compiler, now compiled by itself |
+| tinyc0, tinyc1, tinyc2 | cc1, tinyc0, tinyc1 | native C compilers |
+
+cc0 is a compiler, but it emits VM text, so its output always goes through
+vm2arm and hex1. cc1a and cc1 are the same compiler built in two ways: by
+cc0 and vm2arm (simple code), and by cc1's own backend. Since both
+generate the same code, cc1 compiling itself gives cc1 again.
+
 ## What you have to trust
 
 You have to trust the macOS kernel, dyld, `/bin/sh`, `sed`, `xxd` and `dd`.
