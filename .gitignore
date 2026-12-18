@@ -67,3 +67,6 @@ examples/tinyc/__pycache__/
 /bench/_work/
 /bench/simple/_work/
 /collatz
+
+# bootstrap/bootstrap.sh output
+/bootstrap/out/
