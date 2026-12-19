@@ -3,10 +3,10 @@
 A small stack machine, in the spirit of Robert Swierczek's
 [c4](https://github.com/rswier/c4). It is the target of the first C
 compilers: `cc_s` and `cc0` compile to VM programs, written as text so that
-they can be read. No VM interpreter is needed: `vm2arm.c` (a T program, see
-`T.md`) translates every operation into a fixed sequence of aarch64
-instructions of an image that seed0 runs. A new architecture needs only
-its own translator.
+they can be read. No VM interpreter is needed: `vm2arm.c` and `vm2x64.c`
+(T programs, see `T.md`) translate every operation into a fixed sequence of
+aarch64 or x86_64 instructions of an image that seed0 runs. A new architecture
+needs only its own translator.
 
 ## The machine
 
@@ -70,8 +70,8 @@ that is, `exit(main(argc, argv))`; label 1 is `main`.
 ## Host functions
 
 The host functions are the only way out of the machine. They are the same
-six functions that seed0 gives to every image (see
-`stage0/macos-arm64/loader.s`), so on a new operating system only seed0's loader
+six functions that seed0 gives to every image (see `stage0/README.md` and
+`stage0/*/loader.s`), so on a new operating system only seed0's loader
 changes. Calls always pass three arguments; unused ones are 0. Errors are
 negative results.
 
@@ -93,8 +93,8 @@ A C program declares them as
     long host_close(long fd);
     char *host_alloc(long n);
 
-`cc_s` and `cc0` compile calls to them into `SYS n`, which vm2arm turns
-into a call through seed0's table; cc1 calls the table directly.
+`cc_s` and `cc0` compile calls to them into `SYS n`, which `vm2arm` / `vm2x64`
+turn into a call through seed0's table; `cc1` calls the table directly.
 `host_libc.c` implements them for an ordinary C compiler.
 
 ## The text format
@@ -113,8 +113,8 @@ white space (any byte up to and including the space character):
 | `"text"`   | data: the bytes of `text` (no escapes; `text` cannot contain `"`) |
 
 Code and data may be mixed: a string literal is placed in the code, behind
-a jump, and a global variable is a `0` word. vm2arm moves all data to
-writable memory of its own, so a label followed by data is a data label,
+a jump, and a global variable is a `0` word. `vm2arm` / `vm2x64` move all data
+to writable memory of their own, so a label followed by data is a data label,
 which must be defined before `IMM @N` uses it. The compilers keep data
 words 8-byte aligned: a string is padded with `'0` bytes.
 
@@ -143,4 +143,5 @@ the code, behind a jump.
 | `cc_s.c` | the seed compiler: L0 (a small C subset, see the file) to VM text. Written in T, run by seed0. |
 | `cc0.c` | C0 (the subset `cc1` is written in, see the file) to VM text. Written in L0. |
 | `vm2arm.c` | VM text to an aarch64 image. Written in T, run by seed0. |
+| `vm2x64.c` | VM text to an x86_64 image. Written in T, run by seed0. |
 | `host_libc.c` | the host functions on top of libc, to build `cc0.c` and cc1 with an ordinary C compiler |

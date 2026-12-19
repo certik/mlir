@@ -4,8 +4,8 @@
 #
 #     sh bootstrap/bootstrap.sh [OUTDIR]        (default: bootstrap/out)
 #
-# Uses only the base system: sh, sed, xxd, dd, cat, cmp, chmod, mkdir, cp
-# (and bash for the existing selfhost script). No compiler, no root, no
+# Uses only the base system: sh, sed, xxd, dd, cat, cmp, chmod, mkdir
+# (and bash, tr, ls, uname for the existing selfhost script). No compiler, no
 # packages. Every stage is built by the previous one and checked; see
 # bootstrap/README.md for what each step proves.
 #
@@ -40,7 +40,7 @@ case "$UNAME_S:$UNAME_M" in
         TINYC_DEFS=""
         SELFHOST_SH=examples/tinyc/selfhost_tinyc_macho_llvm.sh
         REF_BINS="tinyc_stage2_macho_llvm tinyc_stage1_macho_llvm"
-        EXE_FMT="Mach-O"
+        EXE_FMT="a Mach-O"
         ;;
     Linux:x86_64)
         OS_DIR=$B/stage0/linux-x86_64
@@ -50,7 +50,7 @@ case "$UNAME_S:$UNAME_M" in
         TINYC_DEFS="-DTINYC_ENABLE_ELF=1"
         SELFHOST_SH=examples/tinyc/selfhost_tinyc_elf.sh
         REF_BINS="tinyc_stage2_elf tinyc_stage1_elf"
-        EXE_FMT="ELF"
+        EXE_FMT="an ELF"
         ;;
     *)
         printf '[bootstrap] FAILED: unsupported platform %s/%s\n' "$UNAME_S" "$UNAME_M" >&2
@@ -130,7 +130,7 @@ say "tinyc0: compile tinyc + corec with cc1 (flat image, run by seed0)"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$SEED" "$O/tinyc0.bin" > "$O/tinyc0"
 chmod +x "$O/tinyc0"
 
-say "tinyc1: tinyc0 compiles tinyc into a $EXE_FMT executable"
+say "tinyc1: tinyc0 compiles tinyc into $EXE_FMT executable"
 bash "$SELFHOST_SH" "$O/tinyc0" "$O/tinyc1" "$O/stage_tinyc1" > "$O/tinyc1.log" 2>&1 \
     || { tail -20 "$O/tinyc1.log"; fail "tinyc1"; }
 
