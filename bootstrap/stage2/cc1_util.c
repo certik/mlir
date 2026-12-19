@@ -205,10 +205,6 @@ void set4(char *p, long v) {
     p[3] = v >> 24;
 }
 
-long get8(char *p) {
-    return get4(p) | (get4(p + 4) << 32);
-}
-
 void set8(char *p, long v) {
     set4(p, v);
     set4(p + 4, v >> 32);
