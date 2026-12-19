@@ -181,6 +181,7 @@ struct Obj {
     long is_static;
     long is_tentative;
     long is_inline;
+    long is_weak;
     // global variables
     char *init_data;
     struct Reloc *rel;

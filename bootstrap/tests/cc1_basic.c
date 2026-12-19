@@ -61,6 +61,18 @@ static int counter(void) { static int c = 100; return c++; }
 #define VA(fmt, ...) sum(3 __VA_OPT__(,) __VA_ARGS__)
 #define GEN(x) _Generic((x), int: 1, long: 2, double: 3, char *: 4, default: 0)
 
+long g_u1 = 0u - 1;
+long g_u2 = 65536u * 65536u;
+unsigned long g_u3 = -1u;
+long g_u4 = 0xffffffffu + 1u;
+_Bool g_b1 = 2;
+_Bool g_b2 = 256;
+int g_f2i = 3.7;
+struct BigS { char pad[4200]; int tail; };
+int take_big(struct BigS s) { return s.tail; }
+__attribute__((weak)) int weak_overridden(void) { return 1; }
+int weak_overridden(void) { return 2; }
+
 int main(void) {
     ASSERT(3, add(1, 2));
     ASSERT(55, fib(10));
@@ -211,6 +223,59 @@ int main(void) {
     ASSERT(8, 010);
     ASSERT(2, sizeof("a"));
     ASSERT(1, "ab" "cd"[3] == 'd');
+    // Issue #560 regression tests
+    ASSERT(4294967295L, g_u1);
+    ASSERT(0, g_u2);
+    ASSERT(4294967295UL, g_u3);
+    ASSERT(0, g_u4);
+    ASSERT(1, g_b1 == 1);
+    ASSERT(1, g_b2 == 1);
+    ASSERT(3, g_f2i);
+    {
+        int sw1 = 0, sw2 = 0;
+        switch ((unsigned)-1) { case -1: sw1 = 1; break; }
+        switch ((int)-1) { case 0xffffffffu: sw2 = 1; break; }
+        ASSERT(1, sw1);
+        ASSERT(1, sw2);
+    }
+    {
+        unsigned xu = 3000000000u;
+        ASSERT(4, sizeof(3000000000u));
+        ASSERT(1705032704u, xu + 3000000000u);
+        ASSERT(1294967295u, ~3000000000u);
+    }
+    {
+        struct BigS bs;
+        bs.tail = 77;
+        ASSERT(77, take_big(bs));
+    }
+    ASSERT(2, weak_overridden());
+    {
+        _Bool b = 1;
+        ASSERT(1, b++);
+        ASSERT(1, b);
+        b = 0;
+        ASSERT(0, b--);
+        ASSERT(1, b);
+    }
+#if -1 > 0u
+    ASSERT(1, 1);
+#else
+    ASSERT(1, 0);
+#endif
+#if 0 && (1 / 0)
+    ASSERT(1, 0);
+#endif
+#if 1 || (1 / 0)
+    ASSERT(1, 1);
+#else
+    ASSERT(1, 0);
+#endif
+#if (1 ? 7 : (1 / 0)) == 7
+    ASSERT(1, 1);
+#else
+    ASSERT(1, 0);
+#endif
     flush();
     return done();
 }

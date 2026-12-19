@@ -141,9 +141,13 @@ void add_type(struct Node *n) {
         return;
     }
     if (n->kind == ND_ASSIGN) {
+        long ls;
+        long rs;
         if (n->lhs->ty->kind == TY_ARRAY) error_at_tok(n->lhs->tok, "not an lvalue");
-        if (n->lhs->ty->kind != TY_STRUCT && n->lhs->ty->kind != TY_UNION)
-            n->rhs = new_cast(n->rhs, n->lhs->ty);
+        ls = n->lhs->ty->kind == TY_STRUCT || n->lhs->ty->kind == TY_UNION;
+        rs = n->rhs->ty->kind == TY_STRUCT || n->rhs->ty->kind == TY_UNION;
+        if (ls != rs) error_at_tok(n->tok, "incompatible types in assignment");
+        if (!ls) n->rhs = new_cast(n->rhs, n->lhs->ty);
         n->ty = n->lhs->ty;
         return;
     }

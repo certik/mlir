@@ -96,12 +96,17 @@ void mov_imm(long r, long v) {
     }
 }
 
-// rd = rn + imm (imm may be negative or large); rn may be sp (31) only for small imm
+// rd = rn + imm (imm may be negative or large); rd and rn may be sp (31)
 void add_imm(long rd, long rn, long imm) {
     if (imm >= 0 && imm < 4096) { e32(0x91000000 | (imm << 10) | (rn << 5) | rd); return; }
     if (imm < 0 && imm > -4096) { e32(0xd1000000 | ((-imm) << 10) | (rn << 5) | rd); return; }
-    mov_imm(16, imm);
-    e32(0x8b000000 | (16 << 16) | (rn << 5) | rd);
+    if (imm >= 0) {
+        mov_imm(16, imm);
+        e32(0x8b206000 | (16 << 16) | (rn << 5) | rd);     // add rd, rn, x16, uxtx
+    } else {
+        mov_imm(16, -imm);
+        e32(0xcb206000 | (16 << 16) | (rn << 5) | rd);     // sub rd, rn, x16, uxtx
+    }
 }
 
 void pop(long r) { e32(0xf84107e0 | r); }          // ldr xr, [sp], #16

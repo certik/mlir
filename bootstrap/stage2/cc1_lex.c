@@ -201,8 +201,7 @@ struct Token *tokenize(struct File *f) {
                 else break;
             }
             t = new_token(TK_PPNUM, q, p - q);
-        } else if (c == '"' || ((c == 'u' || c == 'U' || c == 'L') && p[1] == '"') ||
-                   (c == 'u' && p[1] == '8' && p[2] == '"')) {
+        } else if (c == '"' || (c == 'u' && p[1] == '8' && p[2] == '"')) {
             while (*p != '"') p++;
             p++;
             // decode into a buffer
@@ -221,6 +220,8 @@ struct Token *tokenize(struct File *f) {
             t->strlen = n + 1;
             p++;
             t->len = p - q;
+        } else if ((c == 'u' || c == 'U' || c == 'L') && p[1] == '"') {
+            fatal("wide and UTF-16/32 string literals are not supported");
         } else if (c == '\'' || ((c == 'u' || c == 'U' || c == 'L') && p[1] == '\'')) {
             while (*p != '\'') p++;
             p++;
@@ -351,12 +352,17 @@ void convert_ppnum(struct Token *t) {
     t->val = v;
     // the type, as in C11 6.4.4.1
     if (base == 10) {
-        if (l || v < 0 || v > 2147483647) {
-            if (v < 0) t->ty = ty_ulong;
-            else if (u) t->ty = ty_ulong;
+        if (l) {
+            if (v < 0 || u) t->ty = ty_ulong;
             else t->ty = ty_long;
-        } else if (u) t->ty = ty_uint;
-        else t->ty = ty_int;
+        } else if (u) {
+            if (v < 0 || v > 4294967295) t->ty = ty_ulong;
+            else t->ty = ty_uint;
+        } else {
+            if (v < 0) t->ty = ty_ulong;
+            else if (v > 2147483647) t->ty = ty_long;
+            else t->ty = ty_int;
+        }
     } else {
         if (l || v < 0 || v > 4294967295) {
             if (v < 0 || u) t->ty = ty_ulong; else t->ty = ty_long;
