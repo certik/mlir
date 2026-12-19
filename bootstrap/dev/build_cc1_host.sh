@@ -2,7 +2,15 @@
 # Development aid: build cc1 with the host C compiler (clang).
 set -e
 D=$(cd "$(dirname "$0")/.." && pwd)
-OUT=${1:-cc1_host}
+if [ $# -ge 1 ]; then
+    case "$1" in
+        /*) OUT=$1 ;;
+        *)  OUT="$PWD/$1" ;;
+    esac
+else
+    OUT="$D/out/cc1_host"
+fi
+mkdir -p "$(dirname "$OUT")"
 CC=${CC:-clang}
 if [ -z "${ARCH:-}" ]; then
     case "$(uname -m)" in
