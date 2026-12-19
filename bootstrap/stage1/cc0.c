@@ -88,6 +88,7 @@ long *ptypes;
 
 long nlabel;
 long frame;         // bytes of locals of the current function
+long ret_type;      // return type of the current function
 long brk_label;
 long cont_label;
 long ety;           // the type of the expression just compiled
@@ -774,6 +775,7 @@ void postincdec(long o) {
     opn("IMM", step);
     if (o == T_INC) op("SUB");
     else op("ADD");
+    if (t == TY_CHAR) op("PSH IMM 56 SHL PSH IMM 56 SHR");
     ety = t;
     lv = 0;
 }
@@ -1183,6 +1185,7 @@ void stmt() {
         if (tk != ';') {
             expr();
             rvalue();
+            if (ret_type == TY_CHAR) op("PSH IMM 56 SHL PSH IMM 56 SHR");
         }
         expect(';', "; expected");
         op("LEV");
@@ -1289,6 +1292,7 @@ void function(long *id, long t) {
     if (tk != '{') error("{ expected");
     if (id[I_KIND] == K_HOST || id[I_DEF]) error("function defined twice");
     id[I_DEF] = 1;
+    ret_type = id[I_TYPE];
     frame = 0;
     i = 0;
     while (i < n) {

@@ -23,6 +23,7 @@ void out(long v) {
 }
 void nl() { buf[blen++] = '\n'; host_write(1, buf, blen); blen = 0; }
 long fib(long n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+char retc(long x) { return x; }
 long many(long a, long b, long c, long d, long e, long f, long g2, long h, long i) {
     return a - b * c + d / e - f % g2 + (h << 3) - (i >> 1);
 }
@@ -60,5 +61,6 @@ int main(int argc, char **argv) {
     { long i; i = 99; out(i); } out(i); nl();
     { struct Pt lpt; long arr[4]; char cs[3]; lpt.x = 5; lpt.name[1] = 'q'; arr[0] = 1; arr[3] = lpt.x + lpt.name[1];
       cs[2] = 'z'; out(arr[3] + arr[0]); out(cs[2]); out((char)(256 + 65)); out(i > 3 ? i < 9 ? 1 : 2 : 3); } nl();
+    cv = 127; out(cv++); out(cv); cv = -128; out(cv--); out(cv); out(retc(300)); out(retc(200)); nl();
     return 3;
 }
