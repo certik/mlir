@@ -12,8 +12,8 @@
 #   stage0/<os-cpu>/loader.hex + stage0/<cpu>/kernel.hex
 #                           --sed|xxd|dd->  seed0  (runs native images or stage1/t_cc.c)
 #   stage1/t_cc.c           (compiles and runs a T program on seed0; also valid C11 via fc.h)
-#   stage1/cc0.c            (C0 -> VM text, a T program)                check: tests/c0_features.c
-#   stage2/cc1_*.c          --cc0------>  cc1.vm  --vm2*--->  cc1a
+#   stage1/cc0_<arch>.c + stage1/cc0.c  (C0 -> native image, a T program)  check: tests/c0_features.c
+#   stage2/cc1_*.c          --cc0------>  cc1a    (native)
 #   stage2/cc1_*.c          --cc1a----->  cc1     (native)              check: tests, cc1 fixpoint
 #   tinyc sources           --cc1------>  tinyc0  (flat image)
 #   tinyc sources           --tinyc0--->  tinyc1  (Mach-O / ELF)
@@ -33,7 +33,7 @@ case "$UNAME_S:$UNAME_M" in
     Darwin:arm64)
         OS_DIR=$B/stage0/macos-arm64
         CPU_DIR=$B/stage0/arm64
-        VM2=$B/stage1/vm2arm.c
+        CC0_ARCH=$B/stage1/cc0_arm64.c
         CC1_ARCH=arm64
         TINYC_DEFS=""
         SELFHOST_SH=examples/tinyc/selfhost_tinyc_macho_llvm.sh
@@ -43,7 +43,7 @@ case "$UNAME_S:$UNAME_M" in
     Linux:x86_64)
         OS_DIR=$B/stage0/linux-x86_64
         CPU_DIR=$B/stage0/x86_64
-        VM2=$B/stage1/vm2x64.c
+        CC0_ARCH=$B/stage1/cc0_x64.c
         CC1_ARCH=x64
         TINYC_DEFS="-DTINYC_ENABLE_ELF=1"
         SELFHOST_SH=examples/tinyc/selfhost_tinyc_elf.sh
@@ -81,13 +81,11 @@ SEED="$O/seed0"
 
 # Run a T program: seed0 runs stage1/t_cc.c, which compiles and runs it.
 T() { "$SEED" "$B/stage1/t_cc.c" "$@"; }
-# VM program -> native image: vm2arm / vm2x64 (a T program)
-v2n() { T "$VM2" < "$1" > "$2"; }
 
 # ---------------------------------------------------------------- stage 1
-say "cc0: test stage1/cc0.c + $(basename "$VM2") on tests/c0_features.c (T programs, run by seed0 + t_cc.c)"
-T "$B/stage1/cc0.c" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
-v2n "$O/c0_features.vm" "$O/c0_features"
+cat "$B/stage1/cc0.c" "$CC0_ARCH" > "$O/cc0_all.c"
+say "cc0: test stage1/cc0.c ($(basename "$CC0_ARCH")) on tests/c0_features.c"
+T "$O/cc0_all.c" < "$B/tests/c0_features.c" > "$O/c0_features"
 set +e
 "$SEED" "$O/c0_features" > "$O/c0_features.out"
 rc=$?
@@ -99,9 +97,8 @@ cmp "$O/c0_features.out" "$B/tests/c0_features.expected" || fail "tests/c0_featu
 CC1_SRC="defs proto util lex pp type parse gen $CC1_ARCH main"
 : > "$O/cc1_all.c"
 for f in $CC1_SRC; do cat "$B/stage2/cc1_$f.c" >> "$O/cc1_all.c"; done
-say "cc1: compile stage2/cc1_*.c with cc0, translate with $(basename "$VM2") (cc1a)"
-T "$B/stage1/cc0.c" < "$O/cc1_all.c" > "$O/cc1.vm"
-v2n "$O/cc1.vm" "$O/cc1a"
+say "cc1: compile stage2/cc1_*.c directly to native image with cc0 (cc1a)"
+T "$O/cc0_all.c" < "$O/cc1_all.c" > "$O/cc1a"
 
 say "cc1: cc1a compiles cc1 to native code"
 "$SEED" "$O/cc1a" -o "$O/cc1" "$O/cc1_all.c"

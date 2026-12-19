@@ -1,7 +1,7 @@
 // corec platform layer for the bootstrap, on top of the host functions.
 //
 // The tinyc that cc1 builds (tinyc0) is a flat image run by seed0, which
-// gives it only the six host functions (see stage1/VM.md and stage0/*/loader.s):
+// gives it only the six host functions (see stage0/README.md and stage0/*/loader.s):
 // exit, read, write, open (read, or write+create+truncate), close and alloc.
 // cc1 compiles calls to host_* into calls through the table. This file is
 // the same on every operating system:

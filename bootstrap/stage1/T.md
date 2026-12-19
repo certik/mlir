@@ -3,8 +3,8 @@
 T is the smallest subset of C that is still comfortable enough to write a
 compiler in. `seed0` runs a T program via `stage1/t_cc.c` (`seed0 stage1/t_cc.c
 PROGRAM.c`), which compiles T to threaded code and executes it. The T programs
-of the bootstrap are `cc0.c` (the C0 compiler) and `vm2x64.c` / `vm2arm.c`
-(VM text to x86_64 / aarch64 machine code).
+of the bootstrap are `cc0.c` (the C0 compiler) and `cc0_x64.c` / `cc0_arm64.c`
+(its direct x86_64 / aarch64 code generators).
 
 A T program is also a C program: with `#include "t.h"` at the top it
 compiles with clang, gcc or tinyc (use `-fwrapv`), and must behave the same.
@@ -54,7 +54,7 @@ for `a >= b`, `a & b` or nested `if`s for `&&`, `*` and `/` for shifts.
 | `ld(a)`, `st(a, v)` | load / store the 8-byte word at address `a` |
 | `ldb(a)`, `stb(a, v)` | load (0 to 255) / store the byte at address `a` |
 | `S("text")` | the string as a number (C needs this where a string is passed as a `long`) |
-| `sys(n, a, b, c)` | host function `n` (see `VM.md`): 0 exit, 1 read, 2 write, 3 open, 4 close, 5 alloc |
+| `sys(n, a, b, c)` | host function `n` (see `stage0/README.md`): 0 exit, 1 read, 2 write, 3 open, 4 close, 5 alloc |
 
 `st` and `stb` give no result. `t.h` defines all of them for a C compiler,
 with `main` setting `argv` and calling `start`.

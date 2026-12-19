@@ -55,11 +55,10 @@ enum {
     KW_NONE, KW_VOID, KW_BOOL, KW_CHAR, KW_SHORT, KW_INT, KW_LONG, KW_FLOAT,
     KW_DOUBLE, KW_SIGNED, KW_UNSIGNED, KW_STRUCT, KW_UNION, KW_ENUM,
     KW_TYPEDEF, KW_STATIC, KW_EXTERN, KW_INLINE, KW_CONST, KW_VOLATILE,
-    KW_RESTRICT, KW_REGISTER, KW_AUTO, KW_NORETURN, KW_ALIGNAS, KW_ALIGNOF,
+    KW_RESTRICT, KW_REGISTER, KW_AUTO, KW_ALIGNOF,
     KW_SIZEOF, KW_IF, KW_ELSE, KW_WHILE, KW_DO, KW_FOR, KW_RETURN, KW_BREAK,
     KW_CONTINUE, KW_SWITCH, KW_CASE, KW_DEFAULT, KW_GOTO, KW_ATTRIBUTE,
-    KW_GENERIC, KW_STATIC_ASSERT, KW_THREAD_LOCAL, KW_EXTENSION, KW_ASM,
-    KW_TYPEOF
+    KW_GENERIC, KW_EXTENSION, KW_ASM
 };
 
 struct File {
@@ -124,7 +123,7 @@ struct Macro {
     struct MacroParam *params;
     struct Name *va_name;  // name of the variadic parameter (__VA_ARGS__) or 0
     struct Token *body;
-    long special;          // 1 __FILE__, 2 __LINE__, 3 __COUNTER__
+    long special;          // 1 __FILE__, 2 __LINE__
     struct Macro *tu_next; // all macros of the translation unit
 };
 
@@ -313,7 +312,6 @@ struct Fixup {
 enum { FX_BL, FX_ADRP_ADD_CODE, FX_DATA_ADDR };
 
 enum { BI_SQRT, BI_SQRTF, BI_CTZLL, BI_UNREACHABLE,
-       BI_FABS, BI_CLZLL, BI_POPCOUNTLL, BI_TRAP,
        BI_HOST = 100 };            // host function n is BI_HOST + n
 
 // IR binary operators (see cc1_gen.c); the floating point ones come last.

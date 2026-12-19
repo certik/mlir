@@ -335,23 +335,10 @@ void ir_host(long n) {
 }
 
 void ir_builtin(long id) {
-    if (id == BI_TRAP) { e32(0xd4200020); return; }                          // brk #1
+    if (id == BI_UNREACHABLE) { e32(0xd4200020); return; }                   // brk #1
     if (id == BI_SQRT) { e32(0x9e670000); e32(0x1e61c000); e32(0x9e660000); return; }
     if (id == BI_SQRTF) { e32(0x1e270000); e32(0x1e21c000); e32(0x1e260000); return; }
-    if (id == BI_FABS) { e32(0x9e670000); e32(0x1e60c000); e32(0x9e660000); return; }
     if (id == BI_CTZLL) { e32(0xdac00000); e32(0xdac01000); return; }        // rbit, clz
-    if (id == BI_CLZLL) { e32(0xdac01000); return; }
-    if (id == BI_POPCOUNTLL) {
-        // x1 = 0; while (x0) { x1 += x0 & 1; x0 >>= 1 }
-        e32(0xd2800001);           // mov x1, #0
-        e32(0xb40000a0);           // cbz x0, +20
-        e32(0x92400002);           // and x2, x0, #1
-        e32(0x8b020021);           // add x1, x1, x2
-        e32(0xd341fc00);           // lsr x0, x0, #1
-        e32(0x17fffffc);           // b -16
-        mov_reg(0, 1);
-        return;
-    }
     fatal("unsupported builtin");
 }
 

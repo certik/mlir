@@ -1,7 +1,7 @@
 #!/bin/sh
 # Development aid (needs clang): diverse double compiling of every C stage.
 #
-# t_cc.c, cc0.c, vm2*.c, and cc1_*.c are all valid C11 (with stage1/fc.h,
+# t_cc.c, cc0_<arch>.c + cc0.c, and cc1_*.c are all valid C11 (with stage1/fc.h,
 # stage1/t.h, or stage1/host_libc.c), so clang can compile every stage directly.
 # Each clang-built program must produce byte-identical output to its bootstrapped
 # twin in out/. Run bootstrap.sh first.
@@ -20,13 +20,13 @@ case "$UNAME_S:$UNAME_M" in
     Darwin:arm64)
         OS_DIR=$B/stage0/macos-arm64
         CPU_DIR=$B/stage0/arm64
-        VM2_NAME=vm2arm
+        CC0_ARCH=cc0_arm64.c
         TINYC_DEFS=""
         ;;
     Linux:x86_64)
         OS_DIR=$B/stage0/linux-x86_64
         CPU_DIR=$B/stage0/x86_64
-        VM2_NAME=vm2x64
+        CC0_ARCH=cc0_x64.c
         TINYC_DEFS="-DTINYC_ENABLE_ELF=1"
         ;;
     *)
@@ -37,15 +37,11 @@ esac
 
 CFLAGS="-std=c11 -w -O1 -fwrapv"
 "$CC" $CFLAGS -o "$C/t_cc" "$S/t_cc.c"
-"$CC" $CFLAGS -o "$C/cc0" "$S/cc0.c"
-"$CC" $CFLAGS -o "$C/$VM2_NAME" "$S/$VM2_NAME.c"
-"$C/t_cc" "$S/cc0.c" < "$O/cc1_all.c" | cmp - "$O/cc1.vm"
-"$C/t_cc" "$S/$VM2_NAME.c" < "$O/cc1.vm" | cmp - "$O/cc1a"
-echo "clang-built t_cc produces the same cc1.vm and cc1a as seed0 + t_cc.c: ok"
-"$C/cc0" < "$O/cc1_all.c" | cmp - "$O/cc1.vm"
-echo "clang-built cc0 produces the same cc1.vm: ok"
-"$C/$VM2_NAME" < "$O/cc1.vm" | cmp - "$O/cc1a"
-echo "clang-built $VM2_NAME produces the same cc1a: ok"
+"$CC" $CFLAGS -I "$S" -o "$C/cc0" "$O/cc0_all.c"
+"$C/t_cc" "$O/cc0_all.c" < "$O/cc1_all.c" | cmp - "$O/cc1a"
+echo "clang-built t_cc produces the same cc1a as seed0 + t_cc.c: ok"
+"$C/cc0" < "$O/cc1_all.c" | cmp - "$O/cc1a"
+echo "clang-built cc0 ($CC0_ARCH) produces the same cc1a: ok"
 CC="$CC" "$B/dev/build_cc1_host.sh" "$C/cc1_host"
 "$C/cc1_host" -o "$C/cc1" "$O/cc1_all.c"
 cmp "$C/cc1" "$O/cc1"

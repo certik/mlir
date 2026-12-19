@@ -310,10 +310,10 @@ void big_shl(long *b, long k) {
 
 long big_cmp(long *a, long *b) {
     long i;
-    if (a[0] != b[0]) return a[0] < b[0] ? -1 : 1;
+    if (a[0] != b[0]) { if (a[0] < b[0]) return -1; return 1; }
     i = a[0];
     while (i >= 1) {
-        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+        if (a[i] != b[i]) { if (a[i] < b[i]) return -1; return 1; }
         i--;
     }
     return 0;

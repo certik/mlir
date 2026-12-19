@@ -244,8 +244,7 @@ long is_typename(struct Token *t) {
         kw == KW_UNSIGNED || kw == KW_STRUCT || kw == KW_UNION || kw == KW_ENUM ||
         kw == KW_TYPEDEF || kw == KW_STATIC || kw == KW_EXTERN || kw == KW_INLINE ||
         kw == KW_CONST || kw == KW_VOLATILE || kw == KW_RESTRICT || kw == KW_REGISTER ||
-        kw == KW_AUTO || kw == KW_NORETURN || kw == KW_ALIGNAS || kw == KW_THREAD_LOCAL ||
-        kw == KW_ATTRIBUTE || kw == KW_TYPEOF || kw == KW_EXTENSION)
+        kw == KW_AUTO || kw == KW_ATTRIBUTE || kw == KW_EXTENSION)
         return 1;
     if (kw) return 0;
     return find_typedef(t) != 0;
@@ -278,7 +277,7 @@ struct Type *declspec(struct Token **rest, struct Token *t, struct VarAttr *attr
     while (is_typename(t)) {
         kw = t->name->kw;
         if (kw == KW_ATTRIBUTE) { t = skip_attributes(t, attr); continue; }
-        if (kw == KW_TYPEDEF || kw == KW_STATIC || kw == KW_EXTERN || kw == KW_INLINE || kw == KW_THREAD_LOCAL) {
+        if (kw == KW_TYPEDEF || kw == KW_STATIC || kw == KW_EXTERN || kw == KW_INLINE) {
             if (!attr) error_at_tok(t, "storage class specifier is not allowed in this context");
             if (kw == KW_TYPEDEF) attr->is_typedef = 1;
             else if (kw == KW_STATIC) attr->is_static = 1;
@@ -288,30 +287,17 @@ struct Type *declspec(struct Token **rest, struct Token *t, struct VarAttr *attr
             continue;
         }
         if (kw == KW_CONST || kw == KW_VOLATILE || kw == KW_RESTRICT || kw == KW_REGISTER ||
-            kw == KW_AUTO || kw == KW_NORETURN || kw == KW_EXTENSION) {
+            kw == KW_AUTO || kw == KW_EXTENSION) {
             t = t->next;
             continue;
         }
-        if (kw == KW_ALIGNAS) {
-            t = skip(t->next, '(');
-            if (is_typename(t)) attr->align = typename(&t, t)->align;
-            else attr->align = const_expr(&t, t);
-            t = skip(t, ')');
-            continue;
-        }
         ty2 = find_typedef(t);
-        if (kw == KW_STRUCT || kw == KW_UNION || kw == KW_ENUM || kw == KW_TYPEOF || ty2) {
+        if (kw == KW_STRUCT || kw == KW_UNION || kw == KW_ENUM || ty2) {
             if (counter) break;
             if (kw == KW_STRUCT) ty = struct_union_decl(&t, t->next, 0);
             else if (kw == KW_UNION) ty = struct_union_decl(&t, t->next, 1);
             else if (kw == KW_ENUM) ty = enum_specifier(&t, t->next);
-            else if (kw == KW_TYPEOF) {
-                struct Node *e;
-                t = skip(t->next, '(');
-                if (is_typename(t)) ty = typename(&t, t);
-                else { e = expr(&t, t); add_type(e); ty = e->ty; }
-                t = skip(t, ')');
-            } else {
+            else {
                 ty = ty2;
                 t = t->next;
             }
@@ -517,7 +503,6 @@ struct Type *struct_union_decl(struct Token **rest, struct Token *t, long is_uni
     cur = &head;
     idx = 0;
     while (!equal(t, '}')) {
-        if (is_kw(t, KW_STATIC_ASSERT)) { t = skip(skip_to_semicolon(t), ';'); continue; }
         attr.align = 0;
         attr.is_typedef = 0;
         basety = declspec(&t, t, &attr);
@@ -579,11 +564,6 @@ struct Type *struct_union_decl(struct Token **rest, struct Token *t, long is_uni
     ty->size = align_to(off, ty->align);
     ty->is_complete = 1;
     return ty;
-}
-
-struct Token *skip_to_semicolon(struct Token *t) {
-    while (!equal(t, ';')) t = t->next;
-    return t;
 }
 
 struct Member *get_struct_member(struct Type *ty, struct Name *name) {
@@ -1475,7 +1455,6 @@ struct Node *compound_stmt(struct Token **rest, struct Token *t) {
     mark = enter_scope();
     while (!equal(t, '}')) {
         if (t->kind == TK_EOF) error_at_tok(t, "unexpected end of file, '}' expected");
-        if (is_kw(t, KW_STATIC_ASSERT)) { t = skip(skip_to_semicolon(t), ';'); continue; }
         if (is_typename(t) && !equal(t->next, ':')) {
             attr.is_typedef = 0; attr.is_static = 0; attr.is_extern = 0; attr.is_inline = 0; attr.align = 0; attr.is_weak = 0;
             bt = declspec(&t, t, &attr);
@@ -2193,12 +2172,8 @@ struct Node *builtin_primary(struct Token **rest, struct Token *t) {
         }
         if (is_name(t, "__builtin_sqrt")) { n = builtin_call(rest, t, BI_SQRT, 1); n->ty = ty_double; n->args = new_cast(n->args, ty_double); return n; }
         if (is_name(t, "__builtin_sqrtf")) { n = builtin_call(rest, t, BI_SQRTF, 1); n->ty = ty_float; n->args = new_cast(n->args, ty_float); return n; }
-        if (is_name(t, "__builtin_fabs")) { n = builtin_call(rest, t, BI_FABS, 1); n->ty = ty_double; n->args = new_cast(n->args, ty_double); return n; }
         if (is_name(t, "__builtin_ctzll") || is_name(t, "__builtin_ctzl")) { n = builtin_call(rest, t, BI_CTZLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
-        if (is_name(t, "__builtin_clzll") || is_name(t, "__builtin_clzl")) { n = builtin_call(rest, t, BI_CLZLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
-        if (is_name(t, "__builtin_popcountll")) { n = builtin_call(rest, t, BI_POPCOUNTLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
         if (is_name(t, "__builtin_unreachable")) { n = builtin_call(rest, t, BI_UNREACHABLE, 0); n->ty = ty_void; return n; }
-        if (is_name(t, "__builtin_trap")) { n = builtin_call(rest, t, BI_TRAP, 0); n->ty = ty_void; return n; }
         // host_exit(code) .. host_alloc(n): see cc1_defs.c
         {
             char *hn[6];
@@ -2392,7 +2367,6 @@ void parse_tu(struct Token *t) {
     mark = g_nbind;
     while (t->kind != TK_EOF) {
         if (equal(t, ';')) { t = t->next; continue; }
-        if (is_kw(t, KW_STATIC_ASSERT)) { t = skip(skip_to_semicolon(t), ';'); continue; }
         if (is_kw(t, KW_ASM)) { t = skip(skip_attributes(t, 0), ';'); continue; }
         attr.is_typedef = 0; attr.is_static = 0; attr.is_extern = 0; attr.is_inline = 0; attr.align = 0; attr.is_weak = 0;
         bt = declspec(&t, t, &attr);
@@ -2444,8 +2418,6 @@ void parse_init() {
     intern0("__restrict__")->kw = KW_RESTRICT;
     intern0("register")->kw = KW_REGISTER;
     intern0("auto")->kw = KW_AUTO;
-    intern0("_Noreturn")->kw = KW_NORETURN;
-    intern0("_Alignas")->kw = KW_ALIGNAS;
     intern0("_Alignof")->kw = KW_ALIGNOF;
     intern0("__alignof__")->kw = KW_ALIGNOF;
     intern0("sizeof")->kw = KW_SIZEOF;
@@ -2465,16 +2437,9 @@ void parse_init() {
     intern0("__attribute")->kw = KW_ATTRIBUTE;
     intern0("__declspec")->kw = KW_ATTRIBUTE;
     intern0("_Generic")->kw = KW_GENERIC;
-    intern0("_Static_assert")->kw = KW_STATIC_ASSERT;
-    intern0("static_assert")->kw = KW_STATIC_ASSERT;
-    intern0("_Thread_local")->kw = KW_THREAD_LOCAL;
-    intern0("__thread")->kw = KW_THREAD_LOCAL;
     intern0("__extension__")->kw = KW_EXTENSION;
     intern0("asm")->kw = KW_ASM;
     intern0("__asm__")->kw = KW_ASM;
     intern0("__asm")->kw = KW_ASM;
-    intern0("typeof")->kw = KW_TYPEOF;
-    intern0("__typeof__")->kw = KW_TYPEOF;
-    intern0("__typeof")->kw = KW_TYPEOF;
     push_var_scope(intern0("__builtin_va_list"))->type_def = pointer_to(ty_char);
 }

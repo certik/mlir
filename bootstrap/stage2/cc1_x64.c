@@ -467,9 +467,7 @@ void ir_host(long n) {
 }
 
 void ir_builtin(long id) {
-    long l_loop;
-    long l_done;
-    if (id == BI_TRAP) { e2(0x0f, 0x0b); return; } // ud2
+    if (id == BI_UNREACHABLE) { e2(0x0f, 0x0b); return; } // ud2
     if (id == BI_SQRT) {
         e1(0x66); e4(0x48, 0x0f, 0x6e, 0xc0);   // movq xmm0, rax
         e4(0xf2, 0x0f, 0x51, 0xc0);             // sqrtsd xmm0, xmm0
@@ -482,33 +480,7 @@ void ir_builtin(long id) {
         e4(0x66, 0x0f, 0x7e, 0xc0);             // movd eax, xmm0
         return;
     }
-    if (id == BI_FABS) {
-        e2(0x48, 0xb9); e32(0xffffffff); e32(0x7fffffff); // movabs rcx, 0x7fffffffffffffff
-        e3(0x48, 0x21, 0xc8);                   // and rax, rcx
-        return;
-    }
     if (id == BI_CTZLL) { e4(0x48, 0x0f, 0xbc, 0xc0); return; } // bsf rax, rax
-    if (id == BI_CLZLL) {
-        e4(0x48, 0x0f, 0xbd, 0xc0);             // bsr rax, rax
-        e4(0x48, 0x83, 0xf0, 63);               // xor rax, 63
-        return;
-    }
-    if (id == BI_POPCOUNTLL) {
-        l_loop = new_label_id();
-        l_done = new_label_id();
-        e2(0x31, 0xc9);                         // xor ecx, ecx
-        ir_label(l_loop);
-        e3(0x48, 0x85, 0xc0);                   // test rax, rax
-        e2(0x0f, 0x84); emit_rel32_label(l_done);
-        e3(0x48, 0x89, 0xc2);                   // mov rdx, rax
-        e3(0x83, 0xe2, 0x01);                   // and edx, 1
-        e3(0x48, 0x01, 0xd1);                   // add rcx, rdx
-        e3(0x48, 0xd1, 0xe8);                   // shr rax, 1
-        ir_jmp(l_loop);
-        ir_label(l_done);
-        e3(0x48, 0x89, 0xc8);                   // mov rax, rcx
-        return;
-    }
     fatal("unsupported builtin");
 }
 
