@@ -25,7 +25,6 @@ struct Name *pp_has_builtin;
 struct Macro *g_tu_macros;     // macros defined in this translation unit
 char **g_once_files;           // #pragma once files of this translation unit
 long g_nonce;
-long g_counter;
 
 struct CondIncl {
     struct CondIncl *next;
@@ -522,11 +521,8 @@ long expand_macro(struct Token **rest, struct Token *t) {
         while (o->origin) o = o->origin;
         if (m->special == 1) {
             r = new_str_token(o->file->name, t);
-        } else if (m->special == 2) {
-            r = new_num_token(o->line, t);
         } else {
-            r = new_num_token(g_counter, t);
-            g_counter++;
+            r = new_num_token(o->line, t);
         }
         r->next = t->next;
         r->at_bol = t->at_bol;
@@ -1023,7 +1019,6 @@ void pp_reset(char **defs, long ndefs) {
     g_cond = 0;
     add_macro(intern0("__FILE__"), 1, 0)->special = 1;
     add_macro(intern0("__LINE__"), 1, 0)->special = 2;
-    add_macro(intern0("__COUNTER__"), 1, 0)->special = 3;
     define_macro("__TINYC__", "1");
     define_macro("__STDC__", "1");
     define_macro("__STDC_VERSION__", "201112L");
