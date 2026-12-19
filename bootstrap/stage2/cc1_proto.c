@@ -152,7 +152,6 @@ struct Type *abstract_declarator(struct Token **rest, struct Token *t, struct Ty
 struct Type *typename(struct Token **rest, struct Token *t);
 long align_to(long n, long a);
 struct Type *struct_union_decl(struct Token **rest, struct Token *t, long is_union);
-struct Token *skip_to_semicolon(struct Token *t);
 struct Member *get_struct_member(struct Type *ty, struct Name *name);
 struct Node *struct_ref(struct Node *n, struct Token *t);
 struct Type *enum_specifier(struct Token **rest, struct Token *t);
