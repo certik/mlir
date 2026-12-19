@@ -1,7 +1,74 @@
 // cc0.c -- compiles C0 directly to a native image via cc0_x64.c or cc0_arm64.c.
-// Written in T (see T.md); concatenated after cc0_<arch>.c.
-//     seed0 stage1/t_cc.c stage1/cc0.c < PROGRAM.c > PROGRAM.vm
-//
+// Written in T (see T.md); concatenated before cc0_<arch>.c.
+#include "t.h"
+
+// Shared codegen state and helpers (arch backend defines cg_start/cg_op/cg_opn/cg_opl/cg_end).
+void cg_start();
+void cg_op(long k);
+void cg_opn(long k, long v);
+void cg_opl(long k, long l);
+void cg_end();
+
+long cg_code;
+long cg_clen;
+long cg_data;
+long cg_dlen;
+long cg_dlab;
+long cg_lab;
+long cg_fixes;
+long cg_nfix;
+long cg_tmp;
+
+void cg_emit(long b) { stb(cg_code + cg_clen, b); cg_clen = cg_clen + 1; }
+long cg_hex(long c) { if (c < 97) { return c - 48; } return c - 87; }
+void cg_w(long s) {
+    while (ldb(s)) {
+        cg_emit((16 * cg_hex(ldb(s))) + cg_hex(ldb(s + 1)));
+        s = s + 2;
+    }
+}
+void cg_fail(long msg) {
+    long n;
+    n = 0;
+    while (ldb(msg + n)) { n = n + 1; }
+    sys(2, 2, S("cc0: "), 5);
+    sys(2, 2, msg, n);
+    sys(0, 1, 0, 0);
+}
+void cg_quad(long n) {
+    long i;
+    st(cg_tmp, n);
+    i = 0;
+    while (i < 8) { cg_emit(ldb(cg_tmp + i)); i = i + 1; }
+}
+void cg_label(long l) { st(cg_lab + (8 * l), cg_clen + 1); }
+void cg_dlabel(long l) { st(cg_dlab + (8 * l), cg_dlen + 1); }
+void cg_db(long b) { stb(cg_data + cg_dlen, b); cg_dlen = cg_dlen + 1; }
+void cg_dzero(long n) { cg_dlen = cg_dlen + n; }
+void cg_init() {
+    cg_code = sys(5, 268435456, 0, 0);
+    cg_data = sys(5, 16777216, 0, 0);
+    cg_dlab = sys(5, 8388608, 0, 0);
+    cg_lab = sys(5, 8388608, 0, 0);
+    cg_fixes = sys(5, 67108864, 0, 0);
+    cg_tmp = sys(5, 16, 0, 0);
+    cg_start();
+}
+void cg_finish() {
+    long n;
+    long r;
+    cg_db(0);
+    while (cg_dlen & 7) { cg_db(0); }
+    n = 0;
+    while (n < cg_dlen) { cg_emit(ldb(cg_data + n)); n = n + 1; }
+    cg_end();
+    n = 0;
+    while (n < cg_clen) {
+        r = sys(2, 1, cg_code + n, cg_clen - n);
+        if ((0 < r) == 0) { cg_fail(S("write error")); }
+        n = n + r;
+    }
+}
 
 // Helpers for T (no !=, <=, >=, >, !, %, or scaled long[] indexing).
 long not(long x) { return x == 0; }
@@ -810,30 +877,9 @@ void binary(long minprec) {
     }
 }
 
-void cond() {
-    long l1;
-    long l2;
-    binary(1);
-    if (tk == '?') {
-        next();
-        rvalue();
-        l1 = newlabel();
-        l2 = newlabel();
-        cg_opl(4, l1);
-        expr();
-        rvalue();
-        expect(':', S(": expected"));
-        cg_opl(2, l2);
-        cg_label(l1);
-        cond();
-        rvalue();
-        cg_label(l2);
-    }
-}
-
 void assign() {
     long t;
-    cond();
+    binary(1);
     if (tk == '=') {
         if (not(lv)) { error(S("lvalue expected")); }
         t = ety;

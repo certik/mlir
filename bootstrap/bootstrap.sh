@@ -83,7 +83,7 @@ SEED="$O/seed0"
 T() { "$SEED" "$B/stage1/t_cc.c" "$@"; }
 
 # ---------------------------------------------------------------- stage 1
-cat "$CC0_ARCH" "$B/stage1/cc0.c" > "$O/cc0_all.c"
+cat "$B/stage1/cc0.c" "$CC0_ARCH" > "$O/cc0_all.c"
 say "cc0: test stage1/cc0.c ($(basename "$CC0_ARCH")) on tests/c0_features.c"
 T "$O/cc0_all.c" < "$B/tests/c0_features.c" > "$O/c0_features"
 set +e
