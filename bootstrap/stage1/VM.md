@@ -44,7 +44,7 @@ operations:
 | `EQ` `NE` `LT` `GT` `LE` `GE` | `a = pop() OP a ? 1 : 0` (signed) |
 | `SHL` `SHR` | `a = pop() << (a & 63)`, `a = pop() >> (a & 63)` (arithmetic) |
 | `ADD` `SUB` `MUL` | `a = pop() OP a` (wrapping) |
-| `DIV` `MOD` | `a = pop() / a`, `a = pop() % a` (signed, rounding toward zero; `a == 0` is undefined) |
+| `DIV` `MOD` | `a = pop() / a`, `a = pop() % a` (signed, rounding toward zero; `a == 0` and `LONG_MIN / -1` / `LONG_MIN % -1` are undefined, matching C) |
 | `SYS n` | `z = pop(); y = pop(); x = pop(); a = host function n (x, y, z)` |
 
 There is no `halt`: a program ends by calling host function 0.
