@@ -138,6 +138,13 @@ struct Node *new_var_node(struct Obj *v, struct Token *tok) {
 struct Node *new_cast(struct Node *expr, struct Type *ty) {
     struct Node *n;
     add_type(expr);
+    if (ty->kind != TY_VOID) {
+        long ds;
+        long ss;
+        ds = ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+        ss = expr->ty->kind == TY_STRUCT || expr->ty->kind == TY_UNION;
+        if (ds != ss) error_at_tok(expr->tok, "invalid conversion between struct/union and scalar");
+    }
     n = new_node(ND_CAST, expr->tok);
     n->lhs = expr;
     n->ty = copy_type(ty);
@@ -1170,7 +1177,7 @@ struct Reloc *write_gvar_data(struct Reloc *cur, struct Initializer *init, struc
     if (ty->kind == TY_FLOAT) { write_buf(buf + off, eval_fbits(init->expr, 1), 4); return cur; }
     if (ty->kind == TY_DOUBLE) { write_buf(buf + off, eval_fbits(init->expr, 0), 8); return cur; }
     sym = 0;
-    val = eval2(init->expr, &sym);
+    val = eval2(new_cast(init->expr, ty), &sym);
     if (!sym) {
         write_buf(buf + off, val, ty->size);
         return cur;
@@ -1299,6 +1306,11 @@ struct Node *stmt(struct Token **rest, struct Token *t) {
         n = new_node(ND_SWITCH, t);
         t = skip(t->next, '(');
         n->cond = expr(&t, t);
+        add_type(n->cond);
+        if (is_integer(n->cond->ty) && n->cond->ty->size < 4) {
+            n->cond = new_cast(n->cond, ty_int);
+            add_type(n->cond);
+        }
         t = skip(t, ')');
         sw = g_cur_switch;
         g_cur_switch = n;
@@ -1315,9 +1327,9 @@ struct Node *stmt(struct Token **rest, struct Token *t) {
         long e;
         if (!g_cur_switch) error_at_tok(t, "stray case");
         n = new_node(ND_CASE, t);
-        b = const_expr(&t, t->next);
+        b = trunc_to(const_expr(&t, t->next), g_cur_switch->cond->ty);
         e = b;
-        if (equal(t, P_ELLIPSIS)) e = const_expr(&t, t->next);
+        if (equal(t, P_ELLIPSIS)) e = trunc_to(const_expr(&t, t->next), g_cur_switch->cond->ty);
         t = skip(t, ':');
         n->label_id = new_label_id();
         n->lhs = stmt(rest, t);
@@ -1519,33 +1531,39 @@ long eval2(struct Node *n, struct Sym **sym) {
     add_type(n);
     if (is_flonum(n->ty)) error_at_tok(n->tok, "floating constant used as an integer");
     u = n->ty->is_unsigned;
-    if (n->kind == ND_ADD) { a = eval2(n->lhs, sym); return a + eval(n->rhs); }
+    if (n->kind == ND_ADD) {
+        a = eval2(n->lhs, sym);
+        b = a + eval(n->rhs);
+        if (*sym) return b;
+        return trunc_to(b, n->ty);
+    }
     if (n->kind == ND_SUB) {
         a = eval2(n->lhs, sym);
-        if (*sym) return a - eval(n->rhs);
-        return a - eval(n->rhs);
+        b = a - eval(n->rhs);
+        if (*sym) return b;
+        return trunc_to(b, n->ty);
     }
-    if (n->kind == ND_MUL) return eval(n->lhs) * eval(n->rhs);
+    if (n->kind == ND_MUL) return trunc_to(eval(n->lhs) * eval(n->rhs), n->ty);
     if (n->kind == ND_DIV) {
         b = eval(n->rhs);
         if (b == 0) error_at_tok(n->tok, "division by zero");
-        if (u) return udiv(eval(n->lhs), b);
-        return eval(n->lhs) / b;
+        if (u) return trunc_to(udiv(eval(n->lhs), b), n->ty);
+        return trunc_to(eval(n->lhs) / b, n->ty);
     }
     if (n->kind == ND_MOD) {
         b = eval(n->rhs);
         if (b == 0) error_at_tok(n->tok, "division by zero");
-        if (u) return umod(eval(n->lhs), b);
-        return eval(n->lhs) % b;
+        if (u) return trunc_to(umod(eval(n->lhs), b), n->ty);
+        return trunc_to(eval(n->lhs) % b, n->ty);
     }
-    if (n->kind == ND_NEG) return -eval(n->lhs);
-    if (n->kind == ND_BITAND) return eval(n->lhs) & eval(n->rhs);
-    if (n->kind == ND_BITOR) return eval(n->lhs) | eval(n->rhs);
-    if (n->kind == ND_BITXOR) return eval(n->lhs) ^ eval(n->rhs);
+    if (n->kind == ND_NEG) return trunc_to(-eval(n->lhs), n->ty);
+    if (n->kind == ND_BITAND) return trunc_to(eval(n->lhs) & eval(n->rhs), n->ty);
+    if (n->kind == ND_BITOR) return trunc_to(eval(n->lhs) | eval(n->rhs), n->ty);
+    if (n->kind == ND_BITXOR) return trunc_to(eval(n->lhs) ^ eval(n->rhs), n->ty);
     if (n->kind == ND_SHL) return trunc_to(eval(n->lhs) << eval(n->rhs), n->ty);
     if (n->kind == ND_SHR) {
-        if (u) return lsr(eval(n->lhs), eval(n->rhs));
-        return eval(n->lhs) >> eval(n->rhs);
+        if (u) return trunc_to(lsr(eval(n->lhs), eval(n->rhs)), n->ty);
+        return trunc_to(eval(n->lhs) >> eval(n->rhs), n->ty);
     }
     if (n->kind == ND_EQ) return eval(n->lhs) == eval(n->rhs);
     if (n->kind == ND_NE) return eval(n->lhs) != eval(n->rhs);
@@ -1567,12 +1585,17 @@ long eval2(struct Node *n, struct Sym **sym) {
     if (n->kind == ND_LOGAND) return eval(n->lhs) && eval(n->rhs);
     if (n->kind == ND_LOGOR) return eval(n->lhs) || eval(n->rhs);
     if (n->kind == ND_CAST) {
+        add_type(n->lhs);
         if (is_flonum(n->lhs->ty)) {
-            add_type(n->lhs);
-            return trunc_to(fbits_to_int(eval_fbits(n->lhs, n->lhs->ty->kind == TY_FLOAT), n->lhs->ty->kind == TY_FLOAT), n->ty);
+            a = eval_fbits(n->lhs, n->lhs->ty->kind == TY_FLOAT);
+            if (n->ty->kind == TY_BOOL) {
+                if (n->lhs->ty->kind == TY_FLOAT) return (a & 2147483647) != 0;
+                return (a << 1) != 0;
+            }
+            return trunc_to(fbits_to_int(a, n->lhs->ty->kind == TY_FLOAT), n->ty);
         }
         a = eval2(n->lhs, sym);
-        if (is_integer(n->ty)) return trunc_to(a, n->ty);
+        if (!*sym && is_integer(n->ty)) return trunc_to(a, n->ty);
         return a;
     }
     if (n->kind == ND_ADDR) return eval_addr(n->lhs, sym);
@@ -1801,9 +1824,25 @@ struct Node *cast(struct Token **rest, struct Token *t) {
     return unary(rest, t);
 }
 
-// x++ becomes (typeof x)((x += 1) - 1)
+// x++ becomes (typeof x)((x += 1) - 1), except for _Bool where (x += 1) saturates
 struct Node *new_inc_dec(struct Node *n, struct Token *t, long addend) {
+    struct Obj *pv;
+    struct Obj *ov;
+    struct Node *e1;
+    struct Node *e2;
+    struct Node *e3;
+    struct Node *e4;
     add_type(n);
+    if (n->ty->kind == TY_BOOL) {
+        pv = new_lvar(0, pointer_to(n->ty));
+        ov = new_lvar(0, n->ty);
+        e1 = new_binary(ND_ASSIGN, new_var_node(pv, t), new_unary(ND_ADDR, n, t), t);
+        e2 = new_binary(ND_ASSIGN, new_var_node(ov, t), new_unary(ND_DEREF, new_var_node(pv, t), t), t);
+        e3 = new_binary(ND_ASSIGN, new_unary(ND_DEREF, new_var_node(pv, t), t),
+                        new_add(new_var_node(ov, t), new_num(addend, t), t), t);
+        e4 = new_var_node(ov, t);
+        return new_binary(ND_COMMA, e1, new_binary(ND_COMMA, e2, new_binary(ND_COMMA, e3, e4, t), t), t);
+    }
     return new_cast(new_add(to_assign(new_add(n, new_num(addend, t), t)), new_num(-addend, t), t), n->ty);
 }
 
@@ -1905,7 +1944,12 @@ struct Node *funcall(struct Token **rest, struct Token *t, struct Node *fn) {
         add_type(arg);
         if (!pty && !ty->is_variadic && ty->has_proto) error_at_tok(t, "too many arguments");
         if (pty) {
-            if (pty->kind != TY_STRUCT && pty->kind != TY_UNION) arg = new_cast(arg, pty);
+            long ps;
+            long as;
+            ps = pty->kind == TY_STRUCT || pty->kind == TY_UNION;
+            as = arg->ty->kind == TY_STRUCT || arg->ty->kind == TY_UNION;
+            if (ps != as) error_at_tok(arg->tok, "incompatible argument type");
+            if (!ps) arg = new_cast(arg, pty);
             pty = pty->next;
         } else if (arg->ty->kind == TY_FLOAT) {
             arg = new_cast(arg, ty_double);     // default argument promotion
@@ -2042,14 +2086,7 @@ struct Node *primary(struct Token **rest, struct Token *t) {
             if (vs->var) return new_var_node(vs->var, t);
             if (vs->enum_ty) return new_num(vs->enum_val, t);
         }
-        if (equal(t->next, '(')) {
-            // implicit declaration: int f()
-            ty = func_type(ty_int);
-            v = new_var(t->name, ty);
-            v->is_function = 1;
-            v->sym = global_sym(t->name);
-            return new_var_node(v, t);
-        }
+        if (equal(t->next, '(')) error_at_tok(t, "implicit declaration of function");
         if (is_name(t, "__func__") || is_name(t, "__FUNCTION__")) {
             char *nm;
             nm = g_cur_fn->name->s;
@@ -2229,7 +2266,10 @@ struct Token *function(struct Token *t, struct Type *basety, struct VarAttr *att
     fn = find_func(ty->name->name);
     if (fn) {
         if (!fn->is_function) error_at_tok(t, "redeclared as a different kind of symbol");
-        if (fn->is_definition && equal(t, '{')) error_at_tok(t, "redefinition of a function");
+        if (fn->is_definition && equal(t, '{')) {
+            if (!fn->is_weak || attr->is_weak) error_at_tok(t, "redefinition of a function");
+            fn->is_weak = 0;
+        }
         if (attr->is_static) fn->is_static = 1;
         if (equal(t, '{') || !fn->ty->has_proto) fn->ty = ty;
     } else {
@@ -2244,11 +2284,11 @@ struct Token *function(struct Token *t, struct Type *basety, struct VarAttr *att
         else fn->sym = global_sym(fn->name);
         fn->sym->is_func = 1;
     }
-    if (attr->is_weak) fn->sym->weak = 1;
+    if (attr->is_weak) fn->is_weak = 1;
     if (equal(t, ';')) return t->next;
     fn->is_definition = 1;
     fn->is_inline = attr->is_inline;
-    if (fn->is_inline && !fn->is_static && !attr->is_extern) fn->sym->weak = 1;
+    if (attr->is_weak || (fn->is_inline && !fn->is_static && !attr->is_extern)) fn->is_weak = 1;
     g_cur_fn = fn;
     g_locals = 0;
     mark = enter_scope();

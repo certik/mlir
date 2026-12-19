@@ -465,13 +465,16 @@ void gen_function(struct Obj *fn) {
     long al;
     struct Sym *s;
     s = fn->sym;
-    if (s->defined && !s->weak && !fn->is_inline) {
-        eputs("cc1: duplicate definition of ");
-        eputs(fn->name->s);
-        eputs("\n");
-        host_exit(1);
+    if (s->defined) {
+        if (!s->weak && !fn->is_weak) {
+            eputs("cc1: duplicate definition of ");
+            eputs(fn->name->s);
+            eputs("\n");
+            host_exit(1);
+        }
+        if (fn->is_weak) return;            // already defined: ignore weak/inline copy
     }
-    if (s->defined) return;                 // inline or weak: keep the first copy
+    s->weak = fn->is_weak;
     // argument slots
     off = 16;
     if (fn->ty->return_ty->kind == TY_STRUCT || fn->ty->return_ty->kind == TY_UNION) off = 32;

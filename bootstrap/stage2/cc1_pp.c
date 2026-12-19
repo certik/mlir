@@ -567,6 +567,7 @@ long expand_macro(struct Token **rest, struct Token *t) {
 
 struct Token *g_ce;      // cursor
 long g_ce_uns;           // unsigned flag of the last result
+long g_ce_skip;          // nonzero when parsing an unevaluated short-circuit branch
 
 long ce_cond();
 
@@ -586,7 +587,7 @@ long ce_primary(long *uns) {
         convert_ppnum(t);
         if (t->ty == ty_double || t->ty == ty_float) error_at_tok(t, "floating constant in #if");
         g_ce = t->next;
-        *uns = t->ty->is_unsigned && t->ty->size == 8;
+        *uns = t->ty->is_unsigned;
         return t->val;
     }
     if (t->kind == TK_CHAR || t->kind == TK_NUM) { g_ce = t->next; return t->val; }
@@ -632,11 +633,21 @@ long ce_binary(long minp, long *uns) {
     while (ce_prec(g_ce) >= minp && ce_prec(g_ce) > 0) {
         op = g_ce->val;
         g_ce = g_ce->next;
+        if (op == P_OROR) {
+            if (a) { g_ce_skip++; ce_binary(ce_prec_of(op) + 1, &bu); g_ce_skip--; a = 1; }
+            else { b = ce_binary(ce_prec_of(op) + 1, &bu); a = b != 0; }
+            au = 0;
+            continue;
+        }
+        if (op == P_ANDAND) {
+            if (!a) { g_ce_skip++; ce_binary(ce_prec_of(op) + 1, &bu); g_ce_skip--; a = 0; }
+            else { b = ce_binary(ce_prec_of(op) + 1, &bu); a = b != 0; }
+            au = 0;
+            continue;
+        }
         b = ce_binary(ce_prec_of(op) + 1, &bu);
         u = au || bu;
-        if (op == P_OROR) { a = a || b; u = 0; }
-        else if (op == P_ANDAND) { a = a && b; u = 0; }
-        else if (op == '|') a = a | b;
+        if (op == '|') a = a | b;
         else if (op == '^') a = a ^ b;
         else if (op == '&') a = a & b;
         else if (op == P_EQ) { a = a == b; u = 0; }
@@ -650,8 +661,13 @@ long ce_binary(long minp, long *uns) {
         else if (op == '+') a = a + b;
         else if (op == '-') a = a - b;
         else if (op == '*') a = a * b;
-        else if (op == '/') { if (b == 0) error_at_tok(g_ce, "division by zero in #if"); if (u) a = udiv(a, b); else a = a / b; }
-        else if (op == '%') { if (b == 0) error_at_tok(g_ce, "division by zero in #if"); if (u) a = umod(a, b); else a = a % b; }
+        else if (op == '/') {
+            if (g_ce_skip) a = 0;
+            else { if (b == 0) error_at_tok(g_ce, "division by zero in #if"); if (u) a = udiv(a, b); else a = a / b; }
+        } else if (op == '%') {
+            if (g_ce_skip) a = 0;
+            else { if (b == 0) error_at_tok(g_ce, "division by zero in #if"); if (u) a = umod(a, b); else a = a % b; }
+        }
         au = u;
     }
     *uns = au;
@@ -681,11 +697,15 @@ long ce_cond() {
     c = ce_binary(1, &u);
     if (!equal(g_ce, '?')) { g_ce_uns = u; return c; }
     g_ce = g_ce->next;
+    if (!c) g_ce_skip++;
     a = ce_cond();
     ua = g_ce_uns;
+    if (!c) g_ce_skip--;
     g_ce = skip(g_ce, ':');
+    if (c) g_ce_skip++;
     b = ce_cond();
     ub = g_ce_uns;
+    if (c) g_ce_skip--;
     g_ce_uns = ua || ub;
     if (c) return a;
     return b;
