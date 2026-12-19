@@ -67,10 +67,10 @@ Each stage increases the C subset one small step at a time:
   `return`, binary operators `+ - * / & | < ==`, literals, and built-ins `ld`,
   `st`, `ldb`, `stb`, `S`, `sys`. Every T program also compiles with `clang`
   using `stage1/t.h`.
-* **cc0** (`stage1/cc0.c`, 1.8k lines of T) compiles **C0** (structs, arrays,
-  `for`, `do`, `break`, `continue`, `++`, `--`, compound assignments, `?:`,
-  block-scoped declarations with initializers, and hex literals) to **VM text**:
-  a c4-style stack machine with 31 operations (`stage1/VM.md`).
+* **cc0** (`stage1/cc0.c`, 1.6k lines of T) compiles **C0** (structs, arrays,
+  `while`, `break`, `continue`, postfix `++`/`--`, `?:`, block scoping, and
+  hex literals) to **VM text**: a c4-style stack machine with 31 operations
+  (`stage1/VM.md`).
 * **vm2x64 / vm2arm** (`stage1/vm2x64.c`, 433 lines; `stage1/vm2arm.c`, 472
   lines, both written in T) translate VM text directly into a flat x86_64 or
   aarch64 image, expanding each VM operation to a fixed instruction sequence

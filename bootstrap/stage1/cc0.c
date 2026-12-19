@@ -35,16 +35,6 @@ long T_OROR;
 long T_INC;
 long T_DEC;
 long T_ARROW;
-long T_ADDA;
-long T_SUBA;
-long T_MULA;
-long T_DIVA;
-long T_MODA;
-long T_ANDA;
-long T_ORA;
-long T_XORA;
-long T_SHLA;
-long T_SHRA;
 long T_CHAR;
 long T_INT;
 long T_LONG;
@@ -54,14 +44,10 @@ long T_ENUM;
 long T_IF;
 long T_ELSE;
 long T_WHILE;
-long T_DO;
-long T_FOR;
 long T_RETURN;
 long T_BREAK;
 long T_CONTINUE;
 long T_SIZEOF;
-long T_STATIC;
-long T_CONST;
 long I_NAME;
 long I_LEN;
 long I_NEXT;
@@ -117,7 +103,6 @@ long ety;
 long lv;
 long obuf;
 long olen;
-long bol;
 long heap;
 long heap_left;
 
@@ -145,16 +130,6 @@ void init_enums() {
     T_INC = 139;
     T_DEC = 140;
     T_ARROW = 141;
-    T_ADDA = 142;
-    T_SUBA = 143;
-    T_MULA = 144;
-    T_DIVA = 145;
-    T_MODA = 146;
-    T_ANDA = 147;
-    T_ORA = 148;
-    T_XORA = 149;
-    T_SHLA = 150;
-    T_SHRA = 151;
     T_CHAR = 152;
     T_INT = 153;
     T_LONG = 154;
@@ -164,14 +139,10 @@ void init_enums() {
     T_IF = 158;
     T_ELSE = 159;
     T_WHILE = 160;
-    T_DO = 161;
-    T_FOR = 162;
     T_RETURN = 163;
     T_BREAK = 164;
     T_CONTINUE = 165;
     T_SIZEOF = 166;
-    T_STATIC = 167;
-    T_CONST = 168;
     I_NAME = 0;
     I_LEN = 1;
     I_NEXT = 2;
@@ -218,7 +189,6 @@ void flush() {
 void out(long c) {
     stb(obuf + olen, c);
     olen = olen + 1;
-    bol = c == 10;
     if (olen == 65536) {
         flush();
     }
@@ -355,26 +325,6 @@ void keyword(long s, long t) {
     stg(intern(s, strlen0(s)), I_TOK, t);
 }
 
-void echo(long q) {
-    long r;
-    r = q;
-    while (ldb(r) == ' ') {
-        r = r + 1;
-    }
-    if ((ldb(r) == 10) | (ldb(r) == 0)) {
-        return;
-    }
-    if (not(bol)) {
-        out(10);
-    }
-    outs(S("# "));
-    while (ne(ldb(q), 10) & ne(ldb(q), 0)) {
-        out(ldb(q));
-        q = q + 1;
-    }
-    out(10);
-}
-
 long isdigit0(long c) {
     return ge(c, '0') & le(c, '9');
 }
@@ -417,7 +367,6 @@ void skipspace() {
         if (c == 10) {
             line = line + 1;
             p = p + 1;
-            echo(p);
             q = p;
             while ((ldb(q) == ' ') | (ldb(q) == 9)) {
                 q = q + 1;
@@ -563,37 +512,9 @@ void next() {
         tk = T_DEC;
     } else if ((c == '-') & (n == '>')) {
         tk = T_ARROW;
-    } else if (n == '=') {
-        if (c == '+') {
-            tk = T_ADDA;
-        } else if (c == '-') {
-            tk = T_SUBA;
-        } else if (c == '*') {
-            tk = T_MULA;
-        } else if (c == '/') {
-            tk = T_DIVA;
-        } else if (c == '%') {
-            tk = T_MODA;
-        } else if (c == '&') {
-            tk = T_ANDA;
-        } else if (c == '|') {
-            tk = T_ORA;
-        } else if (c == '^') {
-            tk = T_XORA;
-        }
     }
     if (ne(tk, c)) {
         p = p + 1;
-    }
-    if ((tk == T_SHL) | (tk == T_SHR)) {
-        if (ldb(p) == '=') {
-            p = p + 1;
-            if (tk == T_SHL) {
-                tk = T_SHLA;
-            } else {
-                tk = T_SHRA;
-            }
-        }
     }
 }
 
@@ -633,16 +554,13 @@ long roundup(long n, long a) {
 }
 
 long istype() {
-    return ((((((tk == T_CHAR) | (tk == T_INT)) | (tk == T_LONG)) | (tk == T_VOID)) | (tk == T_STRUCT)) | (tk == T_STATIC)) | (tk == T_CONST);
+    return ((((tk == T_CHAR) | (tk == T_INT)) | (tk == T_LONG)) | (tk == T_VOID)) | (tk == T_STRUCT);
 }
 
 long constexpr();
 long parse_struct();
 long basetype() {
     long t;
-    while ((tk == T_STATIC) | (tk == T_CONST)) {
-        next();
-    }
     if (tk == T_STRUCT) {
         return parse_struct();
     }
@@ -656,7 +574,7 @@ long basetype() {
         error(S("type expected"));
     }
     next();
-    while (((tk == T_CONST) | (tk == T_INT)) | (tk == T_LONG)) {
+    while ((tk == T_INT) | (tk == T_LONG)) {
         next();
     }
     return t;
@@ -666,9 +584,6 @@ long ptrs(long t) {
     while (tk == '*') {
         t = t + PTR;
         next();
-        while (tk == T_CONST) {
-            next();
-        }
     }
     return t;
 }
@@ -1138,26 +1053,6 @@ void unary() {
         }
         lv = 0;
         ety = ety + PTR;
-    } else if ((tk == T_INC) | (tk == T_DEC)) {
-        o = tk;
-        next();
-        unary();
-        if (not(lv)) {
-            error(S("lvalue expected"));
-        }
-        t = ety;
-        op(S("PSH"));
-        load(t);
-        op(S("PSH"));
-        opn(S("IMM"), stepsize(t));
-        if (o == T_INC) {
-            op(S("ADD"));
-        } else {
-            op(S("SUB"));
-        }
-        store(t);
-        ety = t;
-        lv = 0;
     } else if (tk == T_SIZEOF) {
         next();
         expect('(', S("( expected"));
@@ -1274,42 +1169,7 @@ void cond() {
     }
 }
 
-long compound(long t) {
-    if (t == T_ADDA) {
-        return '+';
-    }
-    if (t == T_SUBA) {
-        return '-';
-    }
-    if (t == T_MULA) {
-        return '*';
-    }
-    if (t == T_DIVA) {
-        return '/';
-    }
-    if (t == T_MODA) {
-        return '%';
-    }
-    if (t == T_ANDA) {
-        return '&';
-    }
-    if (t == T_ORA) {
-        return '|';
-    }
-    if (t == T_XORA) {
-        return '^';
-    }
-    if (t == T_SHLA) {
-        return T_SHL;
-    }
-    if (t == T_SHRA) {
-        return T_SHR;
-    }
-    return 0;
-}
-
 void assign() {
-    long o;
     long t;
     cond();
     if (tk == '=') {
@@ -1321,22 +1181,6 @@ void assign() {
         op(S("PSH"));
         assign();
         rvalue();
-        store(t);
-        ety = t;
-        lv = 0;
-    } else if (compound(tk)) {
-        if (not(lv)) {
-            error(S("lvalue expected"));
-        }
-        o = compound(tk);
-        t = ety;
-        next();
-        op(S("PSH"));
-        load(t);
-        op(S("PSH"));
-        assign();
-        rvalue();
-        binop(o, t, ety);
         store(t);
         ety = t;
         lv = 0;
@@ -1394,15 +1238,6 @@ void localdecl() {
         stg(id, I_TYPE, t);
         stg(id, I_VAL, 0 - frame);
         stg(id, I_ARR, arr);
-        if (tk == '=') {
-            next();
-            varaddr(id);
-            op(S("PSH"));
-            assign();
-            rvalue();
-            store(t);
-            lv = 0;
-        }
         if (tk == ',') {
             next();
         }
@@ -1439,8 +1274,6 @@ void condition(long l) {
 void stmt() {
     long l1;
     long l2;
-    long l3;
-    long l4;
     long sb;
     long sc;
     sb = brk_label;
@@ -1471,55 +1304,6 @@ void stmt() {
         stmt();
         opl(S("JMP"), cont_label);
         label(brk_label);
-    } else if (tk == T_DO) {
-        next();
-        l1 = newlabel();
-        cont_label = newlabel();
-        brk_label = newlabel();
-        label(l1);
-        stmt();
-        label(cont_label);
-        expect(T_WHILE, S("while expected"));
-        expect('(', S("( expected"));
-        expr();
-        rvalue();
-        expect(')', S(") expected"));
-        opl(S("BNZ"), l1);
-        expect(';', S("; expected"));
-        label(brk_label);
-    } else if (tk == T_FOR) {
-        next();
-        expect('(', S("( expected"));
-        if (ne(tk, ';')) {
-            expr();
-            rvalue();
-        }
-        expect(';', S("; expected"));
-        l1 = newlabel();
-        l2 = newlabel();
-        l3 = newlabel();
-        l4 = newlabel();
-        label(l1);
-        if (ne(tk, ';')) {
-            expr();
-            rvalue();
-            opl(S("BZ"), l2);
-        }
-        expect(';', S("; expected"));
-        opl(S("JMP"), l4);
-        label(l3);
-        if (ne(tk, ')')) {
-            expr();
-            rvalue();
-        }
-        expect(')', S(") expected"));
-        opl(S("JMP"), l1);
-        label(l4);
-        brk_label = l2;
-        cont_label = l3;
-        stmt();
-        opl(S("JMP"), l3);
-        label(l2);
     } else if (tk == T_RETURN) {
         next();
         if (ne(tk, ';')) {
@@ -1793,14 +1577,10 @@ long start() {
     keyword(S("if"), T_IF);
     keyword(S("else"), T_ELSE);
     keyword(S("while"), T_WHILE);
-    keyword(S("do"), T_DO);
-    keyword(S("for"), T_FOR);
     keyword(S("return"), T_RETURN);
     keyword(S("break"), T_BREAK);
     keyword(S("continue"), T_CONTINUE);
     keyword(S("sizeof"), T_SIZEOF);
-    keyword(S("static"), T_STATIC);
-    keyword(S("const"), T_CONST);
     host(S("host_exit"), 0);
     host(S("host_read"), 1);
     host(S("host_write"), 2);
