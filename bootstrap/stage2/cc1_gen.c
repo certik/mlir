@@ -216,7 +216,7 @@ void gen_builtin(struct Node *n) {
         ir_host(id - BI_HOST);
         return;
     }
-    if (id == BI_UNREACHABLE || id == BI_TRAP) { ir_builtin(BI_TRAP); return; }
+    if (id == BI_UNREACHABLE) { ir_builtin(BI_UNREACHABLE); return; }
     gen_expr(n->args);
     ir_builtin(id);
 }

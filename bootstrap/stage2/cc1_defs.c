@@ -313,7 +313,6 @@ struct Fixup {
 enum { FX_BL, FX_ADRP_ADD_CODE, FX_DATA_ADDR };
 
 enum { BI_SQRT, BI_SQRTF, BI_CTZLL, BI_UNREACHABLE,
-       BI_FABS, BI_CLZLL, BI_POPCOUNTLL, BI_TRAP,
        BI_HOST = 100 };            // host function n is BI_HOST + n
 
 // IR binary operators (see cc1_gen.c); the floating point ones come last.

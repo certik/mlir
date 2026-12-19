@@ -2193,12 +2193,8 @@ struct Node *builtin_primary(struct Token **rest, struct Token *t) {
         }
         if (is_name(t, "__builtin_sqrt")) { n = builtin_call(rest, t, BI_SQRT, 1); n->ty = ty_double; n->args = new_cast(n->args, ty_double); return n; }
         if (is_name(t, "__builtin_sqrtf")) { n = builtin_call(rest, t, BI_SQRTF, 1); n->ty = ty_float; n->args = new_cast(n->args, ty_float); return n; }
-        if (is_name(t, "__builtin_fabs")) { n = builtin_call(rest, t, BI_FABS, 1); n->ty = ty_double; n->args = new_cast(n->args, ty_double); return n; }
         if (is_name(t, "__builtin_ctzll") || is_name(t, "__builtin_ctzl")) { n = builtin_call(rest, t, BI_CTZLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
-        if (is_name(t, "__builtin_clzll") || is_name(t, "__builtin_clzl")) { n = builtin_call(rest, t, BI_CLZLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
-        if (is_name(t, "__builtin_popcountll")) { n = builtin_call(rest, t, BI_POPCOUNTLL, 1); n->ty = ty_int; n->args = new_cast(n->args, ty_ulong); return n; }
         if (is_name(t, "__builtin_unreachable")) { n = builtin_call(rest, t, BI_UNREACHABLE, 0); n->ty = ty_void; return n; }
-        if (is_name(t, "__builtin_trap")) { n = builtin_call(rest, t, BI_TRAP, 0); n->ty = ty_void; return n; }
         // host_exit(code) .. host_alloc(n): see cc1_defs.c
         {
             char *hn[6];
