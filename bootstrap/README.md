@@ -8,14 +8,14 @@ hand-checkable hexadecimal seed (**884 bytes** on Linux x86_64, padded to one
 [bcompiler](https://github.com/certik/bcompiler).
 
 It needs no C compiler, no root and no packages — only base system tools
-(`sh`, `sed`, `xxd`, `dd`, `cat`, `cmp`, `chmod`, `mkdir`, `cp`, and `bash`
-for the final self-host script):
+(`sh`, `sed`, `xxd`, `dd`, `cat`, `cmp`, `chmod`, `mkdir`, and `bash`, `tr`,
+`ls`, `uname` for the final self-host script):
 
     sh bootstrap/bootstrap.sh
 
 The full chain (stage 0 through self-hosted `tinyc1 == tinyc2`) runs in about
-a minute (stages 0 through 2 — up to the self-hosting native C11 compiler
-`cc1 == cc1b` — take ~0.5 seconds). The final step checks that `tinyc`
+1–1.5 minutes (~72 seconds on Linux x86_64; stages 0 through 2 — up to the
+self-hosting native C11 compiler `cc1 == cc1b` — take ~0.5 seconds). The final step checks that `tinyc`
 reproduces itself bit for bit, and `dev/check_with_clang.sh` verifies that
 compiling every C stage directly with `clang` produces byte-identical outputs
 at every step (diverse double compiling).
@@ -27,7 +27,7 @@ at every step (diverse double compiling).
 | 0 | `stage0/<os-cpu>/loader.hex` + `stage0/<cpu>/kernel.hex` (+ `sig.hex` on macOS) | `sed`, `xxd`, `dd` | `seed0`: runs flat native images or `stage1/t_cc.c` | exit 111 check; macOS verifies SHA-256 page hashes |
 | 1 | `stage1/cc0.c` (1.5k lines of L0) | `cc_s.c` (920 lines of T, compiled and run by `seed0` + `stage1/t_cc.c`) | `cc0.vm`, VM text | `clang` twin matches byte for byte |
 | 2 | `cc0.vm` | `vm2x64.c` / `vm2arm.c` (~450 lines of T, run by `seed0` + `stage1/t_cc.c`) | `cc0`, native C0 compiler | `tests/c0_features.c` |
-| 3 | `stage2/cc1_*.c` (6.5k lines of C0) | `cc0`, then `vm2x64` / `vm2arm` | `cc1a`, native | |
+| 3 | `stage2/cc1_*.c` (~6.5k lines per arch; ~7.2k total of C0) | `cc0`, then `vm2x64` / `vm2arm` | `cc1a`, native | |
 | 4 | `stage2/cc1_*.c` | `cc1a` | `cc1`, native C11 compiler | `tests/cc1_basic.c`; `cc1 == cc1b` fixpoint |
 | 5 | `tinyc` + `corec` (~100k lines of C) | `cc1` | `tinyc0`, flat image run by `seed0` | |
 | 6 | `tinyc` + `corec` | `tinyc0` | `tinyc1`, native ELF / Mach-O | |
@@ -80,7 +80,7 @@ Each stage increases the C subset one small step at a time:
   adds structs, arrays, `for`, `do`, `break`, `continue`, `++`, `--`, compound
   assignments, `?:`, block-scoped declarations with initializers, and hex
   literals.
-* **cc1** (`stage2/cc1_*.c`, 6.5k lines of C0) is a C11 compiler with its own
+* **cc1** (`stage2/cc1_*.c`, ~6.5k lines per arch, ~7.2k total of C0) is a C11 compiler with its own
   assembler and linker, capable of compiling `tinyc`, `corec`, and
   `corec-stdlib`. Its code generator (`cc1_gen.c`) emits a stack-machine IR
   and a target backend (`cc1_x64.c` or `cc1_arm64.c`) lowers it directly to
@@ -123,8 +123,8 @@ cc1:                          tinyc     -> tinyc0 -> tinyc1 -> tinyc2
 ## What you have to trust
 
 You have to trust the OS kernel (and `dyld` on macOS), `/bin/sh`, `sed`,
-`xxd`, and `dd`. `bash`, `cat`, `cmp`, `cp`, and `mkdir` are only used for
-plumbing. Every byte of `seed0` is documented inline:
+`xxd`, and `dd`. `bash`, `cat`, `cmp`, `chmod`, `mkdir`, `tr`, `ls`, and
+`uname` are only used for plumbing. Every byte of `seed0` is documented inline:
 
 * `loader.hex` annotates every ELF64 / Mach-O header field, and both
   `loader.hex` and `kernel.hex` list every instruction with its offset,

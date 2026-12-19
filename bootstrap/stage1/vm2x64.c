@@ -6,7 +6,7 @@
 //
 // Every VM operation becomes a fixed sequence of instructions. The machine
 // registers: a is rax, sp is rsp, bp is rbp; r14 holds the host function
-// table (function n at r14 + 8 * n) and r15 the data. The VM's labels are
+// table (function n at r14 + 2 * n) and r15 the data. The VM's labels are
 // resolved at the end: every branch/call/rip-relative reference to a label
 // is recorded and patched once all labels are known.
 //
