@@ -1,7 +1,7 @@
 // host_libc.c -- the host functions on top of libc, so that cc0.c and cc1
 // can also be built with an ordinary C compiler. Link it with the program:
 //     cc -fwrapv -o cc0 cc0.c host_libc.c
-// (T programs such as cc_s.c and vm2arm.c use t.h instead.)
+// (T programs such as cc0.c and vm2arm.c use t.h instead.)
 #define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <stdlib.h>

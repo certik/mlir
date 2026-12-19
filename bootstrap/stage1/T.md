@@ -3,7 +3,7 @@
 T is the smallest subset of C that is still comfortable enough to write a
 compiler in. `seed0` runs a T program via `stage1/t_cc.c` (`seed0 stage1/t_cc.c
 PROGRAM.c`), which compiles T to threaded code and executes it. The T programs
-of the bootstrap are `cc_s.c` (the L0 compiler) and `vm2x64.c` / `vm2arm.c`
+of the bootstrap are `cc0.c` (the C0 compiler) and `vm2x64.c` / `vm2arm.c`
 (VM text to x86_64 / aarch64 machine code).
 
 A T program is also a C program: with `#include "t.h"` at the top it
