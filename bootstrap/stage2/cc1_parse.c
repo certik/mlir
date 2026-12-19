@@ -35,6 +35,7 @@ struct VarScope *push_var_scope(struct Name *n) {
     vs->next = n->vs;
     vs->depth = g_depth;
     n->vs = vs;
+    if (g_nbind >= 1048576) fatal("too many scope bindings");
     g_bind_name[g_nbind] = n;
     g_bind_tag[g_nbind] = 0;
     g_nbind++;
@@ -48,6 +49,7 @@ void push_tag_scope(struct Name *n, struct Type *ty) {
     ts->depth = g_depth;
     ts->ty = ty;
     n->ts = ts;
+    if (g_nbind >= 1048576) fatal("too many scope bindings");
     g_bind_name[g_nbind] = n;
     g_bind_tag[g_nbind] = 1;
     g_nbind++;

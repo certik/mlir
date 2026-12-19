@@ -16,23 +16,9 @@
 // code allocates the data and a stack, keeps the table address in the first
 // data word, and calls main(argc, argv, 0).
 
-struct Buf *g_code;
-long *g_label_pos;        // label id -> code offset
-long g_label_cap;
-struct Fixup *g_fixups;   // symbol references, resolved at link time
-long *g_bfix_at;          // branch fixups of the current function
-long *g_bfix_label;
 long *g_bfix_kind;
-long g_nbfix;
-long g_header_off;
 
 void e32(long w) { buf_put4(g_code, w); }
-long here() { return g_code->len; }
-
-void ir_label(long id) {
-    if (id >= g_label_cap) fatal("too many labels");
-    g_label_pos[id] = here();
-}
 
 // kind 0: b/bl (imm26), 1: b.cond/cbz/cbnz (imm19)
 void emit_branch(long w, long label, long kind) {
@@ -63,17 +49,6 @@ void resolve_branches() {
         i++;
     }
     g_nbfix = 0;
-}
-
-void add_fixup(long kind, struct Sym *sym, long addend) {
-    struct Fixup *f;
-    f = (struct Fixup *)rt_alloc(sizeof(struct Fixup));
-    f->at = here();
-    f->kind = kind;
-    f->sym = sym;
-    f->addend = addend;
-    f->next = g_fixups;
-    g_fixups = f;
 }
 
 // x[r] = v
@@ -473,95 +448,27 @@ void arch_startup(struct Sym *main_sym) {
     resolve_branches();
 }
 
-void link_and_write(char *out) {
-    struct Fixup *f;
-    struct Sym *s;
-    long target;
-    long w;
+void arch_patch_fixup(struct Fixup *f, long target) {
     long d;
-    long fd;
-    long reloc_off;
-    long nrel;
-    struct Reloc *r;
-    long init_off;
+    long w;
     long pc;
-    long ok;
-    ok = 1;
-    f = g_fixups;
-    while (f) {
-        s = f->sym;
-        if (!s->defined) {
-            eputs("cc1: undefined symbol: ");
-            if (s->name) eputs(s->name->s);
-            eputs("\n");
-            ok = 0;
-            f = f->next;
-            continue;
-        }
-        target = s->offset + f->addend;
-        if (f->kind == FX_BL) {
-            if (!s->is_func) { eputs("cc1: call of a non-function: "); eputs(s->name->s); eputs("\n"); ok = 0; }
-            d = (target - f->at) >> 2;
-            w = get4(g_code->data + f->at) | (d & 67108863);
-            set4(g_code->data + f->at, w);
-        } else if (f->kind == FX_ADRP_ADD_CODE) {
-            pc = f->at;
-            d = (target >> 12) - (pc >> 12);
-            w = 0x90000000 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5);
-            set4(g_code->data + pc, w);
-            set4(g_code->data + pc + 4, 0x91000000 | ((target & 4095) << 10));
-        } else {
-            set4(g_code->data + f->at, get4(g_code->data + f->at) | ((target & 65535) << 5));
-            set4(g_code->data + f->at + 4, get4(g_code->data + f->at + 4) | (((target >> 16) & 65535) << 5));
-            if (target >= 4294967296) fatal("data too large");
-        }
-        f = f->next;
+    if (f->kind == FX_BL) {
+        d = (target - f->at) >> 2;
+        w = get4(g_code->data + f->at) | (d & 67108863);
+        set4(g_code->data + f->at, w);
+    } else if (f->kind == FX_ADRP_ADD_CODE) {
+        pc = f->at;
+        d = (target >> 12) - (pc >> 12);
+        w = 0x90000000 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5);
+        set4(g_code->data + pc, w);
+        set4(g_code->data + pc + 4, 0x91000000 | ((target & 4095) << 10));
+    } else {
+        set4(g_code->data + f->at, get4(g_code->data + f->at) | ((target & 65535) << 5));
+        set4(g_code->data + f->at + 4, get4(g_code->data + f->at + 4) | (((target >> 16) & 65535) << 5));
+        if (target >= 4294967296) fatal("data too large");
     }
-    if (!ok) host_exit(1);
-    // relocation table
-    while (here() % 16) e32(0);
-    reloc_off = here();
-    nrel = 0;
-    r = g_data_relocs;
-    while (r) {
-        s = r->sym;
-        if (!s->defined) {
-            eputs("cc1: undefined symbol in initializer: ");
-            if (s->name) eputs(s->name->s);
-            eputs("\n");
-            host_exit(1);
-        }
-        set8(g_data->data + r->offset, s->offset + r->addend);
-        buf_put8(g_code, r->offset * 2 + (s->is_func != 0));
-        nrel++;
-        r = r->next;
-    }
-    while (here() % 16) e32(0);
-    init_off = here();
-    buf_reserve(g_code, g_data->len + 16);
-    memcpy0(g_code->data + g_code->len, g_data->data, g_data->len);
-    g_code->len = g_code->len + g_data->len;
-    set8(g_code->data + g_header_off, g_data->len + 16);
-    set8(g_code->data + g_header_off + 8, init_off);
-    set8(g_code->data + g_header_off + 16, g_data->len);
-    set8(g_code->data + g_header_off + 24, reloc_off);
-    set8(g_code->data + g_header_off + 32, nrel);
-    fd = host_open(out, 1);
-    if (fd < 0) fatal("cannot open the output file");
-    d = 0;
-    while (d < g_code->len) {
-        w = host_write(fd, g_code->data + d, g_code->len - d);
-        if (w <= 0) fatal("write error");
-        d = d + w;
-    }
-    host_close(fd);
 }
 
 void arch_init() {
-    g_code = buf_new(16777216);
-    g_label_cap = 16777216;
-    g_label_pos = (long *)rt_alloc(8 * g_label_cap);
-    g_bfix_at = (long *)rt_alloc(8 * 4194304);
-    g_bfix_label = (long *)rt_alloc(8 * 4194304);
     g_bfix_kind = (long *)rt_alloc(8 * 4194304);
 }

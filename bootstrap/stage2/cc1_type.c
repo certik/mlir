@@ -37,8 +37,6 @@ long is_integer(struct Type *t) {
 
 long is_flonum(struct Type *t) { return t->kind == TY_FLOAT || t->kind == TY_DOUBLE; }
 long is_numeric(struct Type *t) { return is_integer(t) || is_flonum(t); }
-long is_scalar(struct Type *t) { return is_numeric(t) || t->kind == TY_PTR; }
-long is_aggregate(struct Type *t) { return t->kind == TY_STRUCT || t->kind == TY_UNION || t->kind == TY_ARRAY; }
 
 struct Type *copy_type(struct Type *t) {
     struct Type *c;

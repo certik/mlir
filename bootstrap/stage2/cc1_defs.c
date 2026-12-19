@@ -77,11 +77,9 @@ struct Name {            // an interned identifier
     struct Name *next;   // hash chain
     long kw;             // KW_*
     struct Macro *macro; // current macro definition (per translation unit)
-    long once;           // #pragma once: unused (see File)
     struct VarScope *vs; // innermost variable/typedef/enum binding
     struct TagScope *ts; // innermost struct/union/enum tag binding
     struct Sym *gsym;    // external linkage symbol
-    long ppkw;           // directive keyword id
 };
 
 struct Hideset {
@@ -127,7 +125,6 @@ struct Macro {
     struct Name *va_name;  // name of the variadic parameter (__VA_ARGS__) or 0
     struct Token *body;
     long special;          // 1 __FILE__, 2 __LINE__, 3 __COUNTER__
-    long deleted;
     struct Macro *tu_next; // all macros of the translation unit
 };
 
@@ -190,10 +187,8 @@ struct Obj {
     struct Obj *params;
     struct Node *body;
     struct Obj *locals;
-    struct Obj *va_area;
     long stack_size;
     long nparam_bytes;     // bytes of argument slots (for va_start)
-    long hidden_ret;       // struct return: offset of the hidden pointer slot
 };
 
 // A relocation inside a global variable's initial value.
@@ -317,8 +312,8 @@ struct Fixup {
 
 enum { FX_BL, FX_ADRP_ADD_CODE, FX_DATA_ADDR };
 
-enum { BI_SQRT, BI_SQRTF, BI_CTZLL, BI_UNREACHABLE, BI_EXPECT,
-       BI_FABS, BI_CLZLL, BI_POPCOUNTLL, BI_TRAP, BI_FRAME,
+enum { BI_SQRT, BI_SQRTF, BI_CTZLL, BI_UNREACHABLE,
+       BI_FABS, BI_CLZLL, BI_POPCOUNTLL, BI_TRAP,
        BI_HOST = 100 };            // host function n is BI_HOST + n
 
 // IR binary operators (see cc1_gen.c); the floating point ones come last.
@@ -344,4 +339,3 @@ struct Type *ty_double;
 
 char **g_incdirs;          // -I directories
 long g_nincdirs;
-struct Name *g_names_defined_kw;
