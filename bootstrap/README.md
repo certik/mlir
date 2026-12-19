@@ -37,7 +37,51 @@ file after `seed0` is valid C11 source code** (with zero `#ifdef`s in Stage 1)
 that compiles and runs with `clang -fwrapv` as well as through the bootstrap
 chain. There is no generated binary code in this directory.
 
-Each stage increases the C subset one small step at a time:
+## The three compilers and four C subsets
+
+After `seed0`, the bootstrap consists of **three C compilers** (`t_cc`, `cc0`,
+`cc1`), plus the small VM-to-native translator (`vm2x64.c` / `vm2arm.c`, ~450
+lines of `T`) that turns `cc0`'s VM text into the first native binary `cc1a`:
+
+```
+seed0 (564 B) ─[FC]─> t_cc.c (311 L) ─[T]─> cc0.c + vm2* ─[C0]─> cc1 (7.1k L) ─[C11]─> tinyc
+```
+
+| compiler | written in | compiles | output |
+|---|---|---|---|
+| `stage1/t_cc.c` (311 L) | **FC** (Stage 0 stack-based C) | **T** | threaded code in memory (executed directly by `seed0`) |
+| `stage1/cc0.c` (~1.6k L) | **T** | **C0** | stack-VM text (`stage1/VM.md`), translated to native `cc1a` by `vm2x64.c` / `vm2arm.c` |
+| `stage2/cc1_*.c` (~7.1k L) | **C0** | **C11** | flat native x86_64 / arm64 images (`cc1 == cc1b`, `tinyc0`) |
+
+Each subset adds just enough of C to write the next compiler cleanly:
+
+1. **FC** (`stage1/FC.md` + `stage1/fc.h`) — *what `t_cc.c` is written in, executed by `seed0`*:
+   postfix, explicit-stack C (Forth-like execution, valid C11 via `fc.h`, zero
+   `#ifdef`s) built on 20 single-letter primitives (`a`..`t`). No local
+   variables, infix expressions, structs, arrays, or string literals.
+2. **T** (`stage1/T.md` + `stage1/t.h`) — *compiled by `t_cc.c`; what `cc0.c` and `vm2*.c` are written in*:
+   infix C functions with parameters, locals, globals, `if`/`else`/`while`, and
+   `return`; a single 64-bit `long` type (plus `void`); 8 binary operators
+   (`+ - * / & | < ==`) with no precedence (explicit parentheses); memory via
+   `ld`/`st`/`ldb`/`stb`, strings via `S("...")`, OS via `sys`. No structs,
+   arrays, pointers, `enum`, `break`/`continue`, `switch`, or string escapes.
+3. **C0** — *compiled by `cc0.c`; what `cc1` is written in*:
+   adds `char`, `int`, `struct`, pointers (`*`, `&`, `->`, `.`, `[]`), 1D
+   arrays, `enum`, `sizeof(type)`, casts, hex literals, string/char escapes,
+   `break`/`continue`, postfix `++`/`--`, `?:`, full C operator precedence
+   (`!=`, `<=`, `>=`, `&&`, `||`, `%`, `<<`, `>>`, `^`, `~`, `!`, unary `-`),
+   and block scoping. No preprocessor (`#...` lines are skipped), `unsigned`,
+   `float`/`double`, `union`, `typedef`, `switch`, function pointers, struct
+   copies, or global initializers.
+4. **C11** — *compiled by `cc1`; what `tinyc` + `corec` + `corec-stdlib` (~100k lines) are written in*:
+   full C11 preprocessor (`#include`, `#if`, `#define`, variadic macros,
+   `__VA_OPT__`, hide sets), `unsigned` / `short` / `float` / `double` /
+   `_Bool`, `typedef`, `union`, `switch`/`case`, `for`/`do`, function pointers,
+   variadic functions (`va_arg`/`va_copy`), struct value pass/return,
+   designated & compound initializers, `_Generic`, weak/inline functions, and
+   the GNU extensions used by `corec`/`tinyc`.
+
+Each stage in detail:
 
 * **seed0** (`stage0/`) is the only executable format header, the only OS
   syscall code, and the only hand-written machine code. It has two parts
