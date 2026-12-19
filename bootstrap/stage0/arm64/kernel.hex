@@ -1,12 +1,12 @@
-# forth.hex -- the Forth kernel of seed0 for aarch64, from forth.s. The loader
+# kernel.hex -- the stage0 kernel of seed0 for aarch64, from kernel.s. The loader
 # (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
 # byte. The code is listed instruction by instruction with its offset (from
 # the start of the kernel) and assembly, with the labels and comments of
-# forth.s; a branch also shows the offset it goes to.
-# forth.s -- zero-#ifdef Forth-C kernel of seed0 (aarch64): zero Forth, zero string table.
+# kernel.s; a branch also shows the offset it goes to.
+# kernel.s -- stage0 kernel of seed0 (aarch64): tiny stack-based C subset compiler.
 #
-# Runs stage1/t_cc.c (100% identical C compiled by clang -fwrapv with fc.h and
-# executed by seed0 — zero #ifdefs!).
+# Runs stage1/t_cc.c (valid C11 compiled identically by clang -fwrapv with fc.h
+# and executed by seed0 — zero #ifdefs).
 # Undefined non-digit words ('(', ')', ';', '{', 'LIT', 'MAIN', '#include', '"fc.h"')
 # are ignored as immediate no-ops; undefined digit-starting words become Pconst.
 #

@@ -5,12 +5,12 @@ Writes the annotated hexadecimal source of seed0 from the assembly sources:
 
   macos-arm64:
     stage0/macos-arm64/loader.hex      Mach-O header and loader (loader.s)
-    stage0/arm64/KERNEL.hex            kernel (KERNEL.s: forth or t)
-    stage0/macos-arm64/KERNEL-sig.hex  ad-hoc code signature of seed0 with KERNEL
+    stage0/arm64/kernel.hex            kernel (kernel.s)
+    stage0/macos-arm64/sig.hex         ad-hoc code signature of seed0
 
   linux-x86_64:
     stage0/linux-x86_64/loader.hex     ELF64 header and loader (loader.s)
-    stage0/x86_64/KERNEL.hex           kernel (KERNEL.s: forth or t)
+    stage0/x86_64/kernel.hex           kernel (kernel.s)
 
 The chain itself only runs `sed`, `xxd -r -p` and `dd` on these files (see
 bootstrap.sh). This script documents how every byte was chosen and lets
@@ -23,7 +23,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 import asmlisting
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KERNELS = ['forth', 't']
 
 def write_hex(path, title, rows):
     with open(path, 'w') as fp:
@@ -168,39 +167,37 @@ def build_macos_arm64(out):
 
     write_hex(os.path.join(S0, 'loader.hex'), '''# loader.hex -- the Mach-O header and the loader of seed0, the bootstrap seed.
 #
-# Build (bootstrap.sh), with KERNEL forth or t:
-#     sed 's/[#;].*//' loader.hex ../arm64/KERNEL.hex | xxd -r -p | dd bs=16384 conv=sync
-# then append KERNEL-sig.hex the same way. Every byte is explained by the
+# Build (bootstrap.sh):
+#     sed 's/[#;].*//' loader.hex ../arm64/kernel.hex | xxd -r -p | dd bs=16384 conv=sync
+# then append sig.hex the same way. Every byte is explained by the
 # comment next to it. The code is listed instruction by instruction with its
 # offset and assembly, with the labels and comments of loader.s; a branch
 # also shows the offset it goes to.
 ''', rows + [(None, '__TEXT,__text at file offset 0x300: the loader and the host functions (loader.s); offsets are from 0x300')]
           + listing_rows(os.path.join(S0, 'loader.s'), 'arm64'))
 
-    for k in KERNELS:
-        src = os.path.join(CPU, k + '.s')
-        code = asmlisting.text_bytes(src, 'arm64')
-        write_hex(os.path.join(CPU, k + '.hex'), '''# %s.hex -- the %s kernel of seed0 for aarch64, from %s.s. The loader
+    src = os.path.join(CPU, 'kernel.s')
+    code = asmlisting.text_bytes(src, 'arm64')
+    write_hex(os.path.join(CPU, 'kernel.hex'), '''# kernel.hex -- the stage0 kernel of seed0 for aarch64, from kernel.s. The loader
 # (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
 # byte. The code is listed instruction by instruction with its offset (from
 # the start of the kernel) and assembly, with the labels and comments of
-# %s.s; a branch also shows the offset it goes to.
-''' % (k, {'forth': 'Forth', 't': 'T'}[k], k, k), listing_rows(src, 'arm64'))
-        image = bytearray(header + loader + code)
-        assert len(image) <= PAGE
-        image += b'\0' * (PAGE - len(image))
-        sig, sigb = signature(image)
-        write_hex(os.path.join(S0, k + '-sig.hex'), '''# %s-sig.hex -- the ad-hoc code signature of seed0 with the %s kernel, at
-# file offset 0x4000.
+# kernel.s; a branch also shows the offset it goes to.
+''', listing_rows(src, 'arm64'))
+    image = bytearray(header + loader + code)
+    assert len(image) <= PAGE
+    image += b'\0' * (PAGE - len(image))
+    sig, sigb = signature(image)
+    write_hex(os.path.join(S0, 'sig.hex'), '''# sig.hex -- the ad-hoc code signature of seed0, at file offset 0x4000.
 #
 # It only holds SHA-256 hashes of the four 4096-byte pages that precede it,
 # so that the kernel agrees to run seed0. Each hash can be checked with the
 # command shown next to it.
-''' % (k, k), sig)
-        if out:
-            with open(os.path.join(out, 'seed0-' + k), 'wb') as fp:
-                fp.write(bytes(image) + sigb + b'\0' * (SIG_SIZE - len(sigb)))
-        print('macos-arm64 seed0 with %s: %d loader + %d kernel code bytes, signature %d bytes' % (k, len(loader), len(code), len(sigb)))
+''', sig)
+    if out:
+        with open(os.path.join(out, 'seed0'), 'wb') as fp:
+            fp.write(bytes(image) + sigb + b'\0' * (SIG_SIZE - len(sigb)))
+    print('macos-arm64 seed0: %d loader + %d kernel code bytes, signature %d bytes' % (len(loader), len(code), len(sigb)))
 
 def build_linux_x86_64(out):
     S0 = os.path.join(HERE, '..', 'stage0', 'linux-x86_64')
@@ -249,35 +246,32 @@ def build_linux_x86_64(out):
 
     write_hex(os.path.join(S0, 'loader.hex'), '''# loader.hex -- the ELF64 header and the loader of seed0 on Linux x86_64.
 #
-# Build (bootstrap.sh), with KERNEL forth or t:
-#     sed 's/[#;].*//' loader.hex ../x86_64/KERNEL.hex | xxd -r -p | dd bs=4096 conv=sync
+# Build (bootstrap.sh):
+#     sed 's/[#;].*//' loader.hex ../x86_64/kernel.hex | xxd -r -p | dd bs=4096 conv=sync
 # Every byte is explained by the comment next to it. The code is listed
 # instruction by instruction with its offset and assembly, with the labels
 # and comments of loader.s; a branch also shows the offset it goes to.
 ''', rows + [(None, 'code at file offset 0x78: the loader and the host functions (loader.s); offsets are from 0x78')]
           + listing_rows(os.path.join(S0, 'loader.s'), 'x86_64'))
 
-    for k in KERNELS:
-        src = os.path.join(CPU, k + '.s')
-        if not os.path.exists(src):
-            continue
-        code = asmlisting.text_bytes(src, 'x86_64')
-        write_hex(os.path.join(CPU, k + '.hex'), '''# %s.hex -- the %s kernel of seed0 for x86_64, from %s.s. The loader
+    src = os.path.join(CPU, 'kernel.s')
+    code = asmlisting.text_bytes(src, 'x86_64')
+    write_hex(os.path.join(CPU, 'kernel.hex'), '''# kernel.hex -- the stage0 kernel of seed0 for x86_64, from kernel.s. The loader
 # (stage0/<os>/loader.hex) comes before it in seed0 and jumps to its first
 # byte. The code is listed instruction by instruction with its offset (from
 # the start of the kernel) and assembly, with the labels and comments of
-# %s.s; a branch also shows the offset it goes to.
-''' % (k, {'forth': 'Forth', 't': 'T'}[k], k, k), listing_rows(src, 'x86_64'))
-        image = bytearray(header + loader + code)
-        assert len(image) <= PAGE, (k, len(image))
-        image += b'\0' * (PAGE - len(image))
-        if out:
-            p = os.path.join(out, 'seed0-' + k)
-            with open(p, 'wb') as fp:
-                fp.write(bytes(image))
-            os.chmod(p, 0o755)
-        print('linux-x86_64 seed0 with %s: %d header + %d loader + %d kernel = %d bytes (padded to %d)' % (
-            k, len(header), len(loader), len(code), len(header) + len(loader) + len(code), PAGE))
+# kernel.s; a branch also shows the offset it goes to.
+''', listing_rows(src, 'x86_64'))
+    image = bytearray(header + loader + code)
+    assert len(image) <= PAGE, len(image)
+    image += b'\0' * (PAGE - len(image))
+    if out:
+        p = os.path.join(out, 'seed0')
+        with open(p, 'wb') as fp:
+            fp.write(bytes(image))
+        os.chmod(p, 0o755)
+    print('linux-x86_64 seed0: %d header + %d loader + %d kernel = %d bytes (padded to %d)' % (
+        len(header), len(loader), len(code), len(header) + len(loader) + len(code), PAGE))
 
 if __name__ == '__main__':
     args = sys.argv[1:]

@@ -1,5 +1,4 @@
-# forth-sig.hex -- the ad-hoc code signature of seed0 with the forth kernel, at
-# file offset 0x4000.
+# sig.hex -- the ad-hoc code signature of seed0, at file offset 0x4000.
 #
 # It only holds SHA-256 hashes of the four 4096-byte pages that precede it,
 # so that the kernel agrees to run seed0. Each hash can be checked with the

@@ -1,13 +1,10 @@
-# T: the first language of the bootstrap
+# T: the Stage 1 compiler language
 
 T is the smallest subset of C that is still comfortable enough to write a
-compiler in. seed0 runs it in one of two ways (see `stage0/README.md`):
-with the Forth kernel, `seed0 t.fs PROGRAM.c` runs `t.fs`, a Forth program
-that compiles T to threaded code and runs it; with the T kernel
-(`stage0/arm64/t.s`), `seed0 PROGRAM.c` interprets it. `stage1/tint.c` is
-the T kernel's interpreter in standard C, which also checks the rules
-below. The T programs of the bootstrap are `cc_s.c` (the L0 compiler) and
-`vm2arm.c` (VM text to aarch64 machine code).
+compiler in. `seed0` runs a T program via `stage1/t_cc.c` (`seed0 stage1/t_cc.c
+PROGRAM.c`), which compiles T to threaded code and executes it. The T programs
+of the bootstrap are `cc_s.c` (the L0 compiler) and `vm2x64.c` / `vm2arm.c`
+(VM text to x86_64 / aarch64 machine code).
 
 A T program is also a C program: with `#include "t.h"` at the top it
 compiles with clang, gcc or tinyc (use `-fwrapv`), and must behave the same.
@@ -40,14 +37,8 @@ compiles with clang, gcc or tinyc (use `-fwrapv`), and must behave the same.
   `"text"` (no escapes, the address of its 0-terminated bytes), a variable,
   a call `NAME ( e , e )`, or `( e )`.
 * `//` comments end at the end of the line (which must have a new line).
-* Names are made of letters, digits and `_`; the characters `: > ? @ [ \ ]
-  ^` and `` ` `` may only appear in strings, characters and comments (the
-  T kernel takes them for parts of names).
-* A local variable or parameter must not have the name of a global variable
-  (both kernels use shallow binding).
-* Two different names must not get the same symbol slot: the T kernel
-  knows a name only by 24 bits of a hash of it. `tint.c` checks this, and
-  the other rules above.
+* Names are made of letters, digits and `_`.
+* A local variable or parameter must not have the name of a global variable.
 * A program is less than 1 MiB.
 
 There are no other operators: write `(a == b) == 0` for `a != b`,

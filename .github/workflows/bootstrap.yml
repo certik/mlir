@@ -2,7 +2,7 @@ name: Bootstrap
 
 on:
   push:
-    branches: [main, macos-bootstrap]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -26,8 +26,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Bootstrap tinyc from hex seed (Forth kernel)
+      - name: Bootstrap tinyc from hex seed
         run: sh bootstrap/bootstrap.sh
 
-      - name: Verify Forth vs T kernel and clang double-compiling
+      - name: Verify clang diverse double-compiling
         run: sh bootstrap/dev/check_with_clang.sh

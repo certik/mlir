@@ -1,5 +1,5 @@
 // loader -- the macOS part of seed0: reads a file and runs it, and provides
-// the host functions. A kernel (stage0/arm64/forth.s or t.s) follows it
+// the host functions. The kernel (stage0/arm64/kernel.s) follows it
 // directly in seed0; see stage0/README.md.
 //
 //   seed0 FILE [ARGS...]

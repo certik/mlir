@@ -1,7 +1,7 @@
 // vm2x64.c -- translates a bootstrap VM program (see VM.md) to an x86_64
 // image that seed0 runs. Written in T (see T.md).
 //
-//     seed0 stage1/t.fs stage1/vm2x64.c < PROGRAM.vm > PROGRAM
+//     seed0 stage1/t_cc.c stage1/vm2x64.c < PROGRAM.vm > PROGRAM
 //     seed0 PROGRAM ...
 //
 // Every VM operation becomes a fixed sequence of instructions. The machine

@@ -1,15 +1,15 @@
-// forth.s -- zero-#ifdef Forth-C kernel of seed0 (aarch64): zero Forth, zero string table.
+// kernel.s -- stage0 kernel of seed0 (aarch64): tiny stack-based C subset compiler.
 //
-// Runs stage1/t_cc.c (100% identical C compiled by clang -fwrapv with fc.h and
-// executed by seed0 — zero #ifdefs!).
+// Runs stage1/t_cc.c (valid C11 compiled identically by clang -fwrapv with fc.h
+// and executed by seed0 — zero #ifdefs).
 // Undefined non-digit words ('(', ')', ';', '{', 'LIT', 'MAIN', '#include', '"fc.h"')
 // are ignored as immediate no-ops; undefined digit-starting words become Pconst.
 //
-// 21 primitives registered at 'a'..'u' (zero string table, direct-mapped 65536-slot
+// 20 primitives registered at 'a'..'t' (zero string table, direct-mapped 65536-slot
 // DJB2 table at dict = V + 4 MiB):
-//   a vars(Pconst)  b drop  c jz  d jmp  e lit(XT)  f @  g !  h +  i and  j *  k <
-//   l >r  m r>  n sys  o exit  p exec  q void(:)
-//   r end(;)  s FWD  t IF  u THEN   (immediate: flag = 1 for >= 'r')
+//   a vars(Pconst)  b drop  c jz  d lit(XT)  e @  f !  g +  h and  i *  j <
+//   k >r  l r>  m sys  n exit  o exec  p void(:)
+//   q end(;)  r FWD  s IF  t THEN   (immediate: flag = 1 for >= 'q')
 Lforth:
     mov     x28, x2             // host table
     mov     x0, x1              // data stack starts with argv

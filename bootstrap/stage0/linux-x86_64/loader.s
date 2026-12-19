@@ -1,5 +1,5 @@
 # loader -- the Linux x86_64 part of seed0: reads a file and runs it, and
-# provides the host functions. A kernel (stage0/x86_64/forth.s or t.s)
+# provides the host functions. The kernel (stage0/x86_64/kernel.s)
 # follows it directly in seed0; see stage0/README.md.
 #
 #   seed0 FILE [ARGS...]

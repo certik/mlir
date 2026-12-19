@@ -1,8 +1,8 @@
-/* fc.h -- C runtime for Forth-C programs (stage1/t_cc.c).
- * Allows clang -fwrapv to compile and verify 100% the exact same t_cc.c
- * (zero #ifdefs!) that seed0 runs.
+/* fc.h -- C11 runtime for stage1/t_cc.c (see stage1/FC.md).
+ * Allows clang -fwrapv to compile and verify the exact same t_cc.c
+ * (zero #ifdefs) that seed0 executes.
  *
- * Kernel 1-char primitives ('a'..'t', zero string table in stage0/forth.s):
+ * Kernel 1-char primitives ('a'..'t', zero string table in stage0/kernel.s):
  *   a() vars    b() drop    c jz(0br)   d(x) lit/XT   e() ld(@)    f() st(!)
  *   g() +       h() &       i() *       j() <         k() >r       l() r>
  *   m() sys     n() return  o() exec    p void        q } (end)    r void (fwd)

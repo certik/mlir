@@ -1,89 +1,77 @@
-# stage0: seed0, the hand-written code
+# stage0: seed0, the hand-written machine code
 
-seed0 is the only hand-written machine code of the bootstrap. It has two
-parts, kept in separate files so that each can be shared:
+`seed0` is the only hand-written machine code in the bootstrap. It is split
+into two files so OS code and CPU code are cleanly separated:
 
-* the **loader**, which depends on the operating system and the CPU: the
-  executable's header, reading FILE, running an image, and the six host
-  functions.
-  * `macos-arm64/loader.s` (71 instructions, 16 KiB Mach-O + ad-hoc signature)
-  * `linux-x86_64/loader.s` (200 bytes, 4 KiB static ELF64, no signature)
-* a **kernel**, which depends only on the CPU: it runs a FILE that is not an
-  image. There are two per CPU, and either one bootstraps everything:
-  * `arm64/forth.s` (133 instructions, 20 bytes of data, 552 bytes total) and
-    `x86_64/forth.s` (159 instructions, 20 bytes of data, 567 bytes total): a
-    compact 19-word multi-char Forth (`stage1/FORTH.md`, DJB2 hash table +
-    decimal numbers, no string table — primitives start as `'a'..'s'`). T
-    programs are run as `seed0 stage1/t.fs PROGRAM.c`: `t.fs`, which is the
-    same on every CPU, aliases the primitives and compiles T to threaded code.
-    This is the default.
-  * `arm64/t.s` (277 instructions, 121 bytes of data) and `x86_64/t.s`
-    (1141 bytes): a T interpreter. T programs are run as `seed0 PROGRAM.c`.
+* the **loader**, which depends on the OS and CPU: the executable header,
+  reading `argv[1]` into memory, launching native images, and the six host
+  functions (`exit`, `read`, `write`, `open`, `close`, `alloc`):
+  * `linux-x86_64/loader.s` (120 B ELF64 header + 200 B code = 320 B)
+  * `macos-arm64/loader.s` (768 B Mach-O header/padding + 284 B code = 1,052 B)
+* the **kernel**, which depends only on the CPU: a tiny stack-based C subset
+  compiler (`stage1/FC.md`) that runs when `argv[1]` is source text
+  (`stage1/t_cc.c`) rather than a native image:
+  * `x86_64/kernel.s` (**564 B** total; Linux `seed0` is 884 B before page padding)
+  * `arm64/kernel.s` (**573 B** total; macOS `seed0` is 1,625 B before 16 KiB page padding)
 
-`bootstrap.sh` builds seed0 from the hex files, which list every byte with
-its assembly; `KERNEL=t` selects the T kernel.
-
-On macOS arm64:
-
-    sed 's/[#;].*//' macos-arm64/loader.hex arm64/forth.hex | xxd -r -p | dd bs=16384 conv=sync > seed0
-    sed 's/[#;].*//' macos-arm64/forth-sig.hex | xxd -r -p >> seed0
-
-(macOS needs a code signature, `forth-sig.hex` or `t-sig.hex`, whose page
-hashes depend on the whole file.)
+`bootstrap.sh` assembles `seed0` directly from the annotated `.hex` files:
 
 On Linux x86_64:
 
-    sed 's/[#;].*//' linux-x86_64/loader.hex x86_64/forth.hex | xxd -r -p | dd bs=4096 conv=sync > seed0
+    sed 's/[#;].*//' linux-x86_64/loader.hex x86_64/kernel.hex | xxd -r -p | dd bs=4096 conv=sync > seed0
 
-`dev/check_with_clang.sh` checks that both kernels give byte-identical results.
+On macOS arm64 (which requires an ad-hoc SHA-256 page-hash signature in `sig.hex`):
+
+    sed 's/[#;].*//' macos-arm64/loader.hex arm64/kernel.hex | xxd -r -p | dd bs=16384 conv=sync > seed0
+    sed 's/[#;].*//' macos-arm64/sig.hex | xxd -r -p >> seed0
 
 ## The loader and the kernel
 
-The kernel follows the loader directly and uses nothing of it but its first
-byte: the loader enters a kernel the same way it enters an image.
+The kernel immediately follows the loader and is entered with the exact same
+register convention as a native image.
 
 ### aarch64
 
 | register | |
 |---|---|
-| x0 | argc - 1 |
-| x1 | &argv[1]: the arguments from FILE on (argv[0] is FILE), ending with 0 |
-| x2 | the host function table: function n is at x2 + 4n (see `stage1/VM.md`) |
-| x3 | FILE, followed by zero bytes, at the start of 1 GiB of read/write memory that the kernel may use |
+| `x0` | `argc - 1` |
+| `x1` | `&argv[1]`: arguments starting at FILE (`argv[0]` is FILE), NULL-terminated |
+| `x2` | host function table: function `n` is at `x2 + 4*n` (see `stage1/VM.md`) |
+| `x3` | FILE, followed by zero bytes, at the start of 1 GiB of RW memory |
 
-An image is a FILE that starts with a `b` instruction (its byte 3 is `0x14`);
-the loader makes it executable and jumps to it instead of the kernel. Host
-function `n` takes arguments in `x0..x2`, returns `x0` (negative on error),
-and clobbers only `x0..x5`, `x16`, `x30` and the flags.
+An image is a FILE starting with an aarch64 `b` instruction (byte 3 is `0x14`);
+the loader marks it RX and jumps to it instead of the kernel. Host function `n`
+takes arguments in `x0..x2`, returns `x0` (negative on error), and clobbers
+only `x0..x5`, `x16`, `x30`, and flags.
 
 ### x86_64
 
 | register | |
 |---|---|
-| rdi | argc - 1 |
-| rsi | &argv[1]: the arguments from FILE on (argv[0] is FILE), ending with 0 |
-| rdx | the host function table: function n is at rdx + 2n (see `stage1/VM.md`) |
-| rcx | FILE, followed by zero bytes, at the start of 1 GiB of read/write memory that the kernel may use |
+| `rdi` | `argc - 1` |
+| `rsi` | `&argv[1]`: arguments starting at FILE (`argv[0]` is FILE), NULL-terminated |
+| `rdx` | host function table: function `n` is at `rdx + 2*n` (see `stage1/VM.md`) |
+| `rcx` | FILE, followed by zero bytes, at the start of 1 GiB of RW memory |
 
-An image is a FILE that starts with a `jmp rel32` instruction (its byte 0 is
-`0xe9`); the loader makes it executable and jumps to it instead of the kernel.
-Host function `n` is a 2-byte `jmp rel8` entry at `rdx + 2n`, takes arguments
-in `rdi`, `rsi`, `rdx`, returns `rax` (negative on error), and preserves
-`rbx`, `rbp`, `rsp`, `r12..r15`.
+An image is a FILE starting with `jmp rel32` (byte 0 is `0xe9`); the loader
+marks it RX and jumps to it instead of the kernel. Host function `n` is a
+2-byte `jmp rel8` entry at `rdx + 2*n`, takes arguments in `rdi`, `rsi`, `rdx`,
+returns `rax` (negative on error), and preserves `rbx`, `rbp`, `rsp`,
+`r12..r15`.
 
-Both never return: they end by calling host function 0, `exit`.
+Neither images nor the kernel return: both end by calling host function 0 (`exit`).
 
-## Other platforms
+## Porting to other platforms
 
-Everything after seed0 reaches the system only through the host functions,
-and images contain no executable format. A new platform therefore needs:
+Everything after `seed0` reaches the OS only through the six host functions,
+and flat images contain no executable format. A new platform needs:
 
-| | per OS + CPU | per CPU | the same everywhere |
+| | per OS + CPU | per CPU | shared everywhere |
 |---|---|---|---|
-| hand-written | the loader and host functions | the Forth kernel (FORTH.md) | |
-| source | | `vm2arm.c` / `vm2x64.c` (VM text to machine code), the cc1 backend `cc1_arm64.c` / `cc1_x64.c` | `t.fs`, `cc_s.c`, `cc0.c`, the rest of cc1, `platform_bootstrap.c` |
+| hand-written | `loader.s` / `loader.hex` | `kernel.s` / `kernel.hex` (`stage1/FC.md`) | |
+| C source | | `vm2*.c`, `cc1_<arch>.c` | `t_cc.c`, `cc_s.c`, `cc0.c`, the rest of `cc1`, `platform_bootstrap.c` |
 
-Linux on aarch64 would reuse `arm64/forth.hex` unchanged with a Linux loader.
-Windows on x86_64 can reuse `x86_64/forth.hex`, `vm2x64.c` and `cc1_x64.c`
-unchanged with a PE loader. The same `cc0.vm` comes out of `cc_s` on every
-platform.
+Linux on aarch64 can reuse `arm64/kernel.hex`, `vm2arm.c`, and `cc1_arm64.c`
+unchanged with a Linux aarch64 loader. Windows on x86_64 can reuse
+`x86_64/kernel.hex`, `vm2x64.c`, and `cc1_x64.c` unchanged with a PE loader.
+The same `cc0.vm` is produced on every platform.

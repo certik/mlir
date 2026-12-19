@@ -1,8 +1,8 @@
 # loader.hex -- the Mach-O header and the loader of seed0, the bootstrap seed.
 #
-# Build (bootstrap.sh), with KERNEL forth or t:
-#     sed 's/[#;].*//' loader.hex ../arm64/KERNEL.hex | xxd -r -p | dd bs=16384 conv=sync
-# then append KERNEL-sig.hex the same way. Every byte is explained by the
+# Build (bootstrap.sh):
+#     sed 's/[#;].*//' loader.hex ../arm64/kernel.hex | xxd -r -p | dd bs=16384 conv=sync
+# then append sig.hex the same way. Every byte is explained by the
 # comment next to it. The code is listed instruction by instruction with its
 # offset and assembly, with the labels and comments of loader.s; a branch
 # also shows the offset it goes to.
@@ -129,7 +129,7 @@ cf fa ed fe                                      # magic MH_MAGIC_64
 
 # ---- __TEXT,__text at file offset 0x300: the loader and the host functions (loader.s); offsets are from 0x300
 # loader -- the macOS part of seed0: reads a file and runs it, and provides
-# the host functions. A kernel (stage0/arm64/forth.s or t.s) follows it
+# the host functions. The kernel (stage0/arm64/kernel.s) follows it
 # directly in seed0; see stage0/README.md.
 #
 #   seed0 FILE [ARGS...]
