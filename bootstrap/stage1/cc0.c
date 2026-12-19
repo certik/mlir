@@ -106,66 +106,21 @@ long heap_left;
 long is_enum_tk() { if (tk == T_ID) { return ldg(tkid, I_KIND) == K_ENUM; } return 0; }
 
 void init_enums() {
-    TY_VOID = 0;
-    TY_CHAR = 1;
-    TY_INT = 2;
-    TY_LONG = 3;
-    TY_STRUCT0 = 4;
-    PTR = 256;
-    T_EOF = 0;
-    T_NUM = 128;
-    T_STR = 129;
-    T_ID = 130;
-    T_EQ = 131;
-    T_NE = 132;
-    T_LE = 133;
-    T_GE = 134;
-    T_SHL = 135;
-    T_SHR = 136;
-    T_ANDAND = 137;
-    T_OROR = 138;
-    T_INC = 139;
-    T_DEC = 140;
-    T_ARROW = 141;
-    T_CHAR = 152;
-    T_INT = 153;
-    T_LONG = 154;
-    T_VOID = 155;
-    T_STRUCT = 156;
-    T_ENUM = 157;
-    T_IF = 158;
-    T_ELSE = 159;
-    T_WHILE = 160;
-    T_RETURN = 163;
-    T_BREAK = 164;
-    T_CONTINUE = 165;
-    T_SIZEOF = 166;
-    I_NAME = 0;
-    I_LEN = 1;
-    I_NEXT = 2;
-    I_TOK = 3;
-    I_KIND = 4;
-    I_TYPE = 5;
-    I_VAL = 6;
-    I_ARR = 7;
-    I_DEF = 8;
-    I_TAG = 9;
-    I_SIZE = 10;
-    K_NONE = 0;
-    K_ENUM = 1;
-    K_GLOBAL = 2;
-    K_LOCAL = 3;
-    K_FUNC = 4;
-    K_HOST = 5;
-    S_SIZE = 0;
-    S_ALIGN = 1;
-    S_MEM = 2;
-    S_NFIELDS = 3;
-    M_ID = 0;
-    M_TYPE = 1;
-    M_OFF = 2;
-    M_ARR = 3;
-    M_NEXT = 4;
+    TY_VOID = 0; TY_CHAR = 1; TY_INT = 2; TY_LONG = 3;
+    TY_STRUCT0 = 4; PTR = 256; T_EOF = 0; T_NUM = 128;
+    T_STR = 129; T_ID = 130; T_EQ = 131; T_NE = 132;
+    T_LE = 133; T_GE = 134; T_SHL = 135; T_SHR = 136;
+    T_ANDAND = 137; T_OROR = 138; T_INC = 139; T_DEC = 140;
+    T_ARROW = 141; T_CHAR = 152; T_INT = 153; T_LONG = 154;
+    T_VOID = 155; T_STRUCT = 156; T_ENUM = 157; T_IF = 158;
+    T_ELSE = 159; T_WHILE = 160; T_RETURN = 163; T_BREAK = 164;
+    T_CONTINUE = 165; T_SIZEOF = 166; I_NAME = 0; I_LEN = 1;
+    I_NEXT = 2; I_TOK = 3; I_KIND = 4; I_TYPE = 5;
+    I_VAL = 6; I_ARR = 7; I_DEF = 8; I_TAG = 9;
+    I_SIZE = 10; K_NONE = 0; K_ENUM = 1; K_GLOBAL = 2;
+    K_LOCAL = 3; K_FUNC = 4; K_HOST = 5; S_SIZE = 0;
+    S_ALIGN = 1; S_MEM = 2; S_NFIELDS = 3; M_ID = 0;
+    M_TYPE = 1; M_OFF = 2; M_ARR = 3; M_NEXT = 4;
     M_NFIELDS = 5;
 }
 
@@ -288,8 +243,7 @@ void skipspace() {
                 while (ne(ldb(q), 0) & ne(ldb(q), 10)) { q = q + 1; }
                 p = q;
             }
-        } else if (((c == ' ') | (c == 9)) | (c == 13)) {
-            p = p + 1;
+        } else if (((c == ' ') | (c == 9)) | (c == 13)) { p = p + 1;
         } else if ((c == '/') & (ldb(p + 1) == '/')) {
             while (ne(ldb(p), 0) & ne(ldb(p), 10)) { p = p + 1; }
         } else if ((c == '/') & (ldb(p + 1) == '*')) {
@@ -299,9 +253,7 @@ void skipspace() {
                 p = p + 1;
             }
             if (ldb(p)) { p = p + 2; }
-        } else {
-            more = 0;
-        }
+        } else { more = 0; }
     }
 }
 
@@ -381,29 +333,17 @@ void next() {
     p = p + 1;
     tk = c;
     n = ldb(p);
-    if ((c == '=') & (n == '=')) {
-        tk = T_EQ;
-    } else if ((c == '!') & (n == '=')) {
-        tk = T_NE;
-    } else if ((c == '<') & (n == '=')) {
-        tk = T_LE;
-    } else if ((c == '>') & (n == '=')) {
-        tk = T_GE;
-    } else if ((c == '<') & (n == '<')) {
-        tk = T_SHL;
-    } else if ((c == '>') & (n == '>')) {
-        tk = T_SHR;
-    } else if ((c == '&') & (n == '&')) {
-        tk = T_ANDAND;
-    } else if ((c == '|') & (n == '|')) {
-        tk = T_OROR;
-    } else if ((c == '+') & (n == '+')) {
-        tk = T_INC;
-    } else if ((c == '-') & (n == '-')) {
-        tk = T_DEC;
-    } else if ((c == '-') & (n == '>')) {
-        tk = T_ARROW;
-    }
+    if ((c == '=') & (n == '=')) { tk = T_EQ;
+    } else if ((c == '!') & (n == '=')) { tk = T_NE;
+    } else if ((c == '<') & (n == '=')) { tk = T_LE;
+    } else if ((c == '>') & (n == '=')) { tk = T_GE;
+    } else if ((c == '<') & (n == '<')) { tk = T_SHL;
+    } else if ((c == '>') & (n == '>')) { tk = T_SHR;
+    } else if ((c == '&') & (n == '&')) { tk = T_ANDAND;
+    } else if ((c == '|') & (n == '|')) { tk = T_OROR;
+    } else if ((c == '+') & (n == '+')) { tk = T_INC;
+    } else if ((c == '-') & (n == '-')) { tk = T_DEC;
+    } else if ((c == '-') & (n == '>')) { tk = T_ARROW; }
     if (ne(tk, c)) { p = p + 1; }
 }
 
@@ -441,15 +381,10 @@ long parse_struct();
 long basetype() {
     long t;
     if (tk == T_STRUCT) { return parse_struct(); }
-    if (tk == T_CHAR) {
-        t = TY_CHAR;
-    } else if ((tk == T_INT) | (tk == T_LONG)) {
-        t = TY_LONG;
-    } else if (tk == T_VOID) {
-        t = TY_VOID;
-    } else {
-        error(S("type expected"));
-    }
+    if (tk == T_CHAR) { t = TY_CHAR;
+    } else if ((tk == T_INT) | (tk == T_LONG)) { t = TY_LONG;
+    } else if (tk == T_VOID) { t = TY_VOID;
+    } else { error(S("type expected")); }
     next();
     while ((tk == T_INT) | (tk == T_LONG)) { next(); }
     return t;
@@ -497,11 +432,8 @@ void members(long s) {
             if (ldg(m, M_ARR)) { sz = sz * ldg(m, M_ARR); }
             stg(s, S_SIZE, ldg(s, S_SIZE) + sz);
             if (gt(talign(mt), ldg(s, S_ALIGN))) { stg(s, S_ALIGN, talign(mt)); }
-            if (last) {
-                stg(last, M_NEXT, m);
-            } else {
-                stg(s, S_MEM, m);
-            }
+            if (last) { stg(last, M_NEXT, m);
+            } else { stg(s, S_MEM, m); }
             last = m;
             if (tk == ',') {
                 next();
@@ -543,31 +475,22 @@ void rvalue() {
         if (ge(ety, TY_STRUCT0)) {
             if (ety < PTR) { error(S("struct used as a value")); }
         }
-        if (ety == TY_CHAR) {
-            cg_op(10);
-        } else {
-            cg_op(9);
-        }
+        if (ety == TY_CHAR) { cg_op(10);
+        } else { cg_op(9); }
     }
 }
 
 void load(long t) {
-    if (t == TY_CHAR) {
-        cg_op(10);
-    } else {
-        cg_op(9);
-    }
+    if (t == TY_CHAR) { cg_op(10);
+    } else { cg_op(9); }
 }
 
 void store(long t) {
     if (ge(t, TY_STRUCT0)) {
         if (t < PTR) { error(S("struct assignment is not supported")); }
     }
-    if (t == TY_CHAR) {
-        cg_op(12);
-    } else {
-        cg_op(11);
-    }
+    if (t == TY_CHAR) { cg_op(12);
+    } else { cg_op(11); }
 }
 
 void scale(long t) {
@@ -600,53 +523,29 @@ void binop(long o, long t, long rt) {
         if (ge(t, PTR)) {
             scale(t);
             ety = t;
-        } else if (ge(rt, PTR)) {
-            error(S("integer + pointer is not supported"));
-        }
-        if (o == '+') {
-            cg_op(25);
-        } else {
-            cg_op(26);
-        }
-    } else if (o == '*') {
-        cg_op(27);
-    } else if (o == '/') {
-        cg_op(28);
-    } else if (o == '%') {
-        cg_op(29);
-    } else if (o == '&') {
-        cg_op(16);
-    } else if (o == '|') {
-        cg_op(14);
-    } else if (o == '^') {
-        cg_op(15);
-    } else if (o == T_SHL) {
-        cg_op(23);
-    } else if (o == T_SHR) {
-        cg_op(24);
-    } else if (o == T_EQ) {
-        cg_op(17);
-    } else if (o == T_NE) {
-        cg_op(18);
-    } else if (o == '<') {
-        cg_op(19);
-    } else if (o == '>') {
-        cg_op(20);
-    } else if (o == T_LE) {
-        cg_op(21);
-    } else if (o == T_GE) {
-        cg_op(22);
-    } else {
-        error(S("bad operator"));
-    }
+        } else if (ge(rt, PTR)) { error(S("integer + pointer is not supported")); }
+        if (o == '+') { cg_op(25);
+        } else { cg_op(26); }
+    } else if (o == '*') { cg_op(27);
+    } else if (o == '/') { cg_op(28);
+    } else if (o == '%') { cg_op(29);
+    } else if (o == '&') { cg_op(16);
+    } else if (o == '|') { cg_op(14);
+    } else if (o == '^') { cg_op(15);
+    } else if (o == T_SHL) { cg_op(23);
+    } else if (o == T_SHR) { cg_op(24);
+    } else if (o == T_EQ) { cg_op(17);
+    } else if (o == T_NE) { cg_op(18);
+    } else if (o == '<') { cg_op(19);
+    } else if (o == '>') { cg_op(20);
+    } else if (o == T_LE) { cg_op(21);
+    } else if (o == T_GE) { cg_op(22);
+    } else { error(S("bad operator")); }
 }
 
 void varaddr(long id) {
-    if (ldg(id, I_KIND) == K_LOCAL) {
-        cg_opn(0, ldg(id, I_VAL));
-    } else {
-        cg_opl(1, ldg(id, I_VAL));
-    }
+    if (ldg(id, I_KIND) == K_LOCAL) { cg_opn(0, ldg(id, I_VAL));
+    } else { cg_opl(1, ldg(id, I_VAL)); }
     if (ldg(id, I_ARR)) {
         lv = 0;
         ety = ldg(id, I_TYPE) + PTR;
@@ -715,20 +614,14 @@ void primary() {
     } else if (tk == T_ID) {
         id = tkid;
         next();
-        if (tk == '(') {
-            call(id);
+        if (tk == '(') { call(id);
         } else if (ldg(id, I_KIND) == K_ENUM) {
             cg_opn(1, ldg(id, I_VAL));
             ety = TY_LONG;
             lv = 0;
-        } else if ((ldg(id, I_KIND) == K_LOCAL) | (ldg(id, I_KIND) == K_GLOBAL)) {
-            varaddr(id);
-        } else {
-            error(S("undeclared identifier"));
-        }
-    } else {
-        error(S("expression expected"));
-    }
+        } else if ((ldg(id, I_KIND) == K_LOCAL) | (ldg(id, I_KIND) == K_GLOBAL)) { varaddr(id);
+        } else { error(S("undeclared identifier")); }
+    } else { error(S("expression expected")); }
 }
 
 void member(long t) {
@@ -764,19 +657,13 @@ void postincdec(long o) {
     load(t);
     cg_op(13);
     cg_opn(1, step);
-    if (o == T_INC) {
-        cg_op(25);
-    } else {
-        cg_op(26);
-    }
+    if (o == T_INC) { cg_op(25);
+    } else { cg_op(26); }
     store(t);
     cg_op(13);
     cg_opn(1, step);
-    if (o == T_INC) {
-        cg_op(26);
-    } else {
-        cg_op(25);
-    }
+    if (o == T_INC) { cg_op(26);
+    } else { cg_op(25); }
     if (t == TY_CHAR) { sext8(); }
     ety = t;
     lv = 0;
@@ -810,9 +697,7 @@ void postfix_rest() {
         } else if ((tk == T_INC) | (tk == T_DEC)) {
             postincdec(tk);
             next();
-        } else {
-            more = 0;
-        }
+        } else { more = 0; }
     }
 }
 
@@ -908,11 +793,8 @@ void binary(long minprec) {
         rvalue();
         if ((o == T_ANDAND) | (o == T_OROR)) {
             l = newlabel();
-            if (o == T_ANDAND) {
-                cg_opl(4, l);
-            } else {
-                cg_opl(5, l);
-            }
+            if (o == T_ANDAND) { cg_opl(4, l);
+            } else { cg_opl(5, l); }
             binary(prec(o) + 1);
             rvalue();
             cg_label(l);
@@ -1023,11 +905,8 @@ void block() {
     next();
     while (ne(tk, '}')) {
         if (tk == T_EOF) { error(S("} expected")); }
-        if (istype()) {
-            localdecl();
-        } else {
-            stmt();
-        }
+        if (istype()) { localdecl();
+        } else { stmt(); }
     }
     next();
     unscope(n);
@@ -1048,8 +927,7 @@ void stmt() {
     long sc;
     sb = brk_label;
     sc = cont_label;
-    if (tk == '{') {
-        block();
+    if (tk == '{') { block();
     } else if (tk == T_IF) {
         next();
         l1 = newlabel();
@@ -1062,9 +940,7 @@ void stmt() {
             next();
             stmt();
             cg_label(l2);
-        } else {
-            cg_label(l1);
-        }
+        } else { cg_label(l1); }
     } else if (tk == T_WHILE) {
         next();
         cont_label = newlabel();
@@ -1093,8 +969,7 @@ void stmt() {
         if (not(cont_label)) { error(S("continue outside a loop")); }
         cg_opl(2, cont_label);
         expect(';', S("; expected"));
-    } else if (tk == ';') {
-        next();
+    } else if (tk == ';') { next();
     } else {
         expr();
         lv = 0;
@@ -1113,13 +988,9 @@ long constexpr() {
         next();
     }
     v = 0;
-    if (tk == T_NUM) {
-        v = tkval;
-    } else if (is_enum_tk()) {
-        v = ldg(tkid, I_VAL);
-    } else {
-        error(S("constant expected"));
-    }
+    if (tk == T_NUM) { v = tkval;
+    } else if (is_enum_tk()) { v = ldg(tkid, I_VAL);
+    } else { error(S("constant expected")); }
     next();
     if (neg) { return 0 - v; }
     return v;
@@ -1166,8 +1037,7 @@ void function(long id, long t) {
     next();
     n = 0;
     while (ne(tk, ')')) {
-        if ((tk == T_VOID) & (ldb(p) == ')')) {
-            next();
+        if ((tk == T_VOID) & (ldb(p) == ')')) { next();
         } else {
             t = ptrs(basetype());
             if (ne(tk, T_ID)) { error(S("parameter name expected")); }
@@ -1236,8 +1106,7 @@ void toplevel() {
     long id;
     long more;
     while (ne(tk, T_EOF)) {
-        if (tk == T_ENUM) {
-            enumdecl();
+        if (tk == T_ENUM) { enumdecl();
         } else {
             bt = basetype();
             more = ne(tk, ';');
@@ -1252,8 +1121,7 @@ void toplevel() {
                     more = 0;
                 } else {
                     global(id, t);
-                    if (tk == ',') {
-                        next();
+                    if (tk == ',') { next();
                     } else {
                         expect(';', S("; expected"));
                         more = 0;
