@@ -2,7 +2,7 @@
 
 A small stack machine, in the spirit of Robert Swierczek's
 [c4](https://github.com/rswier/c4). It is the target of the first C
-compilers: `cc_s` and `cc0` compile to VM programs, written as text so that
+compilers: `cc0` compiles C0 to VM programs, written as text so that
 they can be read. No VM interpreter is needed: `vm2arm.c` and `vm2x64.c`
 (T programs, see `T.md`) translate every operation into a fixed sequence of
 aarch64 or x86_64 instructions of an image that seed0 runs. A new architecture
@@ -93,7 +93,7 @@ A C program declares them as
     long host_close(long fd);
     char *host_alloc(long n);
 
-`cc_s` and `cc0` compile calls to them into `SYS n`, which `vm2arm` / `vm2x64`
+`cc0` compiles calls to them into `SYS n`, which `vm2arm` / `vm2x64`
 turn into a call through seed0's table; `cc1` calls the table directly.
 `host_libc.c` implements them for an ordinary C compiler.
 
@@ -118,7 +118,7 @@ to writable memory of their own, so a label followed by data is a data label,
 which must be defined before `IMM @N` uses it. The compilers keep data
 words 8-byte aligned: a string is padded with `'0` bytes.
 
-Example: `cc_s` compiles
+Example: `cc0` compiles
 
     long host_write(long fd, char *buf, long n);
     long sq(long x) { return x * x; }
@@ -140,8 +140,7 @@ the code, behind a jump.
 
 | file | what |
 |------|------|
-| `cc_s.c` | the seed compiler: L0 (a small C subset, see the file) to VM text. Written in T, run by seed0. |
-| `cc0.c` | C0 (the subset `cc1` is written in, see the file) to VM text. Written in L0. |
+| `cc0.c` | C0 (the subset `cc1` is written in, see the file) to VM text. Written in T, run by seed0. |
 | `vm2arm.c` | VM text to an aarch64 image. Written in T, run by seed0. |
 | `vm2x64.c` | VM text to an x86_64 image. Written in T, run by seed0. |
 | `host_libc.c` | the host functions on top of libc, to build `cc0.c` and cc1 with an ordinary C compiler |

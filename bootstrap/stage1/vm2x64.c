@@ -15,7 +15,7 @@
 // and placed after the code; at start up, the code at label 0 copies it to
 // newly allocated memory at r15, and `IMM @N` of a data label N becomes
 // r15 + (the offset of N in the data). A data label must be defined before
-// its first use, which is what cc_s and cc0 do.
+// its first use, which is what cc0 does.
 #include "t.h"
 
 void emit(long b);

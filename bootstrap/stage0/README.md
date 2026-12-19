@@ -69,7 +69,7 @@ and flat images contain no executable format. A new platform needs:
 | | per OS + CPU | per CPU | shared everywhere |
 |---|---|---|---|
 | hand-written | `loader.s` / `loader.hex` | `kernel.s` / `kernel.hex` (`stage1/FC.md`) | |
-| C source | | `vm2*.c`, `cc1_<arch>.c` | `t_cc.c`, `cc_s.c`, `cc0.c`, the rest of `cc1`, `platform_bootstrap.c` |
+| C source | | `vm2*.c`, `cc1_<arch>.c` | `t_cc.c`, `cc0.c`, the rest of `cc1`, `platform_bootstrap.c` |
 
 Linux on aarch64 can reuse `arm64/kernel.hex`, `vm2arm.c`, and `cc1_arm64.c`
 unchanged with a Linux aarch64 loader. Windows on x86_64 can reuse

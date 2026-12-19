@@ -12,9 +12,7 @@
 #   stage0/<os-cpu>/loader.hex + stage0/<cpu>/kernel.hex
 #                           --sed|xxd|dd->  seed0  (runs native images or stage1/t_cc.c)
 #   stage1/t_cc.c           (compiles and runs a T program on seed0; also valid C11 via fc.h)
-#   stage1/cc0.c            --cc_s----->  cc0.vm  (cc_s.c: L0 -> VM text, a T program)
-#   cc0.vm                  --vm2*----->  cc0     (vm2arm.c / vm2x64.c: VM text -> native image, a T program)
-#                                                                       check: tests/c0_features.c
+#   stage1/cc0.c            (C0 -> VM text, a T program)                check: tests/c0_features.c
 #   stage2/cc1_*.c          --cc0------>  cc1.vm  --vm2*--->  cc1a
 #   stage2/cc1_*.c          --cc1a----->  cc1     (native)              check: tests, cc1 fixpoint
 #   tinyc sources           --cc1------>  tinyc0  (flat image)
@@ -87,10 +85,8 @@ T() { "$SEED" "$B/stage1/t_cc.c" "$@"; }
 v2n() { T "$VM2" < "$1" > "$2"; }
 
 # ---------------------------------------------------------------- stage 1
-say "cc0: compile stage1/cc0.c with cc_s, translate it with $(basename "$VM2") (T programs, run by seed0 + t_cc.c)"
-T "$B/stage1/cc_s.c" < "$B/stage1/cc0.c" > "$O/cc0.vm"
-v2n "$O/cc0.vm" "$O/cc0"
-"$SEED" "$O/cc0" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
+say "cc0: test stage1/cc0.c + $(basename "$VM2") on tests/c0_features.c (T programs, run by seed0 + t_cc.c)"
+T "$B/stage1/cc0.c" < "$B/tests/c0_features.c" > "$O/c0_features.vm"
 v2n "$O/c0_features.vm" "$O/c0_features"
 set +e
 "$SEED" "$O/c0_features" > "$O/c0_features.out"
@@ -104,7 +100,7 @@ CC1_SRC="defs proto util lex pp type parse gen $CC1_ARCH main"
 : > "$O/cc1_all.c"
 for f in $CC1_SRC; do cat "$B/stage2/cc1_$f.c" >> "$O/cc1_all.c"; done
 say "cc1: compile stage2/cc1_*.c with cc0, translate with $(basename "$VM2") (cc1a)"
-"$SEED" "$O/cc0" < "$O/cc1_all.c" > "$O/cc1.vm"
+T "$B/stage1/cc0.c" < "$O/cc1_all.c" > "$O/cc1.vm"
 v2n "$O/cc1.vm" "$O/cc1a"
 
 say "cc1: cc1a compiles cc1 to native code"

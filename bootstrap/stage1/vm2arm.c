@@ -14,7 +14,7 @@
 // and placed after the code; at start up, the code at label 0 copies it to
 // newly allocated memory at x28, and `IMM @N` of a data label N becomes
 // x28 + (the offset of N in the data). A data label must be defined before
-// its first use, which is what cc_s and cc0 do.
+// its first use, which is what cc0 does.
 //
 // Each instruction is written as its 4 bytes in hex, in memory order (little
 // endian): "408f1ff8" is the instruction 0xf81f8f40.
