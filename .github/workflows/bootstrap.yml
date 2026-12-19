@@ -31,3 +31,6 @@ jobs:
 
       - name: Verify clang diverse double-compiling
         run: sh bootstrap/dev/check_with_clang.sh
+
+      - name: Verify tinyc1 matches clang-built tinyc (DDC)
+        run: sh bootstrap/dev/check_ddc_tinyc.sh
