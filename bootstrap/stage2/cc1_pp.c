@@ -229,7 +229,6 @@ struct Macro *find_macro(struct Token *t) {
     struct Macro *m;
     if (t->kind != TK_IDENT) return 0;
     m = t->name->macro;
-    if (m && m->deleted) return 0;
     return m;
 }
 
@@ -965,6 +964,7 @@ struct Token *preprocess2(struct Token *t) {
         if (d == pp_pragma) {
             t = t->next;
             if (t->kind == TK_IDENT && t->name == pp_once) {
+                if (g_nonce >= 65536) fatal("too many #pragma once files");
                 g_once_files[g_nonce] = start->file->name;
                 g_nonce++;
             }

@@ -26,10 +26,12 @@ int main(int argc, char **argv) {
     while (i < argc) {
         a = argv[i];
         if (a[0] == '-' && a[1] == 'I') {
+            if (g_nincdirs >= 256) fatal("too many -I directories");
             if (a[2]) g_incdirs[g_nincdirs] = a + 2;
             else { i++; if (i >= argc) usage(); g_incdirs[g_nincdirs] = argv[i]; }
             g_nincdirs++;
         } else if (a[0] == '-' && a[1] == 'D') {
+            if (ndefs >= 256) fatal("too many -D definitions");
             if (a[2]) defs[ndefs] = a + 2;
             else { i++; if (i >= argc) usage(); defs[ndefs] = argv[i]; }
             ndefs++;
@@ -40,6 +42,7 @@ int main(int argc, char **argv) {
         } else if (a[0] == '-') {
             usage();
         } else {
+            if (nfiles >= 1024) fatal("too many input files");
             files[nfiles] = a;
             nfiles++;
         }

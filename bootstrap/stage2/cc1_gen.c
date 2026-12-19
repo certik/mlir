@@ -569,10 +569,118 @@ void emit_globals() {
     }
 }
 
+// ---------------------------------------------- shared backend state & linker
+
+struct Buf *g_code;
+long *g_label_pos;        // label id -> code offset
+long g_label_cap;
+struct Fixup *g_fixups;   // symbol references, resolved at link time
+long *g_bfix_at;          // branch fixups of the current function
+long *g_bfix_label;
+long g_nbfix;
+long g_header_off;
+
+long here() { return g_code->len; }
+
+void ir_label(long id) {
+    if (id >= g_label_cap) fatal("too many labels");
+    g_label_pos[id] = here();
+}
+
+void add_fixup(long kind, struct Sym *sym, long addend) {
+    struct Fixup *f;
+    f = (struct Fixup *)rt_alloc(sizeof(struct Fixup));
+    f->at = here();
+    f->kind = kind;
+    f->sym = sym;
+    f->addend = addend;
+    f->next = g_fixups;
+    g_fixups = f;
+}
+
+void link_and_write(char *out) {
+    struct Fixup *f;
+    struct Sym *s;
+    long target;
+    long d;
+    long fd;
+    long reloc_off;
+    long nrel;
+    struct Reloc *r;
+    long init_off;
+    long ok;
+    long w;
+    ok = 1;
+    f = g_fixups;
+    while (f) {
+        s = f->sym;
+        if (!s->defined) {
+            eputs("cc1: undefined symbol: ");
+            if (s->name) eputs(s->name->s);
+            eputs("\n");
+            ok = 0;
+            f = f->next;
+            continue;
+        }
+        target = s->offset + f->addend;
+        if (f->kind == FX_BL && !s->is_func) {
+            eputs("cc1: call of a non-function: ");
+            eputs(s->name->s);
+            eputs("\n");
+            ok = 0;
+        }
+        arch_patch_fixup(f, target);
+        f = f->next;
+    }
+    if (!ok) host_exit(1);
+    // relocation table
+    while (here() % 16) buf_put1(g_code, 0);
+    reloc_off = here();
+    nrel = 0;
+    r = g_data_relocs;
+    while (r) {
+        s = r->sym;
+        if (!s->defined) {
+            eputs("cc1: undefined symbol in initializer: ");
+            if (s->name) eputs(s->name->s);
+            eputs("\n");
+            host_exit(1);
+        }
+        set8(g_data->data + r->offset, s->offset + r->addend);
+        buf_put8(g_code, r->offset * 2 + (s->is_func != 0));
+        nrel++;
+        r = r->next;
+    }
+    while (here() % 16) buf_put1(g_code, 0);
+    init_off = here();
+    buf_reserve(g_code, g_data->len + 16);
+    memcpy0(g_code->data + g_code->len, g_data->data, g_data->len);
+    g_code->len = g_code->len + g_data->len;
+    set8(g_code->data + g_header_off, g_data->len + 16);
+    set8(g_code->data + g_header_off + 8, init_off);
+    set8(g_code->data + g_header_off + 16, g_data->len);
+    set8(g_code->data + g_header_off + 24, reloc_off);
+    set8(g_code->data + g_header_off + 32, nrel);
+    fd = host_open(out, 1);
+    if (fd < 0) fatal("cannot open the output file");
+    d = 0;
+    while (d < g_code->len) {
+        w = host_write(fd, g_code->data + d, g_code->len - d);
+        if (w <= 0) fatal("write error");
+        d = d + w;
+    }
+    host_close(fd);
+}
+
 void gen_init() {
     g_data = buf_new(4194304);
     // the first data word is reserved for the backend's start up code
     buf_put8(g_data, 0);
     buf_put8(g_data, 0);
+    g_code = buf_new(16777216);
+    g_label_cap = 16777216;
+    g_label_pos = (long *)rt_alloc(8 * g_label_cap);
+    g_bfix_at = (long *)rt_alloc(8 * 4194304);
+    g_bfix_label = (long *)rt_alloc(8 * 4194304);
     arch_init();
 }
