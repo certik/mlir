@@ -41,10 +41,15 @@ static void m(void) {
     if (n_ == 0) _exit((int)a_);
     else if (n_ == 1) r_ = read((int)a_, (void *)b_, (size_t)c_);
     else if (n_ == 2) r_ = write((int)a_, (const void *)b_, (size_t)c_);
-    else if (n_ == 3) r_ = open((const char *)a_, O_RDONLY, 0);
+    else if (n_ == 3) r_ = b_ ? open((const char *)a_, O_WRONLY | O_CREAT | O_TRUNC, 0644)
+                              : open((const char *)a_, O_RDONLY);
     else if (n_ == 4) r_ = close((int)a_);
-    else if (n_ == 5) r_ = (long)mmap(0, (size_t)a_, PROT_READ | PROT_WRITE,
-                                      MAP_PRIVATE | MAP_ANON, -1, 0);
+    else if (n_ == 5) {
+        void *p_ = mmap(0, (size_t)a_, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p_ == MAP_FAILED) _exit(111);
+        r_ = (long)p_;
+    }
     LIT((unsigned long)r_);
 }
 
