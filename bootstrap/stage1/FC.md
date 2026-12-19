@@ -78,7 +78,7 @@ table**. Immediate words (`flag = 1`) are `'q'`..`'t'`.
 | `j` | `<` | `( x y -- f )` | signed `<`: `1` if `x < y`, else `0` |
 | `k` | `>r` | `( x -- )` | move top of data stack to return stack |
 | `l` | `r>` | `( -- x )` | move top of return stack to data stack |
-| `m` | `sys` | `( n a b c -- r )` | call host function `n` with `a, b, c` (see `VM.md`) |
+| `m` | `sys` | `( n a b c -- r )` | call host function `n` with `a, b, c` (see `stage0/README.md`) |
 | `n` | `return` | `( -- )` | return from current function thread |
 | `o` | `exec` | `( xt -- )` | execute the word at `xt` |
 | `p` | `void` (`:`) | `( -- )` | start defining the next word at `here`, set `state = 1` |

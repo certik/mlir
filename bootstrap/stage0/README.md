@@ -36,7 +36,7 @@ register convention as a native image.
 |---|---|
 | `x0` | `argc - 1` |
 | `x1` | `&argv[1]`: arguments starting at FILE (`argv[0]` is FILE), NULL-terminated |
-| `x2` | host function table: function `n` is at `x2 + 4*n` (see `stage1/VM.md`) |
+| `x2` | host function table: function `n` is at `x2 + 4*n` (see below) |
 | `x3` | FILE, followed by zero bytes, at the start of 1 GiB of RW memory |
 
 An image is a FILE starting with an aarch64 `b` instruction (byte 3 is `0x14`);
@@ -50,7 +50,7 @@ only `x0..x5`, `x16`, `x30`, and flags.
 |---|---|
 | `rdi` | `argc - 1` |
 | `rsi` | `&argv[1]`: arguments starting at FILE (`argv[0]` is FILE), NULL-terminated |
-| `rdx` | host function table: function `n` is at `rdx + 2*n` (see `stage1/VM.md`) |
+| `rdx` | host function table: function `n` is at `rdx + 2*n` (see below) |
 | `rcx` | FILE, followed by zero bytes, at the start of 1 GiB of RW memory |
 
 An image is a FILE starting with `jmp rel32` (byte 0 is `0xe9`); the loader
@@ -61,6 +61,19 @@ returns `rax` (negative on error), and preserves `rbx`, `rbp`, `rsp`,
 
 Neither images nor the kernel return: both end by calling host function 0 (`exit`).
 
+## Host functions
+
+Calls always pass three arguments (unused ones are 0); errors return negative values.
+
+| `n` | function | semantics |
+|---|---|---|
+| 0 | `exit(code)` | exit process (does not return) |
+| 1 | `read(fd, buf, n)` | bytes read, `0` at EOF |
+| 2 | `write(fd, buf, n)` | bytes written |
+| 3 | `open(path, mode)` | fd; mode `0`: read, `1`: write (create/truncate, `0644`) |
+| 4 | `close(fd)` | close fd |
+| 5 | `alloc(n)` | address of `n` zero bytes (exits 111 on failure) |
+
 ## Porting to other platforms
 
 Everything after `seed0` reaches the OS only through the six host functions,
@@ -69,9 +82,9 @@ and flat images contain no executable format. A new platform needs:
 | | per OS + CPU | per CPU | shared everywhere |
 |---|---|---|---|
 | hand-written | `loader.s` / `loader.hex` | `kernel.s` / `kernel.hex` (`stage1/FC.md`) | |
-| C source | | `vm2*.c`, `cc1_<arch>.c` | `t_cc.c`, `cc0.c`, the rest of `cc1`, `platform_bootstrap.c` |
+| C source | | `cc0_<arch>.c`, `cc1_<arch>.c` | `t_cc.c`, `cc0.c`, the rest of `cc1`, `platform_bootstrap.c` |
 
-Linux on aarch64 can reuse `arm64/kernel.hex`, `vm2arm.c`, and `cc1_arm64.c`
+Linux on aarch64 can reuse `arm64/kernel.hex`, `cc0_arm64.c`, and `cc1_arm64.c`
 unchanged with a Linux aarch64 loader. Windows on x86_64 can reuse
-`x86_64/kernel.hex`, `vm2x64.c`, and `cc1_x64.c` unchanged with a PE loader.
+`x86_64/kernel.hex`, `cc0_x64.c`, and `cc1_x64.c` unchanged with a PE loader.
 The same `cc0.vm` is produced on every platform.

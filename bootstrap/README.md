@@ -25,12 +25,11 @@ at every step (diverse double compiling).
 | step | input (in this directory) | built by | output | check |
 |---|---|---|---|---|
 | 0 | `stage0/<os-cpu>/loader.hex` + `stage0/<cpu>/kernel.hex` (+ `sig.hex` on macOS) | `sed`, `xxd`, `dd` | `seed0`: runs flat native images or `stage1/t_cc.c` | exit 111 check; macOS verifies SHA-256 page hashes |
-| 1 | `stage2/cc1_*.c` (~6.5k lines per arch; ~7.2k total of C0) | `cc0.c` (1.8k lines of T, run by `seed0` + `stage1/t_cc.c`) | `cc1.vm`, VM text | `tests/c0_features.c`; `clang` twin matches byte for byte |
-| 2 | `cc1.vm` | `vm2x64.c` / `vm2arm.c` (~450 lines of T, run by `seed0` + `stage1/t_cc.c`) | `cc1a`, native | `clang` twin matches byte for byte |
-| 3 | `stage2/cc1_*.c` | `cc1a` | `cc1`, native C11 compiler | `tests/cc1_basic.c`; `cc1 == cc1b` fixpoint |
-| 4 | `tinyc` + `corec` (~100k lines of C) | `cc1` | `tinyc0`, flat image run by `seed0` | |
-| 5 | `tinyc` + `corec` | `tinyc0` | `tinyc1`, native ELF / Mach-O | |
-| 6 | `tinyc` + `corec` | `tinyc1` | `tinyc2`, native ELF / Mach-O | `tinyc1 == tinyc2` |
+| 1 | `stage2/cc1_*.c` (~6.5k lines per arch; ~7.1k total of C0) | `cc0_<arch>.c` + `cc0.c` (~1.5k lines of T, run by `seed0` + `stage1/t_cc.c`) | `cc1a`, native | `tests/c0_features.c`; `clang` twin matches byte for byte |
+| 2 | `stage2/cc1_*.c` | `cc1a` | `cc1`, native C11 compiler | `tests/cc1_basic.c`; `cc1 == cc1b` fixpoint |
+| 3 | `tinyc` + `corec` (~100k lines of C) | `cc1` | `tinyc0`, flat image run by `seed0` | |
+| 4 | `tinyc` + `corec` | `tinyc0` | `tinyc1`, native ELF / Mach-O | |
+| 5 | `tinyc` + `corec` | `tinyc1` | `tinyc2`, native ELF / Mach-O | `tinyc1 == tinyc2` |
 
 `seed0` is the only hand-written machine code in the entire chain. **Every
 file after `seed0` is valid C11 source code** (with zero `#ifdef`s in Stage 1)
@@ -67,21 +66,17 @@ Each stage increases the C subset one small step at a time:
   `return`, binary operators `+ - * / & | < ==`, literals, and built-ins `ld`,
   `st`, `ldb`, `stb`, `S`, `sys`. Every T program also compiles with `clang`
   using `stage1/t.h`.
-* **cc0** (`stage1/cc0.c`, 1.6k lines of T) compiles **C0** (structs, arrays,
-  `while`, `break`, `continue`, postfix `++`/`--`, `?:`, block scoping, and
-  hex literals) to **VM text**: a c4-style stack machine with 31 operations
-  (`stage1/VM.md`).
-* **vm2x64 / vm2arm** (`stage1/vm2x64.c`, 433 lines; `stage1/vm2arm.c`, 472
-  lines, both written in T) translate VM text directly into a flat x86_64 or
-  aarch64 image, expanding each VM operation to a fixed instruction sequence
-  and resolving labels in memory. No VM interpreter or assembler is needed.
-* **cc1** (`stage2/cc1_*.c`, ~6.5k lines per arch, ~7.2k total of C0) is a C11 compiler with its own
+* **cc0** (`stage1/cc0.c`, 1.35k lines of T, paired with a ~190-line direct
+  native emitter `stage1/cc0_x64.c` or `stage1/cc0_arm64.c`) compiles **C0**
+  (structs, arrays, `while`, `break`, `continue`, postfix `++`/`--`, `?:`,
+  block scoping, and hex literals) directly to a flat native image (`cc1a`).
+* **cc1** (`stage2/cc1_*.c`, ~6.5k lines per arch, ~7.1k total of C0) is a C11 compiler with its own
   assembler and linker, capable of compiling `tinyc`, `corec`, and
   `corec-stdlib`. Its code generator (`cc1_gen.c`) emits a stack-machine IR
   and a target backend (`cc1_x64.c` or `cc1_arm64.c`) lowers it directly to
-  native machine code. `cc0` compiles `cc1` to `cc1.vm`, `vm2*` turns it into
-  native `cc1a`, `cc1a` compiles `cc1` with its own backend to produce `cc1`,
-  and `cc1` compiles itself to `cc1b` (`cc1 == cc1b`).
+  native machine code. `cc0` compiles `cc1` directly to native `cc1a`, `cc1a`
+  compiles `cc1` with its own backend to produce `cc1`, and `cc1` compiles
+  itself to `cc1b` (`cc1 == cc1b`).
 * **tinyc0** is `tinyc` + `corec` compiled by `cc1` and linked with
   `platform_bootstrap.c` (a `corec` platform layer over the six host
   functions). `tinyc0` compiles `tinyc` into a standalone ELF/Mach-O
@@ -90,13 +85,11 @@ Each stage increases the C subset one small step at a time:
 ## What is compiled and what is interpreted
 
 Every program in the chain is a flat native image that `seed0` loads and runs,
-except three: `t_cc.c`, `cc0.c`, and `vm2*.c` are compiled to threaded code in
-memory by `seed0` / `t_cc.c` and executed directly. Nothing interprets VM text:
-`vm2x64` / `vm2arm` translates it straight to native machine code.
+except two: `t_cc.c` and `cc0_<arch>.c + cc0.c` are compiled to threaded code
+in memory by `seed0` / `t_cc.c` and executed directly.
 
 ```
-seed0 + t_cc.c runs cc0.c:    cc1_*.c   -> cc1.vm     (C0 source -> VM text)
-seed0 + t_cc.c runs vm2*.c:   cc1.vm    -> cc1a       (VM text -> native cc1)
+seed0 + t_cc.c runs cc0:      cc1_*.c   -> cc1a       (C0 source -> native cc1)
 cc1a:                         cc1_*.c   -> cc1        (cc1 rebuilt with its own backend)
 cc1:                          cc1_*.c   -> cc1b       check: cc1b == cc1
 cc1:                          tinyc     -> tinyc0 -> tinyc1 -> tinyc2
@@ -106,9 +99,8 @@ cc1:                          tinyc     -> tinyc0 -> tinyc1 -> tinyc2
 |---|---|---|
 | `seed0` | hand-written hex (`sed`, `xxd`, `dd`) | runs native images; compiles & runs `t_cc.c` |
 | `t_cc.c` | compiled to threaded code by `seed0` | compiles T programs to threaded code and runs them |
-| `cc0.c` | compiled to threaded code by `t_cc.c` | compiles C0 to VM text |
-| `vm2x64.c` / `vm2arm.c` | compiled to threaded code by `t_cc.c` | translates VM text to a native image |
-| `cc1a` | `cc0`, then `vm2*` | native; C11 compiler (simple VM expansion) |
+| `cc0_<arch>.c` + `cc0.c` | compiled to threaded code by `t_cc.c` | compiles C0 directly to a native image |
+| `cc1a` | `cc0` | native; C11 compiler |
 | `cc1` | `cc1a` | native; C11 compiler compiled by its own backend |
 | `tinyc0`, `tinyc1`, `tinyc2` | `cc1`, `tinyc0`, `tinyc1` | native C compilers |
 
@@ -122,11 +114,11 @@ You have to trust the OS kernel (and `dyld` on macOS), `/bin/sh`, `sed`,
   `loader.hex` and `kernel.hex` list every instruction with its offset,
   assembly, and branch targets. On macOS, `sig.hex` lists the SHA-256 page
   hashes with the `shasum -a 256` commands to verify them.
-* Everything after `seed0` is portable C11 source (`t_cc.c`, `cc0.c`,
-  `vm2*.c`, `cc1_*.c`, `tinyc`). Running `sh bootstrap/dev/check_with_clang.sh`
+* Everything after `seed0` is portable C11 source (`t_cc.c`, `cc0_<arch>.c`,
+  `cc0.c`, `cc1_*.c`, `tinyc`). Running `sh bootstrap/dev/check_with_clang.sh`
   after `bootstrap.sh` compiles every one of those stages with `clang` and
-  checks that every intermediate artifact (`cc1.vm`, `cc1a`, `cc1`,
-  `tinyc0.bin`) is byte-identical.
+  checks that every intermediate artifact (`cc1a`, `cc1`, `tinyc0.bin`) is
+  byte-identical.
 
 ## Image format and calling conventions
 
@@ -134,7 +126,6 @@ You have to trust the OS kernel (and `dyld` on macOS), `/bin/sh`, `sed`,
   offset 0 (see `stage0/README.md` for exact entry registers on arm64 and
   x86_64). Host functions are accessed through the table pointer passed in
   `x2` (arm64) or `rdx` (x86_64).
-* VM programs are described in `stage1/VM.md`.
 * `cc1` images start with a jump to `start` followed by a 48-byte header
   giving data size, initial data offset/length, and relocation table
   offset/count. The startup code allocates data, copies initial data, applies
@@ -170,12 +161,11 @@ You have to trust the OS kernel (and `dyld` on macOS), `/bin/sh`, `sed`,
     stage1/FC.md                     the stack-based C subset executed by seed0
     stage1/fc.h                      C11 runtime header for t_cc.c (clang verification)
     stage1/t_cc.c                    T compiler written in stack-based C (280 lines)
-    stage1/T.md                      T, the language of cc0.c and vm2*.c
+    stage1/T.md                      T, the language of cc0.c and cc0_<arch>.c
     stage1/t.h                       C11 runtime header for T programs (clang verification)
     stage1/cc0.c                     C0 compiler, written in T
-    stage1/vm2x64.c                  VM text -> x86_64 image, written in T
-    stage1/vm2arm.c                  VM text -> aarch64 image, written in T
-    stage1/VM.md                     the VM, its text format, and the host functions
+    stage1/cc0_x64.c                 x86_64 direct code generator for cc0, written in T
+    stage1/cc0_arm64.c               aarch64 direct code generator for cc0, written in T
     stage1/host_libc.c               host functions over libc for clang builds of cc1
     stage2/cc1_*.c                   C11 compiler written in C0 (x64 and arm64 backends)
     stage2/cc1_proto.c               generated prototypes (dev/mkproto.py)
@@ -192,10 +182,9 @@ the VM follow Robert Swierczek's [c4](https://github.com/rswier/c4).
 
 * After changing `cc1_*.c`, run `python3 bootstrap/dev/mkproto.py` (updates
   `cc1_proto.c`) and `bootstrap/dev/build_cc1_host.sh` for a fast clang build.
-* After changing `t_cc.c`, `cc0.c`, or `vm2*.c`, test directly with
+* After changing `t_cc.c`, `cc0.c`, or `cc0_<arch>.c`, test directly with
   `clang -O1 -fwrapv`, then run `sh bootstrap/bootstrap.sh`.
 * After changing `loader.s` or `kernel.s`, run `python3 bootstrap/dev/mkseed.py`
   to regenerate the annotated `.hex` files (and `sig.hex` on macOS).
 * Run `sh bootstrap/dev/check_with_clang.sh` after `bootstrap.sh` to verify
-  that clang-built `t_cc`, `cc0`, `vm2*`, and `cc1` all produce
-  byte-identical outputs.
+  that clang-built `t_cc`, `cc0`, and `cc1` all produce byte-identical outputs.

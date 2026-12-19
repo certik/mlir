@@ -1,8 +1,7 @@
-// cc0.c -- compiles C0 to VM text (see VM.md). Written in T (see T.md):
-//
+// cc0.c -- compiles C0 directly to a native image via cc0_x64.c or cc0_arm64.c.
+// Written in T (see T.md); concatenated after cc0_<arch>.c.
 //     seed0 stage1/t_cc.c stage1/cc0.c < PROGRAM.c > PROGRAM.vm
 //
-#include "t.h"
 
 // Helpers for T (no !=, <=, >=, >, !, %, or scaled long[] indexing).
 long not(long x) { return x == 0; }
@@ -101,8 +100,6 @@ long brk_label;
 long cont_label;
 long ety;
 long lv;
-long obuf;
-long olen;
 long heap;
 long heap_left;
 
@@ -172,54 +169,15 @@ void init_enums() {
     M_NFIELDS = 5;
 }
 
-void flush() {
-    long n;
-    long w;
-    n = 0;
-    while (n < olen) {
-        w = sys(2, 1, obuf + n, olen - n);
-        if (le(w, 0)) {
-            sys(0, 2, 0, 0);
-        }
-        n = n + w;
-    }
-    olen = 0;
+void eputc(long c) { stb(cg_tmp, c); sys(2, 2, cg_tmp, 1); }
+void eputs(long s) { while (ldb(s)) { eputc(ldb(s)); s = s + 1; } }
+void eputn(long n) {
+    if (n < 0) { eputc(45); n = 0 - n; }
+    if (ge(n, 10)) { eputn(n / 10); }
+    eputc(48 + mod(n, 10));
 }
-
-void out(long c) {
-    stb(obuf + olen, c);
-    olen = olen + 1;
-    if (olen == 65536) {
-        flush();
-    }
-}
-
-void outs(long s) {
-    while (ldb(s)) {
-        out(ldb(s));
-        s = s + 1;
-    }
-}
-
-void outn(long n) {
-    if (n < 0) {
-        out('-');
-        n = 0 - n;
-    }
-    if (ge(n, 10)) {
-        outn(n / 10);
-    }
-    out('0' + mod(n, 10));
-}
-
 void error(long msg) {
-    flush();
-    outs(S("cc0: line "));
-    outn(line);
-    outs(S(": "));
-    outs(msg);
-    out(10);
-    sys(2, 2, obuf, olen);
+    eputs(S("cc0: line ")); eputn(line); eputs(S(": ")); eputs(msg); eputc(10);
     sys(0, 1, 0, 0);
 }
 
@@ -228,13 +186,9 @@ long alloc(long n) {
     n = ((n + 7) / 8) * 8;
     if (gt(n, heap_left)) {
         heap_left = 67108864;
-        if (gt(n, heap_left)) {
-            heap_left = n;
-        }
+        if (gt(n, heap_left)) { heap_left = n; }
         heap = sys(5, heap_left, 0, 0);
-        if (not(heap)) {
-            error(S("out of memory"));
-        }
+        if (not(heap)) { error(S("out of memory")); }
     }
     m = heap;
     heap = heap + n;
@@ -242,30 +196,7 @@ long alloc(long n) {
     return m;
 }
 
-void op(long s) {
-    outs(s);
-    out(' ');
-}
-
-void opn(long s, long n) {
-    outs(s);
-    out(' ');
-    outn(n);
-    out(' ');
-}
-
-void opl(long s, long l) {
-    outs(s);
-    outs(S(" @"));
-    outn(l);
-    out(' ');
-}
-
-void label(long l) {
-    out(':');
-    outn(l);
-    out(' ');
-}
+void sext8() { cg_op(13); cg_opn(1, 56); cg_op(23); cg_op(13); cg_opn(1, 56); cg_op(24); }
 
 long newlabel() {
     nlabel = nlabel + 1;
@@ -276,9 +207,7 @@ long memeq(long a, long b, long n) {
     long i;
     i = 0;
     while (i < n) {
-        if (ne(ldb(a + i), ldb(b + i))) {
-            return 0;
-        }
+        if (ne(ldb(a + i), ldb(b + i))) { return 0; }
         i = i + 1;
     }
     return 1;
@@ -297,9 +226,7 @@ long intern(long s, long n) {
     id = ldg(htab, h);
     while (id) {
         if (ldg(id, I_LEN) == n) {
-            if (memeq(ldg(id, I_NAME), s, n)) {
-                return id;
-            }
+            if (memeq(ldg(id, I_NAME), s, n)) { return id; }
         }
         id = ldg(id, I_NEXT);
     }
@@ -315,9 +242,7 @@ long intern(long s, long n) {
 long strlen0(long s) {
     long n;
     n = 0;
-    while (ldb(s + n)) {
-        n = n + 1;
-    }
+    while (ldb(s + n)) { n = n + 1; }
     return n;
 }
 
@@ -337,23 +262,13 @@ long litchar() {
     long c;
     c = ldb(p);
     p = p + 1;
-    if (ne(c, 92)) {
-        return c;
-    }
+    if (ne(c, 92)) { return c; }
     c = ldb(p);
     p = p + 1;
-    if (c == 'n') {
-        return 10;
-    }
-    if (c == 't') {
-        return 9;
-    }
-    if (c == 'r') {
-        return 13;
-    }
-    if (c == '0') {
-        return 0;
-    }
+    if (c == 'n') { return 10; }
+    if (c == 't') { return 9; }
+    if (c == 'r') { return 13; }
+    if (c == '0') { return 0; }
     return c;
 }
 
@@ -368,32 +283,22 @@ void skipspace() {
             line = line + 1;
             p = p + 1;
             q = p;
-            while ((ldb(q) == ' ') | (ldb(q) == 9)) {
-                q = q + 1;
-            }
+            while ((ldb(q) == ' ') | (ldb(q) == 9)) { q = q + 1; }
             if (ldb(q) == '#') {
-                while (ne(ldb(q), 0) & ne(ldb(q), 10)) {
-                    q = q + 1;
-                }
+                while (ne(ldb(q), 0) & ne(ldb(q), 10)) { q = q + 1; }
                 p = q;
             }
         } else if (((c == ' ') | (c == 9)) | (c == 13)) {
             p = p + 1;
         } else if ((c == '/') & (ldb(p + 1) == '/')) {
-            while (ne(ldb(p), 0) & ne(ldb(p), 10)) {
-                p = p + 1;
-            }
+            while (ne(ldb(p), 0) & ne(ldb(p), 10)) { p = p + 1; }
         } else if ((c == '/') & (ldb(p + 1) == '*')) {
             p = p + 2;
             while (ne(ldb(p), 0) & not((ldb(p) == '*') & (ldb(p + 1) == '/'))) {
-                if (ldb(p) == 10) {
-                    line = line + 1;
-                }
+                if (ldb(p) == 10) { line = line + 1; }
                 p = p + 1;
             }
-            if (ldb(p)) {
-                p = p + 2;
-            }
+            if (ldb(p)) { p = p + 2; }
         } else {
             more = 0;
         }
@@ -401,18 +306,12 @@ void skipspace() {
 }
 
 long hexdigit(long c) {
-    if (isdigit0(c)) {
-        return c - '0';
-    }
+    if (isdigit0(c)) { return c - '0'; }
     if (ge(c, 'a')) {
-        if (le(c, 'f')) {
-            return (c - 'a') + 10;
-        }
+        if (le(c, 'f')) { return (c - 'a') + 10; }
     }
     if (ge(c, 'A')) {
-        if (le(c, 'F')) {
-            return (c - 'A') + 10;
-        }
+        if (le(c, 'F')) { return (c - 'A') + 10; }
     }
     return 0 - 1;
 }
@@ -429,9 +328,7 @@ void next() {
     }
     if (isletter0(c)) {
         q = p;
-        while (isletter0(ldb(p)) | isdigit0(ldb(p))) {
-            p = p + 1;
-        }
+        while (isletter0(ldb(p)) | isdigit0(ldb(p))) { p = p + 1; }
         tkid = intern(q, p - q);
         tk = ldg(tkid, I_TOK);
         return;
@@ -459,9 +356,7 @@ void next() {
     if (c == 39) {
         p = p + 1;
         tkval = litchar();
-        if (ne(ldb(p), 39)) {
-            error(S("bad character literal"));
-        }
+        if (ne(ldb(p), 39)) { error(S("bad character literal")); }
         p = p + 1;
         tk = T_NUM;
         return;
@@ -471,12 +366,8 @@ void next() {
         while (ldb(p) == '"') {
             p = p + 1;
             while (ne(ldb(p), '"')) {
-                if ((ldb(p) == 0) | (ldb(p) == 10)) {
-                    error(S("unterminated string"));
-                }
-                if (ge(n, 4095)) {
-                    error(S("string too long"));
-                }
+                if ((ldb(p) == 0) | (ldb(p) == 10)) { error(S("unterminated string")); }
+                if (ge(n, 4095)) { error(S("string too long")); }
                 stb(tkstr + n, litchar());
                 n = n + 1;
             }
@@ -513,15 +404,11 @@ void next() {
     } else if ((c == '-') & (n == '>')) {
         tk = T_ARROW;
     }
-    if (ne(tk, c)) {
-        p = p + 1;
-    }
+    if (ne(tk, c)) { p = p + 1; }
 }
 
 void expect(long t, long msg) {
-    if (ne(tk, t)) {
-        error(msg);
-    }
+    if (ne(tk, t)) { error(msg); }
     next();
 }
 
@@ -530,22 +417,14 @@ long structdef(long t) {
 }
 
 long tsize(long t) {
-    if (ge(t, PTR)) {
-        return 8;
-    }
-    if ((t == TY_CHAR) | (t == TY_VOID)) {
-        return 1;
-    }
-    if ((t == TY_INT) | (t == TY_LONG)) {
-        return 8;
-    }
+    if (ge(t, PTR)) { return 8; }
+    if ((t == TY_CHAR) | (t == TY_VOID)) { return 1; }
+    if ((t == TY_INT) | (t == TY_LONG)) { return 8; }
     return ldg(structdef(t), S_SIZE);
 }
 
 long talign(long t) {
-    if (ge(t, PTR) | (t < TY_STRUCT0)) {
-        return tsize(t);
-    }
+    if (ge(t, PTR) | (t < TY_STRUCT0)) { return tsize(t); }
     return ldg(structdef(t), S_ALIGN);
 }
 
@@ -561,9 +440,7 @@ long constexpr();
 long parse_struct();
 long basetype() {
     long t;
-    if (tk == T_STRUCT) {
-        return parse_struct();
-    }
+    if (tk == T_STRUCT) { return parse_struct(); }
     if (tk == T_CHAR) {
         t = TY_CHAR;
     } else if ((tk == T_INT) | (tk == T_LONG)) {
@@ -574,9 +451,7 @@ long basetype() {
         error(S("type expected"));
     }
     next();
-    while ((tk == T_INT) | (tk == T_LONG)) {
-        next();
-    }
+    while ((tk == T_INT) | (tk == T_LONG)) { next(); }
     return t;
 }
 
@@ -610,9 +485,7 @@ void members(long s) {
         t = basetype();
         mt = ptrs(t);
         while (ne(tk, ';')) {
-            if (ne(tk, T_ID)) {
-                error(S("member name expected"));
-            }
+            if (ne(tk, T_ID)) { error(S("member name expected")); }
             m = alloc(8 * M_NFIELDS);
             stg(m, M_ID, tkid);
             stg(m, M_TYPE, mt);
@@ -621,13 +494,9 @@ void members(long s) {
             stg(s, S_SIZE, roundup(ldg(s, S_SIZE), talign(mt)));
             stg(m, M_OFF, ldg(s, S_SIZE));
             sz = tsize(mt);
-            if (ldg(m, M_ARR)) {
-                sz = sz * ldg(m, M_ARR);
-            }
+            if (ldg(m, M_ARR)) { sz = sz * ldg(m, M_ARR); }
             stg(s, S_SIZE, ldg(s, S_SIZE) + sz);
-            if (gt(talign(mt), ldg(s, S_ALIGN))) {
-                stg(s, S_ALIGN, talign(mt));
-            }
+            if (gt(talign(mt), ldg(s, S_ALIGN))) { stg(s, S_ALIGN, talign(mt)); }
             if (last) {
                 stg(last, M_NEXT, m);
             } else {
@@ -649,9 +518,7 @@ long parse_struct() {
     long id;
     long s;
     next();
-    if (ne(tk, T_ID)) {
-        error(S("struct name expected"));
-    }
+    if (ne(tk, T_ID)) { error(S("struct name expected")); }
     id = tkid;
     next();
     if (not(ldg(id, I_TAG))) {
@@ -674,51 +541,45 @@ void rvalue() {
     if (lv) {
         lv = 0;
         if (ge(ety, TY_STRUCT0)) {
-            if (ety < PTR) {
-                error(S("struct used as a value"));
-            }
+            if (ety < PTR) { error(S("struct used as a value")); }
         }
         if (ety == TY_CHAR) {
-            op(S("LC"));
+            cg_op(10);
         } else {
-            op(S("LI"));
+            cg_op(9);
         }
     }
 }
 
 void load(long t) {
     if (t == TY_CHAR) {
-        op(S("LC"));
+        cg_op(10);
     } else {
-        op(S("LI"));
+        cg_op(9);
     }
 }
 
 void store(long t) {
     if (ge(t, TY_STRUCT0)) {
-        if (t < PTR) {
-            error(S("struct assignment is not supported"));
-        }
+        if (t < PTR) { error(S("struct assignment is not supported")); }
     }
     if (t == TY_CHAR) {
-        op(S("SC"));
+        cg_op(12);
     } else {
-        op(S("SI"));
+        cg_op(11);
     }
 }
 
 void scale(long t) {
     if (gt(tsize(t - PTR), 1)) {
-        op(S("PSH"));
-        opn(S("IMM"), tsize(t - PTR));
-        op(S("MUL"));
+        cg_op(13);
+        cg_opn(1, tsize(t - PTR));
+        cg_op(27);
     }
 }
 
 long stepsize(long t) {
-    if (ge(t, PTR)) {
-        return tsize(t - PTR);
-    }
+    if (ge(t, PTR)) { return tsize(t - PTR); }
     return 1;
 }
 
@@ -727,11 +588,11 @@ void binop(long o, long t, long rt) {
     if ((o == '+') | (o == '-')) {
         if (ge(t, PTR) & ge(rt, PTR)) {
             if (o == '-') {
-                op(S("SUB"));
+                cg_op(26);
                 if (gt(tsize(t - PTR), 1)) {
-                    op(S("PSH"));
-                    opn(S("IMM"), tsize(t - PTR));
-                    op(S("DIV"));
+                    cg_op(13);
+                    cg_opn(1, tsize(t - PTR));
+                    cg_op(28);
                 }
                 return;
             }
@@ -743,38 +604,38 @@ void binop(long o, long t, long rt) {
             error(S("integer + pointer is not supported"));
         }
         if (o == '+') {
-            op(S("ADD"));
+            cg_op(25);
         } else {
-            op(S("SUB"));
+            cg_op(26);
         }
     } else if (o == '*') {
-        op(S("MUL"));
+        cg_op(27);
     } else if (o == '/') {
-        op(S("DIV"));
+        cg_op(28);
     } else if (o == '%') {
-        op(S("MOD"));
+        cg_op(29);
     } else if (o == '&') {
-        op(S("AND"));
+        cg_op(16);
     } else if (o == '|') {
-        op(S("OR"));
+        cg_op(14);
     } else if (o == '^') {
-        op(S("XOR"));
+        cg_op(15);
     } else if (o == T_SHL) {
-        op(S("SHL"));
+        cg_op(23);
     } else if (o == T_SHR) {
-        op(S("SHR"));
+        cg_op(24);
     } else if (o == T_EQ) {
-        op(S("EQ"));
+        cg_op(17);
     } else if (o == T_NE) {
-        op(S("NE"));
+        cg_op(18);
     } else if (o == '<') {
-        op(S("LT"));
+        cg_op(19);
     } else if (o == '>') {
-        op(S("GT"));
+        cg_op(20);
     } else if (o == T_LE) {
-        op(S("LE"));
+        cg_op(21);
     } else if (o == T_GE) {
-        op(S("GE"));
+        cg_op(22);
     } else {
         error(S("bad operator"));
     }
@@ -782,9 +643,9 @@ void binop(long o, long t, long rt) {
 
 void varaddr(long id) {
     if (ldg(id, I_KIND) == K_LOCAL) {
-        opn(S("LEA"), ldg(id, I_VAL));
+        cg_opn(0, ldg(id, I_VAL));
     } else {
-        opl(S("IMM"), ldg(id, I_VAL));
+        cg_opl(1, ldg(id, I_VAL));
     }
     if (ldg(id, I_ARR)) {
         lv = 0;
@@ -802,32 +663,26 @@ void call(long id) {
     while (ne(tk, ')')) {
         assign();
         rvalue();
-        op(S("PSH"));
+        cg_op(13);
         n = n + 1;
-        if (tk == ',') {
-            next();
-        }
+        if (tk == ',') { next(); }
     }
     next();
     if (ldg(id, I_KIND) == K_HOST) {
         while (n < 3) {
-            op(S("IMM 0 PSH"));
+            cg_opn(1, 0); cg_op(13);
             n = n + 1;
         }
-        opn(S("SYS"), ldg(id, I_VAL));
+        cg_opn(30, ldg(id, I_VAL));
     } else {
         if (ldg(id, I_KIND) == K_NONE) {
             stg(id, I_KIND, K_FUNC);
             stg(id, I_TYPE, TY_LONG);
             stg(id, I_VAL, newlabel());
         }
-        if (ne(ldg(id, I_KIND), K_FUNC)) {
-            error(S("not a function"));
-        }
-        opl(S("JSR"), ldg(id, I_VAL));
-        if (n) {
-            opn(S("ADJ"), 8 * n);
-        }
+        if (ne(ldg(id, I_KIND), K_FUNC)) { error(S("not a function")); }
+        cg_opl(3, ldg(id, I_VAL));
+        if (n) { cg_opn(7, 8 * n); }
     }
     ety = ldg(id, I_TYPE);
     lv = 0;
@@ -835,45 +690,14 @@ void call(long id) {
 
 void string() {
     long l1;
-    long l2;
     long i;
-    long q;
     l1 = newlabel();
-    l2 = newlabel();
-    opl(S("JMP"), l2);
-    label(l1);
+    cg_dlabel(l1);
     i = 0;
-    q = 0;
-    while (i < tkval) {
-        if ((ge(ldb(tkstr + i), ' ') & le(ldb(tkstr + i), '~')) & ne(ldb(tkstr + i), '"')) {
-            if (not(q)) {
-                out('"');
-            }
-            q = 1;
-            out(ldb(tkstr + i));
-        } else {
-            if (q) {
-                out(34);
-                out(32);
-            }
-            q = 0;
-            out(39);
-            outn(ldb(tkstr + i) & 255);
-            out(' ');
-        }
-        i = i + 1;
-    }
-    if (q) {
-        out(34);
-        out(32);
-    }
-    while (ne(mod(i, 8), 7)) {
-        op(S("'0"));
-        i = i + 1;
-    }
-    op(S("'0"));
-    label(l2);
-    opl(S("IMM"), l1);
+    while (i < tkval) { cg_db(ldb(tkstr + i)); i = i + 1; }
+    cg_db(0);
+    while (cg_dlen & 7) { cg_db(0); }
+    cg_opl(1, l1);
     ety = TY_CHAR + PTR;
     lv = 0;
 }
@@ -881,7 +705,7 @@ void string() {
 void primary() {
     long id;
     if (tk == T_NUM) {
-        opn(S("IMM"), tkval);
+        cg_opn(1, tkval);
         ety = TY_LONG;
         lv = 0;
         next();
@@ -894,7 +718,7 @@ void primary() {
         if (tk == '(') {
             call(id);
         } else if (ldg(id, I_KIND) == K_ENUM) {
-            opn(S("IMM"), ldg(id, I_VAL));
+            cg_opn(1, ldg(id, I_VAL));
             ety = TY_LONG;
             lv = 0;
         } else if ((ldg(id, I_KIND) == K_LOCAL) | (ldg(id, I_KIND) == K_GLOBAL)) {
@@ -909,25 +733,17 @@ void primary() {
 
 void member(long t) {
     long m;
-    if ((t < TY_STRUCT0) | ge(t, PTR)) {
-        error(S("member of a non-struct"));
-    }
+    if ((t < TY_STRUCT0) | ge(t, PTR)) { error(S("member of a non-struct")); }
     next();
-    if (ne(tk, T_ID)) {
-        error(S("member name expected"));
-    }
+    if (ne(tk, T_ID)) { error(S("member name expected")); }
     m = ldg(structdef(t), S_MEM);
-    while (ne(m, 0) & ne(ldg(m, M_ID), tkid)) {
-        m = ldg(m, M_NEXT);
-    }
-    if (not(m)) {
-        error(S("no such member"));
-    }
+    while (ne(m, 0) & ne(ldg(m, M_ID), tkid)) { m = ldg(m, M_NEXT); }
+    if (not(m)) { error(S("no such member")); }
     next();
     if (ldg(m, M_OFF)) {
-        op(S("PSH"));
-        opn(S("IMM"), ldg(m, M_OFF));
-        op(S("ADD"));
+        cg_op(13);
+        cg_opn(1, ldg(m, M_OFF));
+        cg_op(25);
     }
     if (ldg(m, M_ARR)) {
         ety = ldg(m, M_TYPE) + PTR;
@@ -941,31 +757,27 @@ void member(long t) {
 void postincdec(long o) {
     long step;
     long t;
-    if (not(lv)) {
-        error(S("lvalue expected"));
-    }
+    if (not(lv)) { error(S("lvalue expected")); }
     t = ety;
     step = stepsize(t);
-    op(S("PSH"));
+    cg_op(13);
     load(t);
-    op(S("PSH"));
-    opn(S("IMM"), step);
+    cg_op(13);
+    cg_opn(1, step);
     if (o == T_INC) {
-        op(S("ADD"));
+        cg_op(25);
     } else {
-        op(S("SUB"));
+        cg_op(26);
     }
     store(t);
-    op(S("PSH"));
-    opn(S("IMM"), step);
+    cg_op(13);
+    cg_opn(1, step);
     if (o == T_INC) {
-        op(S("SUB"));
+        cg_op(26);
     } else {
-        op(S("ADD"));
+        cg_op(25);
     }
-    if (t == TY_CHAR) {
-        op(S("PSH IMM 56 SHL PSH IMM 56 SHR"));
-    }
+    if (t == TY_CHAR) { sext8(); }
     ety = t;
     lv = 0;
 }
@@ -979,27 +791,21 @@ void postfix_rest() {
             next();
             rvalue();
             t = ety;
-            if (t < PTR) {
-                error(S("subscript of a non-pointer"));
-            }
-            op(S("PSH"));
+            if (t < PTR) { error(S("subscript of a non-pointer")); }
+            cg_op(13);
             expr();
             rvalue();
             scale(t);
-            op(S("ADD"));
+            cg_op(25);
             expect(']', S("] expected"));
             ety = t - PTR;
             lv = 1;
         } else if (tk == '.') {
-            if (not(lv)) {
-                error(S(". of a non-lvalue"));
-            }
+            if (not(lv)) { error(S(". of a non-lvalue")); }
             member(ety);
         } else if (tk == T_ARROW) {
             rvalue();
-            if (ety < PTR) {
-                error(S("-> of a non-pointer"));
-            }
+            if (ety < PTR) { error(S("-> of a non-pointer")); }
             member(ety - PTR);
         } else if ((tk == T_INC) | (tk == T_DEC)) {
             postincdec(tk);
@@ -1015,22 +821,22 @@ void unary() {
     long o;
     if (tk == '-') {
         next();
-        op(S("IMM 0 PSH"));
+        cg_opn(1, 0); cg_op(13);
         unary();
         rvalue();
-        op(S("SUB"));
+        cg_op(26);
         ety = TY_LONG;
     } else if (tk == '!') {
         next();
         unary();
         rvalue();
-        op(S("PSH IMM 0 EQ"));
+        cg_op(13); cg_opn(1, 0); cg_op(17);
         ety = TY_LONG;
     } else if (tk == '~') {
         next();
         unary();
         rvalue();
-        op(S("PSH IMM -1 XOR"));
+        cg_op(13); cg_opn(1, 0 - 1); cg_op(15);
         ety = TY_LONG;
     } else if (tk == '+') {
         next();
@@ -1040,17 +846,13 @@ void unary() {
         next();
         unary();
         rvalue();
-        if (ety < PTR) {
-            error(S("* of a non-pointer"));
-        }
+        if (ety < PTR) { error(S("* of a non-pointer")); }
         ety = ety - PTR;
         lv = 1;
     } else if (tk == '&') {
         next();
         unary();
-        if (not(lv)) {
-            error(S("& of a non-lvalue"));
-        }
+        if (not(lv)) { error(S("& of a non-lvalue")); }
         lv = 0;
         ety = ety + PTR;
     } else if (tk == T_SIZEOF) {
@@ -1058,7 +860,7 @@ void unary() {
         expect('(', S("( expected"));
         t = ptrs(basetype());
         expect(')', S(") expected"));
-        opn(S("IMM"), tsize(t));
+        cg_opn(1, tsize(t));
         ety = TY_LONG;
         lv = 0;
     } else if (tk == '(') {
@@ -1068,9 +870,7 @@ void unary() {
             expect(')', S(") expected"));
             unary();
             rvalue();
-            if (t == TY_CHAR) {
-                op(S("PSH IMM 56 SHL PSH IMM 56 SHR"));
-            }
+            if (t == TY_CHAR) { sext8(); }
             ety = t;
         } else {
             expr();
@@ -1084,36 +884,16 @@ void unary() {
 }
 
 long prec(long t) {
-    if (t == T_OROR) {
-        return 1;
-    }
-    if (t == T_ANDAND) {
-        return 2;
-    }
-    if (t == '|') {
-        return 3;
-    }
-    if (t == '^') {
-        return 4;
-    }
-    if (t == '&') {
-        return 5;
-    }
-    if ((t == T_EQ) | (t == T_NE)) {
-        return 6;
-    }
-    if ((((t == '<') | (t == '>')) | (t == T_LE)) | (t == T_GE)) {
-        return 7;
-    }
-    if ((t == T_SHL) | (t == T_SHR)) {
-        return 8;
-    }
-    if ((t == '+') | (t == '-')) {
-        return 9;
-    }
-    if (((t == '*') | (t == '/')) | (t == '%')) {
-        return 10;
-    }
+    if (t == T_OROR) { return 1; }
+    if (t == T_ANDAND) { return 2; }
+    if (t == '|') { return 3; }
+    if (t == '^') { return 4; }
+    if (t == '&') { return 5; }
+    if ((t == T_EQ) | (t == T_NE)) { return 6; }
+    if ((((t == '<') | (t == '>')) | (t == T_LE)) | (t == T_GE)) { return 7; }
+    if ((t == T_SHL) | (t == T_SHR)) { return 8; }
+    if ((t == '+') | (t == '-')) { return 9; }
+    if (((t == '*') | (t == '/')) | (t == '%')) { return 10; }
     return 0;
 }
 
@@ -1129,18 +909,18 @@ void binary(long minprec) {
         if ((o == T_ANDAND) | (o == T_OROR)) {
             l = newlabel();
             if (o == T_ANDAND) {
-                opl(S("BZ"), l);
+                cg_opl(4, l);
             } else {
-                opl(S("BNZ"), l);
+                cg_opl(5, l);
             }
             binary(prec(o) + 1);
             rvalue();
-            label(l);
-            op(S("PSH IMM 0 NE"));
+            cg_label(l);
+            cg_op(13); cg_opn(1, 0); cg_op(18);
             ety = TY_LONG;
         } else {
             t = ety;
-            op(S("PSH"));
+            cg_op(13);
             binary(prec(o) + 1);
             rvalue();
             binop(o, t, ety);
@@ -1157,15 +937,15 @@ void cond() {
         rvalue();
         l1 = newlabel();
         l2 = newlabel();
-        opl(S("BZ"), l1);
+        cg_opl(4, l1);
         expr();
         rvalue();
         expect(':', S(": expected"));
-        opl(S("JMP"), l2);
-        label(l1);
+        cg_opl(2, l2);
+        cg_label(l1);
         cond();
         rvalue();
-        label(l2);
+        cg_label(l2);
     }
 }
 
@@ -1173,12 +953,10 @@ void assign() {
     long t;
     cond();
     if (tk == '=') {
-        if (not(lv)) {
-            error(S("lvalue expected"));
-        }
+        if (not(lv)) { error(S("lvalue expected")); }
         t = ety;
         next();
-        op(S("PSH"));
+        cg_op(13);
         assign();
         rvalue();
         store(t);
@@ -1222,25 +1000,19 @@ void localdecl() {
     bt = basetype();
     while (ne(tk, ';')) {
         t = ptrs(bt);
-        if (ne(tk, T_ID)) {
-            error(S("variable name expected"));
-        }
+        if (ne(tk, T_ID)) { error(S("variable name expected")); }
         id = tkid;
         next();
         arr = arraylen();
         shadow(id);
         sz = tsize(t);
-        if (arr) {
-            sz = sz * arr;
-        }
+        if (arr) { sz = sz * arr; }
         frame = roundup(frame + sz, 8);
         stg(id, I_KIND, K_LOCAL);
         stg(id, I_TYPE, t);
         stg(id, I_VAL, 0 - frame);
         stg(id, I_ARR, arr);
-        if (tk == ',') {
-            next();
-        }
+        if (tk == ',') { next(); }
     }
     next();
 }
@@ -1250,9 +1022,7 @@ void block() {
     n = nsc;
     next();
     while (ne(tk, '}')) {
-        if (tk == T_EOF) {
-            error(S("} expected"));
-        }
+        if (tk == T_EOF) { error(S("} expected")); }
         if (istype()) {
             localdecl();
         } else {
@@ -1268,7 +1038,7 @@ void condition(long l) {
     expr();
     rvalue();
     expect(')', S(") expected"));
-    opl(S("BZ"), l);
+    cg_opl(4, l);
 }
 
 void stmt() {
@@ -1287,47 +1057,41 @@ void stmt() {
         stmt();
         if (tk == T_ELSE) {
             l2 = newlabel();
-            opl(S("JMP"), l2);
-            label(l1);
+            cg_opl(2, l2);
+            cg_label(l1);
             next();
             stmt();
-            label(l2);
+            cg_label(l2);
         } else {
-            label(l1);
+            cg_label(l1);
         }
     } else if (tk == T_WHILE) {
         next();
         cont_label = newlabel();
         brk_label = newlabel();
-        label(cont_label);
+        cg_label(cont_label);
         condition(brk_label);
         stmt();
-        opl(S("JMP"), cont_label);
-        label(brk_label);
+        cg_opl(2, cont_label);
+        cg_label(brk_label);
     } else if (tk == T_RETURN) {
         next();
         if (ne(tk, ';')) {
             expr();
             rvalue();
-            if (ret_type == TY_CHAR) {
-                op(S("PSH IMM 56 SHL PSH IMM 56 SHR"));
-            }
+            if (ret_type == TY_CHAR) { sext8(); }
         }
         expect(';', S("; expected"));
-        op(S("LEV"));
+        cg_op(8);
     } else if (tk == T_BREAK) {
         next();
-        if (not(brk_label)) {
-            error(S("break outside a loop"));
-        }
-        opl(S("JMP"), brk_label);
+        if (not(brk_label)) { error(S("break outside a loop")); }
+        cg_opl(2, brk_label);
         expect(';', S("; expected"));
     } else if (tk == T_CONTINUE) {
         next();
-        if (not(cont_label)) {
-            error(S("continue outside a loop"));
-        }
-        opl(S("JMP"), cont_label);
+        if (not(cont_label)) { error(S("continue outside a loop")); }
+        cg_opl(2, cont_label);
         expect(';', S("; expected"));
     } else if (tk == ';') {
         next();
@@ -1357,9 +1121,7 @@ long constexpr() {
         error(S("constant expected"));
     }
     next();
-    if (neg) {
-        return 0 - v;
-    }
+    if (neg) { return 0 - v; }
     return v;
 }
 
@@ -1367,15 +1129,11 @@ void enumdecl() {
     long v;
     long id;
     next();
-    if (tk == T_ID) {
-        next();
-    }
+    if (tk == T_ID) { next(); }
     expect('{', S("{ expected"));
     v = 0;
     while (ne(tk, '}')) {
-        if (ne(tk, T_ID)) {
-            error(S("enum constant expected"));
-        }
+        if (ne(tk, T_ID)) { error(S("enum constant expected")); }
         id = tkid;
         next();
         if (tk == '=') {
@@ -1385,9 +1143,7 @@ void enumdecl() {
         stg(id, I_KIND, K_ENUM);
         stg(id, I_VAL, v);
         v = v + 1;
-        if (tk == ',') {
-            next();
-        }
+        if (tk == ',') { next(); }
     }
     expect('}', S("} expected"));
     expect(';', S("; expected"));
@@ -1404,9 +1160,7 @@ void function(long id, long t) {
         stg(id, I_VAL, newlabel());
     }
     if (ne(ldg(id, I_KIND), K_FUNC)) {
-        if (ne(ldg(id, I_KIND), K_HOST)) {
-            error(S("not a function"));
-        }
+        if (ne(ldg(id, I_KIND), K_HOST)) { error(S("not a function")); }
     }
     stg(id, I_TYPE, t);
     next();
@@ -1416,19 +1170,13 @@ void function(long id, long t) {
             next();
         } else {
             t = ptrs(basetype());
-            if (ne(tk, T_ID)) {
-                error(S("parameter name expected"));
-            }
-            if (n == 16) {
-                error(S("too many parameters"));
-            }
+            if (ne(tk, T_ID)) { error(S("parameter name expected")); }
+            if (n == 16) { error(S("too many parameters")); }
             stg(params, n, tkid);
             stg(ptypes, n, t);
             n = n + 1;
             next();
-            if (tk == ',') {
-                next();
-            }
+            if (tk == ',') { next(); }
         }
     }
     next();
@@ -1436,9 +1184,7 @@ void function(long id, long t) {
         next();
         return;
     }
-    if (ne(tk, '{')) {
-        error(S("{ expected"));
-    }
+    if (ne(tk, '{')) { error(S("{ expected")); }
     if ((ldg(id, I_KIND) == K_HOST) | ne(ldg(id, I_DEF), 0)) {
         error(S("function defined twice"));
     }
@@ -1457,14 +1203,14 @@ void function(long id, long t) {
     }
     lb = newlabel();
     lf = newlabel();
-    label(ldg(id, I_VAL));
-    opl(S("JMP"), lf);
-    label(lb);
+    cg_label(ldg(id, I_VAL));
+    cg_opl(2, lf);
+    cg_label(lb);
     block();
-    op(S("LEV"));
-    label(lf);
-    opn(S("ENT"), frame);
-    opl(S("JMP"), lb);
+    cg_op(8);
+    cg_label(lf);
+    cg_opn(6, frame);
+    cg_opl(2, lb);
     unscope(0);
 }
 
@@ -1472,26 +1218,16 @@ void global(long id, long t) {
     long sz;
     long arr;
     arr = arraylen();
-    if (ldg(id, I_KIND) == K_GLOBAL) {
-        return;
-    }
-    if (ne(ldg(id, I_KIND), K_NONE)) {
-        error(S("redefinition"));
-    }
+    if (ldg(id, I_KIND) == K_GLOBAL) { return; }
+    if (ne(ldg(id, I_KIND), K_NONE)) { error(S("redefinition")); }
     stg(id, I_KIND, K_GLOBAL);
     stg(id, I_TYPE, t);
     stg(id, I_VAL, newlabel());
     stg(id, I_ARR, arr);
     sz = tsize(t);
-    if (arr) {
-        sz = sz * arr;
-    }
-    label(ldg(id, I_VAL));
-    sz = roundup(sz, 8);
-    while (gt(sz, 0)) {
-        op(S("0"));
-        sz = sz - 8;
-    }
+    if (arr) { sz = sz * arr; }
+    cg_dlabel(ldg(id, I_VAL));
+    cg_dzero(roundup(sz, 8));
 }
 
 void toplevel() {
@@ -1505,14 +1241,10 @@ void toplevel() {
         } else {
             bt = basetype();
             more = ne(tk, ';');
-            if (not(more)) {
-                next();
-            }
+            if (not(more)) { next(); }
             while (more) {
                 t = ptrs(bt);
-                if (ne(tk, T_ID)) {
-                    error(S("name expected"));
-                }
+                if (ne(tk, T_ID)) { error(S("name expected")); }
                 id = tkid;
                 next();
                 if (tk == '(') {
@@ -1546,7 +1278,6 @@ long start() {
     long id;
     long i;
     init_enums();
-    obuf = alloc(65536 + 8);
     htab = alloc(8192 * 8);
     structs = alloc(4096 * 8);
     sc_id = alloc(65536 * 8);
@@ -1563,9 +1294,7 @@ long start() {
     r = 1;
     while (gt(r, 0)) {
         r = sys(1, 0, src + n, (16777216 - 1) - n);
-        if (r < 0) {
-            error(S("read error"));
-        }
+        if (r < 0) { error(S("read error")); }
         n = n + r;
     }
     keyword(S("char"), T_CHAR);
@@ -1591,9 +1320,8 @@ long start() {
     stg(id, I_KIND, K_FUNC);
     stg(id, I_VAL, 1);
     nlabel = 1;
-    outs(S("# generated by cc0; translate it with vm2arm or vm2x64"));
-    out(10);
-    op(S("JSR @1 PSH IMM 0 PSH PSH SYS 0"));
+    cg_init();
+    cg_opl(3, 1); cg_op(13); cg_opn(1, 0); cg_op(13); cg_op(13); cg_opn(30, 0);
     p = src;
     line = 0;
     next();
@@ -1604,11 +1332,9 @@ long start() {
         while (id) {
             if (ldg(id, I_KIND) == K_FUNC) {
                 if (not(ldg(id, I_DEF))) {
-                    flush();
-                    sys(2, 2, S("cc0: undefined function "), 24);
+                    eputs(S("cc0: undefined function "));
                     sys(2, 2, ldg(id, I_NAME), ldg(id, I_LEN));
-                    stb(obuf, 10);
-                    sys(2, 2, obuf, 1);
+                    eputc(10);
                     sys(0, 1, 0, 0);
                 }
             }
@@ -1616,8 +1342,7 @@ long start() {
         }
         i = i + 1;
     }
-    out(10);
-    flush();
+    cg_finish();
     return 0;
 }
 
