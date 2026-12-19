@@ -71,20 +71,23 @@ p rets ( ) { vars ( ) ; LIT ( 112 ) ; add ( ) ; q
 p sv   ( ) { vars ( ) ; LIT ( 120 ) ; add ( ) ; q
 p nsv  ( ) { vars ( ) ; LIT ( 128 ) ; add ( ) ; q
 p fe   ( ) { vars ( ) ; LIT ( 136 ) ; add ( ) ; q
+p tptr ( ) { vars ( ) ; LIT ( 144 ) ; add ( ) ; q
+p tlen ( ) { vars ( ) ; LIT ( 152 ) ; add ( ) ; q
 
-p k_start  ( ) { LIT ( 140659118 ) ;  q
-p k_ld     ( ) { LIT ( 3664 ) ;       q
-p k_st     ( ) { LIT ( 3911 ) ;       q
-p k_ldb    ( ) { LIT ( 121010 ) ;     q
-p k_stb    ( ) { LIT ( 129161 ) ;     q
-p k_sys    ( ) { LIT ( 129343 ) ;     q
-p k_long   ( ) { LIT ( 4005808 ) ;    q
-p k_if     ( ) { LIT ( 3567 ) ;       q
-p k_else   ( ) { LIT ( 3751145 ) ;    q
-p k_while  ( ) { LIT ( 144980057 ) ;  q
-p k_return ( ) { LIT ( 4585512800 ) ; q
-p k_S      ( ) { LIT ( 83 ) ;         q
-p k_argv   ( ) { LIT ( 3613552 ) ;    q
+p k_start  ( ) { LIT ( 495873782388 ) ;    q
+p k_ld     ( ) { LIT ( 27748 ) ;           q
+p k_st     ( ) { LIT ( 29556 ) ;           q
+p k_ldb    ( ) { LIT ( 7103586 ) ;         q
+p k_stb    ( ) { LIT ( 7566434 ) ;         q
+p k_sys    ( ) { LIT ( 7567731 ) ;         q
+p k_long   ( ) { LIT ( 1819242087 ) ;      q
+p k_if     ( ) { LIT ( 26982 ) ;           q
+p k_else   ( ) { LIT ( 1701606245 ) ;      q
+p k_while  ( ) { LIT ( 512852847717 ) ;    q
+p k_return ( ) { LIT ( 125780071117422 ) ; q
+p k_S      ( ) { LIT ( 83 ) ;              q
+p k_argv   ( ) { LIT ( 1634887542 ) ;      q
+p is_kw    ( ) { tv ( ) ; ld ( ) ; eq ( ) ; tlen ( ) ; ld ( ) ; LIT ( 9 ) ; lt ( ) ; and_ ( ) ; tk ( ) ; ld ( ) ; LIT ( 3 ) ; eq ( ) ; and_ ( ) ; q
 
 p ch  ( ) { tp ( ) ; ld ( ) ; ldb ( ) ; q
 p adv ( ) { tp ( ) ; ld ( ) ; LIT ( 1 ) ; add ( ) ; tp ( ) ; st ( ) ; q
@@ -111,9 +114,14 @@ p str ( ) {
 q
 p name_lp ( ) {
     ch ( ) ; idch ( ) ;
-    s LIT ( 33 ) ; mul ( ) ; ch ( ) ; add ( ) ; adv ( ) ; name_lp ( ) ; t
+    s LIT ( 256 ) ; mul ( ) ; ch ( ) ; add ( ) ; adv ( ) ; name_lp ( ) ; t
 q
-p name ( ) { LIT ( 0 ) ; name_lp ( ) ; tv ( ) ; st ( ) ; LIT ( 3 ) ; tk ( ) ; st ( ) ; q
+p name ( ) {
+    tp ( ) ; ld ( ) ; tptr ( ) ; st ( ) ;
+    LIT ( 0 ) ; name_lp ( ) ; tv ( ) ; st ( ) ;
+    tp ( ) ; ld ( ) ; tptr ( ) ; ld ( ) ; sub ( ) ; tlen ( ) ; st ( ) ;
+    LIT ( 3 ) ; tk ( ) ; st ( ) ;
+q
 
 p next ( ) {
     ch ( ) ; zeq ( ) ; s LIT ( 0 ) ; tk ( ) ; st ( ) ; n ( ) ; t
@@ -132,12 +140,35 @@ p next ( ) {
     ch ( ) ; tk ( ) ; st ( ) ; LIT ( 0 ) ; tv ( ) ; st ( ) ; adv ( ) ;
 q
 
+p streq_lp ( ) {
+    dup ( ) ; zeq ( ) ; s drop ( ) ; drop ( ) ; drop ( ) ; LIT ( 1 ) ; n ( ) ; t
+    k ( ) ; over ( ) ; ldb ( ) ; over ( ) ; ldb ( ) ; eq ( ) ; zeq ( ) ;
+    s l ( ) ; drop ( ) ; drop ( ) ; drop ( ) ; LIT ( 0 ) ; n ( ) ; t
+    LIT ( 1 ) ; add ( ) ; swap ( ) ; LIT ( 1 ) ; add ( ) ; swap ( ) ;
+    l ( ) ; LIT ( 1 ) ; sub ( ) ; streq_lp ( ) ;
+q
+p sym_eq ( ) {
+    tlen ( ) ; ld ( ) ; LIT ( 9 ) ; lt ( ) ; s
+        over ( ) ; over ( ) ; ld ( ) ; eq ( ) ;
+        over ( ) ; LIT ( 40 ) ; add ( ) ; ld ( ) ; zeq ( ) ; and_ ( ) ; n ( ) ;
+    t
+    dup ( ) ; LIT ( 40 ) ; add ( ) ; ld ( ) ; tlen ( ) ; ld ( ) ; eq ( ) ; zeq ( ) ;
+    s LIT ( 0 ) ; n ( ) ; t
+    dup ( ) ; LIT ( 32 ) ; add ( ) ; ld ( ) ; tptr ( ) ; ld ( ) ; tlen ( ) ; ld ( ) ; streq_lp ( ) ;
+q
 p sym_lp ( ) {
-    dup ( ) ; ld ( ) ; zeq ( ) ; s over ( ) ; over ( ) ; st ( ) ; t
-    over ( ) ; over ( ) ; ld ( ) ; eq ( ) ; zeq ( ) ; s LIT ( 32 ) ; add ( ) ; sym_lp ( ) ; t
+    dup ( ) ; ld ( ) ; zeq ( ) ; s
+        over ( ) ; over ( ) ; st ( ) ;
+        LIT ( 8 ) ; tlen ( ) ; ld ( ) ; lt ( ) ; s
+            tptr ( ) ; ld ( ) ; over ( ) ; LIT ( 32 ) ; add ( ) ; st ( ) ;
+            tlen ( ) ; ld ( ) ; over ( ) ; LIT ( 40 ) ; add ( ) ; st ( ) ;
+        t
+        n ( ) ;
+    t
+    sym_eq ( ) ; zeq ( ) ; s LIT ( 64 ) ; add ( ) ; sym_lp ( ) ; t
 q
 p sym ( ) {
-    dup ( ) ; LIT ( 65535 ) ; and_ ( ) ; LIT ( 32 ) ; mul ( ) ; syms ( ) ; ld ( ) ; add ( ) ;
+    dup ( ) ; LIT ( 65535 ) ; and_ ( ) ; LIT ( 64 ) ; mul ( ) ; syms ( ) ; ld ( ) ; add ( ) ;
     sym_lp ( ) ; swap ( ) ; drop ( ) ;
 q
 
@@ -183,18 +214,18 @@ p ret_val  ( ) { tk ( ) ; ld ( ) ; LIT ( 59 ) ;  eq ( ) ; s LIT ( 0 ) ; emitlit 
 
 p stmt ( ) {
     tk ( ) ; ld ( ) ; LIT ( 123 ) ; eq ( ) ; s next ( ) ; block_lp ( ) ; next ( ) ; n ( ) ; t
-    tv ( ) ; ld ( ) ; k_if ( ) ; eq ( ) ; s
+    k_if ( ) ; is_kw ( ) ; s
         next ( ) ; unary ( ) ; d ( c ) ; emit ( ) ; mark ( ) ; stmt ( ) ;
-        tv ( ) ; ld ( ) ; k_else ( ) ; eq ( ) ; s
+        k_else ( ) ; is_kw ( ) ; s
             next ( ) ; emitjmp ( ) ; mark ( ) ; swap ( ) ; resolve ( ) ; stmt ( ) ;
         t
         resolve ( ) ; n ( ) ;
     t
-    tv ( ) ; ld ( ) ; k_while ( ) ; eq ( ) ; s
+    k_while ( ) ; is_kw ( ) ; s
         next ( ) ; here ( ) ; unary ( ) ; d ( c ) ; emit ( ) ; mark ( ) ; stmt ( ) ;
         emitjmp ( ) ; swap ( ) ; emit ( ) ; resolve ( ) ; n ( ) ;
     t
-    tv ( ) ; ld ( ) ; k_return ( ) ; eq ( ) ; s
+    k_return ( ) ; is_kw ( ) ; s
         next ( ) ; ret_val ( ) ;
         emitjmp ( ) ; here ( ) ; rets ( ) ; ld ( ) ; emit ( ) ; rets ( ) ; st ( ) ; next ( ) ; n ( ) ;
     t
@@ -231,7 +262,7 @@ q
 p drop_lp ( ) { dup ( ) ; s swap ( ) ; drop ( ) ; LIT ( 1 ) ; sub ( ) ; drop_lp ( ) ; t q
 p save_lp ( ) { dup ( ) ; s swap ( ) ; LIT ( 0 ) ; save ( ) ; LIT ( 1 ) ; sub ( ) ; save_lp ( ) ; t q
 p loc_lp  ( ) {
-    tv ( ) ; ld ( ) ; k_long ( ) ; eq ( ) ; s
+    k_long ( ) ; is_kw ( ) ; s
         next ( ) ; tv ( ) ; ld ( ) ; sym ( ) ; LIT ( 1 ) ; save ( ) ; next ( ) ; next ( ) ; loc_lp ( ) ;
     t
 q
@@ -268,12 +299,12 @@ p builtins ( ) {
 q
 
 p run ( ) {
-    LIT ( 4194304 ) ; alloc ( ) ; syms ( ) ; st ( ) ;
+    LIT ( 4259840 ) ; alloc ( ) ; syms ( ) ; st ( ) ;
     LIT ( 65536 ) ;   alloc ( ) ; sv ( ) ;   st ( ) ;
     builtins ( ) ;
     LIT ( 8 ) ; add ( ) ; dup ( ) ; k_argv ( ) ; sym ( ) ; LIT ( 8 ) ; add ( ) ; st ( ) ;
     ld ( ) ; slurp ( ) ; tp ( ) ; st ( ) ; next ( ) ; top ( ) ;
-    k_start ( ) ; sym ( ) ; LIT ( 16 ) ; add ( ) ; exec ( ) ;
+    LIT ( 0 ) ; tlen ( ) ; st ( ) ; k_start ( ) ; sym ( ) ; LIT ( 16 ) ; add ( ) ; exec ( ) ;
     LIT ( 0 ) ; swap ( ) ; LIT ( 0 ) ; LIT ( 0 ) ; sys ( ) ;
 q
 
