@@ -1,0 +1,33 @@
+name: Bootstrap
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  bootstrap:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: macos-arm64
+            os: macos-latest
+
+    runs-on: ${{ matrix.os }}
+    name: Bootstrap ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          submodules: recursive
+
+      - name: Bootstrap tinyc from hex seed
+        run: sh bootstrap/bootstrap.sh
+
+      - name: Verify clang diverse double-compiling
+        run: sh bootstrap/dev/check_with_clang.sh
