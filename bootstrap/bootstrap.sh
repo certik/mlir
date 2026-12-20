@@ -146,7 +146,7 @@ say "tinyc1 == tinyc2: tinyc is bootstrapped -> $O/tinyc1"
 for ref in $REF_BINS; do
     if [ -f "$R/$ref" ]; then
         if cmp -s "$O/tinyc1" "$R/$ref"; then
-            say "tinyc1 is identical to ./$ref (built from clang via tinyc.wasm)"
+            say "tinyc1 is identical to ./$ref (built from clang)"
         else
             say "note: tinyc1 differs from ./$ref (stale build?)"
         fi
