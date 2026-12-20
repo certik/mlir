@@ -14,8 +14,8 @@ It needs no C compiler, no root and no packages — only base system tools
     sh bootstrap/bootstrap.sh
 
 The full chain (stage 0 through self-hosted `tinyc1 == tinyc2`) runs in about
-1–1.5 minutes (~71 seconds on Linux x86_64; stages 0 through 2 — up to the
-self-hosting native C11 compiler `cc1 == cc1b` — take ~0.25 seconds). The final step checks that `tinyc`
+**4 seconds** on Linux x86_64 (stages 0 through 2 — up to the self-hosting
+native C11 compiler `cc1 == cc1b` — take ~0.25 seconds). The final step checks that `tinyc`
 reproduces itself bit for bit, and `dev/check_with_clang.sh` verifies that
 compiling every C stage directly with `clang` produces byte-identical outputs
 at every step (diverse double compiling).
