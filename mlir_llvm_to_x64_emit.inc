@@ -10061,7 +10061,7 @@ static bool x64_ensure_global_in_gmap(FnCtx *F, string gn, uint32_t *out_off) {
 // synthesised _start does natively), else the lifted wasm entry.
 static bool x64_resolve_entry(MLIR_Context *ctx, MLIR_BlockHandle mb, bool wasm_lifted, char **out_cstr) {
     static const char *lifted_order[] = { "app_main", "main", "wasi_start" };
-    static const char *native_order[] = { "main" };
+    static const char *native_order[] = { "main", "app_main" };
     const char **order = wasm_lifted ? lifted_order : native_order;
     size_t n = wasm_lifted ? sizeof(lifted_order)/sizeof(lifted_order[0])
                            : sizeof(native_order)/sizeof(native_order[0]);

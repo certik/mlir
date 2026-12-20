@@ -321,6 +321,7 @@ typedef struct {
     string     wasm_import_name;
     string     wasm_export_name;
     uint16_t   file_id;
+    uint32_t   tu_id;
     int        line;
     // Collected during parsing of the function body (avoids a full AST pre-walk in emit.c).
     string    *addr_taken;
@@ -351,6 +352,7 @@ typedef struct StructDef {
     string         name;
     VecStructField fields;
     uint16_t       file_id;
+    uint32_t       tu_id;
     int            line;
     bool           is_union;
     bool           layout_computed;
@@ -391,6 +393,7 @@ typedef struct {
     string  init_array_data;
     struct Expr *init_expr; // `{...}` initializer of a struct / struct array
     uint16_t file_id;
+    uint32_t tu_id;
     int     line;
 } Global;
 
@@ -426,6 +429,11 @@ typedef struct Program {
     string *source_files;
     size_t  n_source_files;
     size_t  source_files_cap;
+    // Multi-TU compilation state: when `multi_tu` is true, each call to
+    // `tinyc_parse_into` gets a distinct `tu_id` and isolates file-local
+    // `static` functions/globals, conflicting file-local structs, and enums.
+    bool     multi_tu;
+    uint32_t n_tus;
 } Program;
 
 // ---------------- Lexer ----------------

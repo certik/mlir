@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 #
-# Self-host the tinyC compiler into a native Linux ELF binary:
-# use an existing tinyC compiler (either `tinyc.wasm` driven by wasmtime
-# or a previously-bootstrapped native tinyC binary) to recompile every
-# source file that makes up the native tinyC build into per-source
-# `.wasm.o` objects, link them with `tinyc --link` into a single wasm
-# module, and then lift that linked module back through
-#   wasm -> wasmstack -> wasmssa -> llvm -> x86_64 -> ELF
-# via `tinyc --from-wasm --emit=elf`.
+# Self-host the tinyC compiler into a native Linux ELF binary directly
+# through the LLVM -> x86_64 -> ELF backend (single invocation, no wasm
+# round-trip):
+#   C -> MLIR -> llvm -> x86_64 -> ELF
+# via `tinyc --emit=elf --host-platform=corec/platform/platform_linux.c`.
 #
 # Usage:
 #   selfhost_tinyc_elf.sh <INPUT_TINYC> <OUTPUT_TINYC_ELF> <STAGE_DIR>
@@ -114,46 +111,24 @@ NATIVE_C_FILES=(
     mlir_generic_printer.c
     mlir_lift_cf_to_scf.c
 )
-PLATFORM_C_FILES=(
-    corec/platform/platform_wasm.c
-)
-
 ALL_SOURCES=(
     "${COREC_C_FILES[@]}"
     "${COREC_STDLIB_C_FILES[@]}"
     "${TINYC_C_FILES[@]}"
     "${NATIVE_C_FILES[@]}"
-    "${PLATFORM_C_FILES[@]}"
 )
 
 INCLUDES=(-I corec -I corec-stdlib/stdlib -I .)
 
-OBJS=()
-for src in "${ALL_SOURCES[@]}"; do
-    base="$(echo "$src" | tr '/' '_')"
-    obj="$STAGE_DIR/${base}.wasm.o"
-    printf '[selfhost-elf] %s -> %s\n' "$src" "$obj"
-    "${TINYC_INVOKE[@]}" \
-        --emit=wasm --lowering=native \
-        -DTINYC_ENABLE_ELF=1 \
-        "${INCLUDES[@]}" \
-        -o "$obj" "$src"
-    OBJS+=("$obj")
-done
-
-LINKED_WASM="$STAGE_DIR/linked.wasm"
-printf '[selfhost-elf] tinyc --link -> %s\n' "$LINKED_WASM"
-"${TINYC_INVOKE[@]}" --link --export=_start \
-    -o "$LINKED_WASM" \
-    "${OBJS[@]}"
-
-printf '[selfhost-elf] --from-wasm --emit=elf -> %s\n' "$OUTPUT_ELF"
-"${TINYC_INVOKE[@]}" --from-wasm "$LINKED_WASM" \
+printf '[selfhost-elf] --emit=elf -> %s\n' "$OUTPUT_ELF"
+"${TINYC_INVOKE[@]}" \
     --emit=elf \
     --host-platform corec/platform/platform_linux.c \
-    --wasi-adapter corec/wasm/wasi_adapter.c \
-    -I corec -I . \
-    -o "$OUTPUT_ELF"
+    -DTINYC_ENABLE_ELF=1 \
+    -DCOREC_STDLIB_PROVIDES_MEM=1 \
+    "${INCLUDES[@]}" \
+    -o "$OUTPUT_ELF" \
+    "${ALL_SOURCES[@]}"
 
 chmod +x "$OUTPUT_ELF"
 ls -l "$OUTPUT_ELF"

@@ -1746,6 +1746,7 @@ static int tinyc_main(void) {
     Program *prog = arena_new(fe_arena, Program);
     *prog = (Program){0};
     prog->host_varargs = host_varargs;
+    prog->multi_tu = (n_input_files > 1) || (emit_elf && host_platform_path != NULL);
     int total_errs = 0;
     size_t total_toks = 0;
     for (size_t k = 0; k < n_input_files; k++) {
