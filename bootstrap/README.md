@@ -14,8 +14,8 @@ It needs no C compiler, no root and no packages — only base system tools
     sh bootstrap/bootstrap.sh
 
 The full chain (stage 0 through self-hosted `tinyc1 == tinyc2`) runs in about
-1–1.5 minutes (~72 seconds on Linux x86_64; stages 0 through 2 — up to the
-self-hosting native C11 compiler `cc1 == cc1b` — take ~0.5 seconds). The final step checks that `tinyc`
+1–1.5 minutes (~71 seconds on Linux x86_64; stages 0 through 2 — up to the
+self-hosting native C11 compiler `cc1 == cc1b` — take ~0.25 seconds). The final step checks that `tinyc`
 reproduces itself bit for bit, and `dev/check_with_clang.sh` verifies that
 compiling every C stage directly with `clang` produces byte-identical outputs
 at every step (diverse double compiling).
@@ -25,8 +25,8 @@ at every step (diverse double compiling).
 | step | input (in this directory) | built by | output | check |
 |---|---|---|---|---|
 | 0 | `stage0/<os-cpu>/loader.hex` + `stage0/<cpu>/kernel.hex` (+ `sig.hex` on macOS) | `sed`, `xxd`, `dd` | `seed0`: runs flat native images or `stage1/t_cc.c` | exit 111 check; macOS verifies SHA-256 page hashes |
-| 1 | `stage2/cc1_*.c` (~6.5k lines per arch; ~7.1k total of C0) | `cc0_<arch>.c` + `cc0.c` (~1.5k lines of T, run by `seed0` + `stage1/t_cc.c`) | `cc1a`, native | `tests/c0_features.c`; `clang` twin matches byte for byte |
-| 2 | `stage2/cc1_*.c` | `cc1a` | `cc1`, native C11 compiler | `tests/cc1_basic.c`; `cc1 == cc1b` fixpoint |
+| 1 | `stage1/t_c0.c` + `stage1/cc0.c` + `stage1/cc0_<arch>.c` (~1.4k lines of T/C0) | `cc0` (run by `seed0` + `stage1/t_cc.c`) | `cc0`, native | `cc0 == cc0b` fixpoint; `tests/c0_features.c` |
+| 2 | `stage2/cc1_*.c` (~6.5k lines per arch; ~7.1k total of C0) | native `cc0` → `cc1a`, then `cc1a` → `cc1` | `cc1`, native C11 compiler | `tests/cc1_basic.c`; `cc1 == cc1b` fixpoint; `clang` twin matches byte for byte |
 | 3 | `tinyc` + `corec` (~100k lines of C) | `cc1` | `tinyc0`, flat image run by `seed0` | |
 | 4 | `tinyc` + `corec` | `tinyc0` | `tinyc1`, native ELF / Mach-O | |
 | 5 | `tinyc` + `corec` | `tinyc1` | `tinyc2`, native ELF / Mach-O | `tinyc1 == tinyc2` |
@@ -112,8 +112,10 @@ Each stage in detail:
 * **cc0** (`stage1/cc0.c`, 1,262 lines of T, paired with a direct native
   emitter: `stage1/cc0_x64.c`, 95 lines, or `stage1/cc0_arm64.c`, 113 lines)
   compiles **C0** (structs, arrays, `while`, `break`, `continue`, postfix
-  `++`/`--`, block scoping, and hex literals) directly to a flat native image
-  (`cc1a`).
+  `++`/`--`, block scoping, and hex literals) directly to a flat native image.
+  First `cc0` (running under `seed0` + `t_cc.c`) compiles itself via the
+  27-line C0 shim `stage1/t_c0.c` into native `cc0`, checks its own fixpoint
+  (`cc0 == cc0b`), and then native `cc0` compiles `cc1` into `cc1a`.
 * **cc1** (`stage2/cc1_*.c`, ~6.5k lines per arch, ~7.1k total of C0) is a C11 compiler with its own
   assembler and linker, capable of compiling `tinyc`, `corec`, and
   `corec-stdlib`. Its code generator (`cc1_gen.c`) emits a stack-machine IR
@@ -129,14 +131,17 @@ Each stage in detail:
 ## What is compiled and what is interpreted
 
 Every program in the chain is a flat native image that `seed0` loads and runs,
-except two: `t_cc.c` and `cc0.c + cc0_<arch>.c` are compiled to threaded code
-in memory by `seed0` / `t_cc.c` and executed directly.
+except `t_cc.c` and the initial self-compile of `cc0.c + cc0_<arch>.c`, which
+are compiled to threaded code in memory by `seed0` / `t_cc.c` and executed
+directly.
 
 ```
-seed0 + t_cc.c runs cc0:      cc1_*.c   -> cc1a       (C0 source -> native cc1)
-cc1a:                         cc1_*.c   -> cc1        (cc1 rebuilt with its own backend)
-cc1:                          cc1_*.c   -> cc1b       check: cc1b == cc1
-cc1:                          tinyc     -> tinyc0 -> tinyc1 -> tinyc2
+seed0 + t_cc.c runs cc0:      t_c0.c + cc0 -> cc0     (T/C0 source -> native cc0)
+native cc0:                   t_c0.c + cc0 -> cc0b    check: cc0b == cc0
+native cc0:                   cc1_*.c      -> cc1a    (C0 source -> native cc1)
+cc1a:                         cc1_*.c      -> cc1     (cc1 rebuilt with its own backend)
+cc1:                          cc1_*.c      -> cc1b    check: cc1b == cc1
+cc1:                          tinyc        -> tinyc0 -> tinyc1 -> tinyc2
 ```
 
 | program | how it is built | what it does |
