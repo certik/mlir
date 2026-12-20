@@ -30,6 +30,8 @@ O=$(cd "$O" && pwd)
 
 UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
+SEED_NAME=seed0
+STOP_AFTER_CC1=0
 case "$UNAME_S:$UNAME_M" in
     Darwin:arm64)
         OS_DIR=$B/stage0/macos-arm64
@@ -51,6 +53,17 @@ case "$UNAME_S:$UNAME_M" in
         REF_BINS="tinyc_stage2_elf tinyc_stage1_elf"
         EXE_FMT="an ELF"
         ;;
+    MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
+        B=$(cd "$B" && pwd -W)
+        R=$(cd "$R" && pwd -W)
+        O=$(cd "$O" && pwd -W)
+        OS_DIR=$B/stage0/windows-x86_64
+        CPU_DIR=$B/stage0/x86_64
+        CC0_ARCH=$B/stage1/cc0_x64.c
+        CC1_ARCH=x64
+        SEED_NAME=seed0.exe
+        STOP_AFTER_CC1=1
+        ;;
     *)
         printf '[bootstrap] FAILED: unsupported platform %s/%s\n' "$UNAME_S" "$UNAME_M" >&2
         exit 1
@@ -65,20 +78,23 @@ unhex() { sed 's/[#;].*//' "$@" | xxd -r -p; }
 # ---------------------------------------------------------------- stage 0
 if [ "$UNAME_S" = Darwin ]; then
     say "seed0: assemble the Mach-O seed from loader.hex + kernel.hex + sig.hex"
-    unhex "$OS_DIR/loader.hex" "$CPU_DIR/kernel.hex" | dd bs=16384 conv=sync 2>/dev/null > "$O/seed0"
-    unhex "$OS_DIR/sig.hex" >> "$O/seed0"
+    unhex "$OS_DIR/loader.hex" "$CPU_DIR/kernel.hex" | dd bs=16384 conv=sync 2>/dev/null > "$O/$SEED_NAME"
+    unhex "$OS_DIR/sig.hex" >> "$O/$SEED_NAME"
+elif [ "$SEED_NAME" = seed0.exe ]; then
+    say "seed0: assemble the PE32+ seed from loader.hex + kernel.hex"
+    unhex "$OS_DIR/loader.hex" "$CPU_DIR/kernel.hex" | dd bs=4096 conv=sync 2>/dev/null > "$O/$SEED_NAME"
 else
     say "seed0: assemble the ELF seed from loader.hex + kernel.hex"
-    unhex "$OS_DIR/loader.hex" "$CPU_DIR/kernel.hex" | dd bs=4096 conv=sync 2>/dev/null > "$O/seed0"
+    unhex "$OS_DIR/loader.hex" "$CPU_DIR/kernel.hex" | dd bs=4096 conv=sync 2>/dev/null > "$O/$SEED_NAME"
 fi
-chmod +x "$O/seed0"
+chmod +x "$O/$SEED_NAME"
 # Sanity check: seed0 without FILE must exit 111.
 set +e
-"$O/seed0" >/dev/null 2>&1
+"$O/$SEED_NAME" >/dev/null 2>&1
 rc=$?
 set -e
 [ "$rc" = 111 ] || fail "seed0 does not run (exit code $rc, expected 111)"
-SEED="$O/seed0"
+SEED="$O/$SEED_NAME"
 
 # Run a T program: seed0 runs stage1/t_cc.c, which compiles and runs it.
 T() { "$SEED" "$B/stage1/t_cc.c" "$@"; }
@@ -120,6 +136,11 @@ tail -1 "$O/cc1_basic.out"
 say "cc1: native cc1 compiles itself (cc1 -> cc1b) and check cc1 == cc1b"
 "$SEED" "$O/cc1" -o "$O/cc1b" "$O/cc1_all.c"
 cmp "$O/cc1" "$O/cc1b" || fail "cc1 does not reach a fixpoint"
+
+if [ "$STOP_AFTER_CC1" = 1 ]; then
+    say "cc1 == cc1b: cc1 is bootstrapped -> $O/cc1"
+    exit 0
+fi
 
 # ---------------------------------------------------------------- tinyc
 cd "$R"
