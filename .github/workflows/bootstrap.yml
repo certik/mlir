@@ -13,6 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: macos-arm64
+            os: macos-latest
           - platform: windows-x86_64
             os: windows-latest
 

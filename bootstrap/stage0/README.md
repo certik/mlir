@@ -8,10 +8,11 @@ into two files so OS code and CPU code are cleanly separated:
   functions (`exit`, `read`, `write`, `open`, `close`, `alloc`):
   * `linux-x86_64/loader.s` (120 B ELF64 header + 200 B code = 320 B)
   * `macos-arm64/loader.s` (768 B Mach-O header/padding + 284 B code = 1,052 B)
+  * `windows-x86_64/loader.s` (896 B PE32+ header/imports + 566 B code = 1,462 B)
 * the **kernel**, which depends only on the CPU: a tiny stack-based C subset
   compiler (`stage1/FC.md`) that runs when `argv[1]` is source text
   (`stage1/t_cc.c`) rather than a native image:
-  * `x86_64/kernel.s` (**564 B** total; Linux `seed0` is 884 B before page padding)
+  * `x86_64/kernel.s` (**564 B** total; Linux `seed0` is 884 B, Windows `seed0.exe` is 2,026 B before 4 KiB padding)
   * `arm64/kernel.s` (**573 B** total; macOS `seed0` is 1,625 B before 16 KiB page padding)
 
 `bootstrap.sh` assembles `seed0` directly from the annotated `.hex` files:
@@ -19,6 +20,10 @@ into two files so OS code and CPU code are cleanly separated:
 On Linux x86_64:
 
     sed 's/[#;].*//' linux-x86_64/loader.hex x86_64/kernel.hex | xxd -r -p | dd bs=4096 conv=sync > seed0
+
+On Windows x86_64 (Git Bash / MSYS2):
+
+    sed 's/[#;].*//' windows-x86_64/loader.hex x86_64/kernel.hex | xxd -r -p | dd bs=4096 conv=sync > seed0.exe
 
 On macOS arm64 (which requires an ad-hoc SHA-256 page-hash signature in `sig.hex`):
 
@@ -85,6 +90,5 @@ and flat images contain no executable format. A new platform needs:
 | C source | | `cc0_<arch>.c`, `cc1_<arch>.c` | `t_cc.c`, `cc0.c`, the rest of `cc1`, `platform_bootstrap.c` |
 
 Linux on aarch64 can reuse `arm64/kernel.hex`, `cc0_arm64.c`, and `cc1_arm64.c`
-unchanged with a Linux aarch64 loader. Windows on x86_64 can reuse
-`x86_64/kernel.hex`, `cc0_x64.c`, and `cc1_x64.c` unchanged with a PE loader.
-The same `cc0.vm` is produced on every platform.
+unchanged with a Linux aarch64 loader. Windows on x86_64 reuses
+`x86_64/kernel.hex`, `cc0_x64.c`, and `cc1_x64.c` unchanged with its PE32+ loader.

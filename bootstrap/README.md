@@ -1,9 +1,11 @@
-# Bootstrapping tinyc on macOS arm64 and Linux x86_64
+# Bootstrapping tinyc on macOS arm64, Linux x86_64, and Windows x86_64
 
-This directory builds `tinyc`, a complete self-hosting C compiler, from a
+This directory builds `tinyc`, a complete self-hosting C compiler (and on
+Windows x86_64, the self-hosting native C11 compiler `cc1 == cc1b`), from a
 hand-checkable hexadecimal seed (**884 bytes** on Linux x86_64, padded to one
 4 KiB page; **1,625 bytes** on macOS arm64, padded to one 16 KiB page plus a
-256-byte ad-hoc SHA-256 signature). The build is in the spirit of
+256-byte ad-hoc SHA-256 signature; **2,026 bytes** on Windows x86_64, padded
+to 4 KiB). The build is in the spirit of
 [bootstrappable.org](https://bootstrappable.org) and
 [bcompiler](https://github.com/certik/bcompiler).
 
