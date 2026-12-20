@@ -1,23 +1,10 @@
 #!/usr/bin/env bash
 #
-# Self-host the tinyC compiler into a native Mach-O binary via the
-# llvm backend: use an existing tinyC compiler (either `tinyc.wasm`
-# driven by wasmtime or a previously-bootstrapped native Mach-O
-# `tinyc` binary) to recompile every source file that makes up the
-# tinyc wasm32-wasi build into per-source `.wasm.o` objects, link
-# them with `tinyc --link` into a single linked module, and then
-# translate that linked module to a native Mach-O ARM64 binary via
-# the new
-#   wasm -> wasmstack -> wasmssa -> llvm -> aarch64 -> Mach-O
-# pipeline (`tinyc --from-wasm <linked.wasm> --emit=macho
-# --macho-backend=llvm`).
-#
-# Note: we deliberately use `tinyc --link` rather than `wasm-ld`
-# here. wasm-ld silently miscompiles the resulting binary in the
-# linker pass — the produced `_start` faults on dereferences of
-# pointers loaded from the data segment (e.g. emit_line_directive
-# reads junk for pp->cur_file.str). tinyc's own linker produces
-# byte-identical output to the canonical wasm selfhost.
+# Self-host the tinyC compiler into a native Mach-O ARM64 binary directly
+# through the LLVM -> aarch64 -> Mach-O backend (single invocation, no wasm
+# round-trip):
+#   C -> MLIR -> llvm -> aarch64 -> Mach-O
+# via `tinyc --emit=macho --macho-backend=llvm --host-platform corec/platform/platform_macos.c`.
 #
 # Usage:
 #   selfhost_tinyc_macho_llvm.sh <INPUT_TINYC> <OUTPUT_TINYC_MACHO> <STAGE_DIR>
@@ -114,61 +101,22 @@ NATIVE_C_FILES=(
     mlir_generic_printer.c
     mlir_lift_cf_to_scf.c
 )
-PLATFORM_C_FILES=(
-    corec/platform/platform_wasm.c
-)
-
 ALL_SOURCES=(
     "${COREC_C_FILES[@]}"
     "${COREC_STDLIB_C_FILES[@]}"
     "${TINYC_C_FILES[@]}"
     "${NATIVE_C_FILES[@]}"
-    "${PLATFORM_C_FILES[@]}"
 )
 
 INCLUDES=(-I corec -I corec-stdlib/stdlib -I .)
 
-# tinyC lowers va_arg inline (the portable 8-byte cursor model), so the
-# self-hosted module needs no external support objects at link time.
-
-OBJS=()
-for src in "${ALL_SOURCES[@]}"; do
-    base="$(echo "$src" | tr '/' '_')"
-    obj="$STAGE_DIR/${base}.wasm.o"
-    printf '[selfhost-macho-llvm] %s -> %s\n' "$src" "$obj"
-    "${TINYC_INVOKE[@]}" \
-        --emit=wasm --lowering=native \
-        "${INCLUDES[@]}" \
-        -o "$obj" "$src"
-    OBJS+=("$obj")
-done
-
-# tinyc --link step: produce a single linked wasm module with
-# `_start` exported. The llvm backend's --from-wasm path consumes
-# this linked module and lowers it to Mach-O directly.
-#
-# We use `tinyc --link` (not `wasm-ld`) because wasm-ld miscompiles
-# our `.wasm.o` set: the resulting `_start` faults on the first
-# dereference inside `emit_line_directive_if_needed` (likely a
-# relocation or data-segment layout mismatch). tinyc's own linker
-# produces a working binary byte-identical to `selfhost_tinyc_wasm.py`.
-LINKED_WASM="$STAGE_DIR/linked.wasm"
-printf '[selfhost-macho-llvm] tinyc --link -> %s\n' "$LINKED_WASM"
-"${TINYC_INVOKE[@]}" --link --export=_start \
-    -o "$LINKED_WASM" \
-    "${OBJS[@]}"
-
-# Final stage: lift wasm back into wasmssa, then run the new llvm
-# pipeline all the way to a signed ad-hoc Mach-O ARM64 binary. The
-# WASI adapters call corec's platform_macos.c (spliced in via
-# --host-platform) for the actual OS I/O + exit.
-printf '[selfhost-macho-llvm] --from-wasm --emit=macho --macho-backend=llvm -> %s\n' "$OUTPUT_MACHO"
-"${TINYC_INVOKE[@]}" --from-wasm "$LINKED_WASM" \
+printf '[selfhost-macho-llvm] --emit=macho --macho-backend=llvm -> %s\n' "$OUTPUT_MACHO"
+"${TINYC_INVOKE[@]}" \
     --emit=macho --macho-backend=llvm \
     --host-platform corec/platform/platform_macos.c \
-    --wasi-adapter corec/wasm/wasi_adapter.c \
-    -I corec -I . \
-    -o "$OUTPUT_MACHO"
+    "${INCLUDES[@]}" \
+    -o "$OUTPUT_MACHO" \
+    "${ALL_SOURCES[@]}"
 
 chmod +x "$OUTPUT_MACHO"
 ls -l "$OUTPUT_MACHO"
