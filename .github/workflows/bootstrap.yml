@@ -17,20 +17,30 @@ jobs:
             os: ubuntu-latest
           - platform: macos-arm64
             os: macos-latest
+          - platform: windows-x86_64
+            os: windows-latest
 
     runs-on: ${{ matrix.os }}
     name: Bootstrap ${{ matrix.platform }}
 
     steps:
+      - name: Disable git autocrlf on Windows
+        if: matrix.platform == 'windows-x86_64'
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v6.0.2
         with:
           submodules: recursive
 
-      - name: Bootstrap tinyc from hex seed
+      - name: Bootstrap from hex seed
+        shell: bash
         run: sh bootstrap/bootstrap.sh
 
       - name: Verify clang diverse double-compiling
+        if: matrix.platform != 'windows-x86_64'
         run: sh bootstrap/dev/check_with_clang.sh
 
       - name: Verify tinyc1 matches clang-built tinyc (DDC)
+        if: matrix.platform != 'windows-x86_64'
         run: sh bootstrap/dev/check_ddc_tinyc.sh
