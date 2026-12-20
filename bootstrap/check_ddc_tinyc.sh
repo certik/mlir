@@ -4,7 +4,7 @@
 # and verifies it is byte-identical to the bootstrapped bootstrap/out/tinyc1.
 # Run bootstrap/bootstrap.sh first.
 set -eu
-B=$(cd "$(dirname "$0")/.." && pwd)
+B=$(cd "$(dirname "$0")" && pwd)
 R=$(cd "$B/.." && pwd)
 O=${1:-$B/out}
 D=$O/ddc
