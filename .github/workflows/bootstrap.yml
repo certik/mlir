@@ -33,14 +33,11 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Bootstrap from hex seed
+      - name: Bootstrap tinyc from hex seed (via bootstrap-c submodule)
         shell: bash
         run: sh bootstrap/bootstrap.sh
 
-      - name: Verify clang diverse double-compiling
-        if: matrix.platform != 'windows-x86_64'
-        run: sh bootstrap/dev/check_with_clang.sh
-
       - name: Verify tinyc1 matches clang-built tinyc (DDC)
         if: matrix.platform != 'windows-x86_64'
-        run: sh bootstrap/dev/check_ddc_tinyc.sh
+        shell: bash
+        run: sh bootstrap/check_ddc_tinyc.sh

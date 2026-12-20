@@ -4,3 +4,6 @@
 [submodule "corec-stdlib"]
 	path = corec-stdlib
 	url = https://github.com/certik/corec-stdlib.git
+[submodule "bootstrap-c"]
+	path = bootstrap-c
+	url = https://github.com/certik/bootstrap-c.git
