@@ -56,6 +56,9 @@ typedef struct {
     Stmt  *cur_switch;
     int    switch_label_counter;
     uint16_t file_id_base;
+    uint32_t tu_id;
+    size_t   fn_start;
+    size_t   gl_start;
 } P;
 
 static bool parse_sig_type(P *p, Type *out);
@@ -1426,9 +1429,13 @@ static void promote_static_local(P *p, Stmt *ds, int line) {
     }
     Global g = (Global){0};
     int sid = ++p->static_local_counter;
-    g.name = format(p->arena,
-                    str_lit("__static.{}.{}.{}"),
-                    p->cur_func_name, ds->name, (int64_t)sid);
+    g.name = p->prog->multi_tu
+        ? format(p->arena,
+                 str_lit("__static.tu{}.{}.{}.{}"),
+                 (int64_t)p->tu_id, p->cur_func_name, ds->name, (int64_t)sid)
+        : format(p->arena,
+                 str_lit("__static.{}.{}.{}"),
+                 p->cur_func_name, ds->name, (int64_t)sid);
     g.type = ty;
     g.line = line;
     g.is_static = true;
@@ -2518,6 +2525,9 @@ static bool parse_sig_type(P *p, Type *out) {
             if (!expect(p, TC_TK_IDENT, str_lit("expected struct name"))) return false;
             out->kind = TY_STRUCT;
             out->struct_name = tc_tok_text(sn);
+            size_t si = 0;
+            if (idx_lookup(p->st_buckets, out->struct_name, &si))
+                out->struct_name = p->prog->structs.data[si]->name;
         }
         skip_const(p);
         if (accept(p, TC_TK_STAR)) {
@@ -3250,6 +3260,47 @@ static bool struct_def_equal(StructDef *a, StructDef *b) {
     return true;
 }
 
+static void register_struct_def(P *p, StructDef *sd) {
+    Program *prog = p->prog;
+    sd->tu_id = p->tu_id;
+    StructDef *existing_sd = NULL;
+    size_t ex_si = 0;
+    if (idx_lookup(p->st_buckets, sd->name, &ex_si)) {
+        existing_sd = prog->structs.data[ex_si];
+    }
+    if (!existing_sd) {
+        size_t si = prog->structs.size;
+        VecStructDefPtr_push_back(p->arena, &prog->structs, sd);
+        idx_insert(p, p->st_buckets, sd->name, si);
+    } else if (existing_sd->fields.size == 0) {
+        existing_sd->fields = sd->fields;
+        existing_sd->line = sd->line;
+        existing_sd->tu_id = p->tu_id;
+        sd->name = existing_sd->name;
+    } else if (struct_def_equal(existing_sd, sd)) {
+        sd->name = existing_sd->name;
+    } else if (prog->multi_tu && existing_sd->tu_id != p->tu_id) {
+        // File-local struct with the same name as a different struct in an
+        // earlier TU: mangle its name for this TU and update self-references.
+        string orig = sd->name;
+        string mangled = format(p->arena, str_lit("__tu{}_{}"), (int64_t)p->tu_id, orig);
+        sd->name = mangled;
+        for (size_t fi = 0; fi < sd->fields.size; fi++) {
+            if (str_eq(sd->fields.data[fi].type.struct_name, orig))
+                sd->fields.data[fi].type.struct_name = mangled;
+            if (sd->fields.data[fi].type.pointee &&
+                str_eq(sd->fields.data[fi].type.pointee->struct_name, orig))
+                sd->fields.data[fi].type.pointee->struct_name = mangled;
+        }
+        size_t si = prog->structs.size;
+        VecStructDefPtr_push_back(p->arena, &prog->structs, sd);
+        idx_insert(p, p->st_buckets, orig, si);
+        idx_insert(p, p->st_buckets, mangled, si);
+    } else {
+        perror_at(p, sd->line, str_lit("conflicting redefinition of struct"));
+    }
+}
+
 // Push a global onto `prog->globals`, applying tentative-definition
 // merging across files:
 //   * existing has_init=false + new has_init=false -> dedup.
@@ -3257,21 +3308,26 @@ static bool struct_def_equal(StructDef *a, StructDef *b) {
 //   * existing has_init=true  + new has_init=false -> drop new.
 //   * both has_init=true                           -> error.
 static void merge_push_global(P *p, Program *prog, Global g) {
+    g.tu_id = p->tu_id;
     size_t ex_idx = 0;
     if (idx_lookup(p->gl_buckets, g.name, &ex_idx)) {
-        Global *ex = &prog->globals.data[ex_idx];
-        if (ex->type.kind != g.type.kind) {
-            perror_at(p, g.line,
-                str_lit("conflicting global declaration types"));
+        // A file-local `static` global does not merge with a non-static global
+        // from an earlier TU; it shadows it for this TU and will be mangled.
+        if (!(g.is_static && ex_idx < p->gl_start)) {
+            Global *ex = &prog->globals.data[ex_idx];
+            if (ex->type.kind != g.type.kind) {
+                perror_at(p, g.line,
+                    str_lit("conflicting global declaration types"));
+                return;
+            }
+            if (!ex->has_init && g.has_init) {
+                *ex = g;        // tentative replaced by definition
+            } else if (ex->has_init && g.has_init) {
+                perror_at(p, g.line, str_lit("global redefinition"));
+            }
+            // tentative + tentative or definition + tentative: dedup.
             return;
         }
-        if (!ex->has_init && g.has_init) {
-            *ex = g;        // tentative replaced by definition
-        } else if (ex->has_init && g.has_init) {
-            perror_at(p, g.line, str_lit("global redefinition"));
-        }
-        // tentative + tentative or definition + tentative: dedup.
-        return;
     }
     size_t gi = prog->globals.size;
     VecGlobal_push_back(p->arena, &prog->globals, g);
@@ -3331,21 +3387,7 @@ static void parse_typedef_decl(P *p) {
                 }
                 sd->name = alias;
             }
-            StructDef *existing_sd = NULL;
-            size_t ex_si = 0;
-            if (idx_lookup(p->st_buckets, sd->name, &ex_si)) {
-                existing_sd = prog->structs.data[ex_si];
-            }
-            if (!existing_sd) {
-                size_t si = prog->structs.size;
-                VecStructDefPtr_push_back(arena, &prog->structs, sd);
-                idx_insert(p, p->st_buckets, sd->name, si);
-            } else if (existing_sd->fields.size == 0) {
-                existing_sd->fields = sd->fields;
-                existing_sd->line = sd->line;
-            } else if (!struct_def_equal(existing_sd, sd)) {
-                perror_at(p, sd->line, str_lit("conflicting redefinition of struct"));
-            }
+            register_struct_def(p, sd);
             if (alias.size != 0) {
                 Type ty = (Type){0};
                 ty.kind = TY_STRUCT;
@@ -3431,12 +3473,198 @@ static void parse_typedef_decl(P *p) {
     typedef_insert(p, td);
 }
 
+typedef struct TuRename {
+    string orig;
+    string mangled;
+    struct TuRename *next;
+} TuRename;
+
+typedef struct {
+    P *p;
+    TuRename *buckets[256];
+    string *locals;
+    size_t n_locals;
+    size_t cap_locals;
+} TuMangler;
+
+static void tu_rename_insert(TuMangler *m, string orig, string mangled) {
+    uint32_t b = parse_str_hash(orig) & 255u;
+    TuRename *nd = arena_new(m->p->arena, TuRename);
+    nd->orig = orig;
+    nd->mangled = mangled;
+    nd->next = m->buckets[b];
+    m->buckets[b] = nd;
+}
+
+static bool tu_rename_lookup(TuMangler *m, string orig, string *out) {
+    uint32_t b = parse_str_hash(orig) & 255u;
+    for (TuRename *nd = m->buckets[b]; nd; nd = nd->next) {
+        if (str_eq(nd->orig, orig)) { *out = nd->mangled; return true; }
+    }
+    return false;
+}
+
+static void tu_push_local(TuMangler *m, string name) {
+    if (name.size == 0) return;
+    if (m->n_locals == m->cap_locals) {
+        size_t ncap = m->cap_locals ? m->cap_locals * 2 : 64;
+        string *nl = arena_new_array(m->p->arena, string, ncap);
+        for (size_t i = 0; i < m->n_locals; i++) nl[i] = m->locals[i];
+        m->locals = nl;
+        m->cap_locals = ncap;
+    }
+    m->locals[m->n_locals++] = name;
+}
+
+static bool tu_is_local(TuMangler *m, string name) {
+    for (size_t i = m->n_locals; i > 0; i--) {
+        if (str_eq(m->locals[i - 1], name)) return true;
+    }
+    return false;
+}
+
+static void tu_rewrite_expr(TuMangler *m, Expr *e) {
+    if (!e) return;
+    if (e->kind == EX_VAR && e->name.size > 0 && !tu_is_local(m, e->name)) {
+        string mangled = {0};
+        if (tu_rename_lookup(m, e->name, &mangled)) {
+            e->name = mangled;
+        } else {
+            size_t dummy = 0;
+            if (!idx_lookup(m->p->gl_buckets, e->name, &dummy) &&
+                !idx_lookup(m->p->fn_buckets, e->name, &dummy)) {
+                Enumerator *en = enum_lookup(m->p, e->name);
+                if (en) {
+                    e->kind = EX_INT;
+                    e->val.int_value = en->value;
+                    e->name = (string){0};
+                }
+            }
+        }
+    } else if (e->kind == EX_CALL && e->name.size > 0 && !tu_is_local(m, e->name)) {
+        string mangled = {0};
+        if (tu_rename_lookup(m, e->name, &mangled)) {
+            e->name = mangled;
+        }
+    }
+    tu_rewrite_expr(m, e->lhs);
+    tu_rewrite_expr(m, e->rhs);
+    tu_rewrite_expr(m, e->lvalue);
+    if (e->extra) {
+        for (size_t i = 0; i < e->extra->args.size; i++)
+            tu_rewrite_expr(m, e->extra->args.data[i]);
+    }
+}
+
+static void tu_rewrite_stmts(TuMangler *m, VecStmtPtr *stmts, bool new_scope);
+
+static void tu_rewrite_stmt(TuMangler *m, Stmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+        case ST_DECL:
+            tu_rewrite_expr(m, s->expr);
+            tu_push_local(m, s->name);
+            break;
+        case ST_EXPR:
+        case ST_RETURN:
+            tu_rewrite_expr(m, s->expr);
+            break;
+        case ST_IF:
+            tu_rewrite_expr(m, s->expr);
+            tu_rewrite_stmts(m, &s->body, true);
+            if (s->has_else && s->extra)
+                tu_rewrite_stmts(m, &s->extra->else_body, true);
+            break;
+        case ST_WHILE:
+        case ST_DO_WHILE:
+            tu_rewrite_expr(m, s->expr);
+            tu_rewrite_stmts(m, &s->body, true);
+            break;
+        case ST_FOR: {
+            size_t saved = m->n_locals;
+            if (s->extra && s->extra->for_init)
+                tu_rewrite_stmt(m, s->extra->for_init);
+            tu_rewrite_expr(m, s->expr);
+            if (s->extra) {
+                for (size_t i = 0; i < s->extra->for_steps.size; i++)
+                    tu_rewrite_expr(m, s->extra->for_steps.data[i]);
+            }
+            tu_rewrite_stmts(m, &s->body, true);
+            m->n_locals = saved;
+            break;
+        }
+        case ST_BLOCK:
+            tu_rewrite_stmts(m, &s->body, !s->block_no_scope);
+            break;
+        case ST_SWITCH:
+            tu_rewrite_expr(m, s->expr);
+            tu_rewrite_stmts(m, &s->body, true);
+            break;
+        default:
+            break;
+    }
+}
+
+static void tu_rewrite_stmts(TuMangler *m, VecStmtPtr *stmts, bool new_scope) {
+    size_t saved = m->n_locals;
+    for (size_t i = 0; i < stmts->size; i++)
+        tu_rewrite_stmt(m, stmts->data[i]);
+    if (new_scope) m->n_locals = saved;
+}
+
+static void mangle_tu_statics(P *p) {
+    Program *prog = p->prog;
+    TuMangler m = {0};
+    m.p = p;
+    for (size_t i = p->fn_start; i < prog->funcs.size; i++) {
+        Func *f = prog->funcs.data[i];
+        if (!f->is_static) continue;
+        string orig = f->name;
+        string mangled = format(p->arena, str_lit("__tu{}_{}"), (int64_t)p->tu_id, orig);
+        f->name = mangled;
+        tu_rename_insert(&m, orig, mangled);
+    }
+    for (size_t i = p->gl_start; i < prog->globals.size; i++) {
+        Global *g = &prog->globals.data[i];
+        if (!g->is_static) continue;
+        // Function-local statics already have `__static.tu<id>...` names.
+        if (g->name.size >= 9 &&
+            g->name.str[0] == '_' && g->name.str[1] == '_' &&
+            g->name.str[2] == 's' && g->name.str[3] == 't' &&
+            g->name.str[4] == 'a' && g->name.str[5] == 't' &&
+            g->name.str[6] == 'i' && g->name.str[7] == 'c' &&
+            g->name.str[8] == '.') continue;
+        string orig = g->name;
+        string mangled = format(p->arena, str_lit("__tu{}_{}"), (int64_t)p->tu_id, orig);
+        g->name = mangled;
+        tu_rename_insert(&m, orig, mangled);
+    }
+    for (size_t i = 0; i < prog->globals.size; i++) {
+        Global *g = &prog->globals.data[i];
+        if (g->tu_id == p->tu_id && g->init_expr) {
+            m.n_locals = 0;
+            tu_rewrite_expr(&m, g->init_expr);
+        }
+    }
+    for (size_t i = 0; i < prog->funcs.size; i++) {
+        Func *f = prog->funcs.data[i];
+        if (f->tu_id != p->tu_id || f->is_forward) continue;
+        m.n_locals = 0;
+        for (size_t pi = 0; pi < f->params.size; pi++)
+            tu_push_local(&m, f->params.data[pi].name);
+        tu_rewrite_stmts(&m, &f->body, false);
+    }
+}
+
 int tinyc_parse_into(Arena *arena, Program *prog, VecTcTok toks, bool target_wasm32) {
     init_bin_tables();
     prog->target_wasm32 = target_wasm32;
     P p = {0};
     p.arena = arena; p.toks = toks.data; p.n = toks.size; p.i = 0;
     p.prog = prog; p.target_wasm32 = target_wasm32;
+    p.tu_id = prog->n_tus++;
+    p.fn_start = prog->funcs.size;
+    p.gl_start = prog->globals.size;
     // Built-in typedefs. `int64_t` / `uint64_t` are always 64-bit;
     // `size_t` / `ssize_t` / `intptr_t` / `uintptr_t` / `ptrdiff_t`
     // are pointer-sized in C, which means 32-bit on wasm32 and
@@ -3498,12 +3726,16 @@ int tinyc_parse_into(Arena *arena, Program *prog, VecTcTok toks, bool target_was
         VecStructDefPtr_reserve(arena, &prog->structs, 4);
         VecGlobal_reserve(arena, &prog->globals, 4);
     } else {
-        for (size_t i = 0; i < prog->funcs.size; i++)
+        for (size_t i = 0; i < prog->funcs.size; i++) {
+            if (prog->multi_tu && prog->funcs.data[i]->is_static) continue;
             idx_insert(&p, p.fn_buckets, prog->funcs.data[i]->name, i);
+        }
         for (size_t i = 0; i < prog->structs.size; i++)
             idx_insert(&p, p.st_buckets, prog->structs.data[i]->name, i);
-        for (size_t i = 0; i < prog->globals.size; i++)
+        for (size_t i = 0; i < prog->globals.size; i++) {
+            if (prog->multi_tu && prog->globals.data[i].is_static) continue;
             idx_insert(&p, p.gl_buckets, prog->globals.data[i].name, i);
+        }
     }
     {
         size_t nlf = 0;
@@ -3563,27 +3795,7 @@ int tinyc_parse_into(Arena *arena, Program *prog, VecTcTok toks, bool target_was
             if (is_standalone_def) {
             StructDef *sd = parse_struct_def(&p);
             expect(&p, TC_TK_SEMI, str_lit("expected ';' after struct definition"));
-            // Dedup against existing struct of the same name (cross-file
-            // include of a shared header). Identical -> skip; mismatched
-            // -> diagnostic.
-            StructDef *existing_sd = NULL;
-            size_t ex_si = 0;
-            if (idx_lookup(p.st_buckets, sd->name, &ex_si)) {
-                existing_sd = prog->structs.data[ex_si];
-            }
-            if (!existing_sd) {
-                size_t si = prog->structs.size;
-                VecStructDefPtr_push_back(arena, &prog->structs, sd);
-                idx_insert(&p, p.st_buckets, sd->name, si);
-            } else if (existing_sd->fields.size == 0) {
-                // Existing entry is a forward-declared placeholder; upgrade
-                // it in place by copying the new full definition's fields.
-                existing_sd->fields = sd->fields;
-                existing_sd->line = sd->line;
-            } else if (!struct_def_equal(existing_sd, sd)) {
-                perror_at(&p, sd->line,
-                    str_lit("conflicting redefinition of struct"));
-            }
+            register_struct_def(&p, sd);
             continue;
             }
         }
@@ -3900,6 +4112,7 @@ int tinyc_parse_into(Arena *arena, Program *prog, VecTcTok toks, bool target_was
         p.i = save;
         Func *f = parse_func(&p);
         f->is_static = saw_static;
+        f->tu_id = p.tu_id;
         // Merge top-level `__attribute__((...))` annotations (parsed
         // before the storage-class / return type) into the function. If
         // both the leading and the inner attribute lists set the same
@@ -3913,7 +4126,8 @@ int tinyc_parse_into(Arena *arena, Program *prog, VecTcTok toks, bool target_was
         Func *existing = NULL;
         size_t existing_idx = 0;
         if (idx_lookup(p.fn_buckets, f->name, &existing_idx)) {
-            existing = prog->funcs.data[existing_idx];
+            if (!(f->is_static && existing_idx < p.fn_start))
+                existing = prog->funcs.data[existing_idx];
         }
         if (!existing) {
             size_t fi = prog->funcs.size;
@@ -3935,6 +4149,9 @@ int tinyc_parse_into(Arena *arena, Program *prog, VecTcTok toks, bool target_was
                 perror_at(&p, f->line, str_lit("function redefinition"));
             }
         }
+    }
+    if (prog->multi_tu) {
+        mangle_tu_statics(&p);
     }
     // Publish the parser's enumerator list to the Program for emit-time
     // resolution (lookup falls back to it after locals/globals/functions).

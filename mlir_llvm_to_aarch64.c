@@ -11270,6 +11270,7 @@ static MLIR_OpHandle select_func(MLIR_Context *ctx, MLIR_OpHandle fn,
 // The 4 GiB reservation means `memory.grow` never needs real allocation
 // (pages fault in on first touch), mirroring a conventional crt0.
 static MLIR_OpHandle synth_start(MLIR_Context *ctx, string main_name,
+                                 bool has_platform_init,
                                  PtrReloc *relocs, size_t n_relocs,
                                  GlobalMap *gm) {
     MLIR_BlockHandle  blk = MLIR_CreateBlock(ctx);
@@ -11367,6 +11368,18 @@ static MLIR_OpHandle synth_start(MLIR_Context *ctx, string main_name,
         uint32_t anchor = gfuse_anchor(gm);
         emit_adrp_data(ctx, blk, 27, tgt, anchor);
         emit_add_data_lo(ctx, blk, 27, 27, tgt, anchor);
+    }
+
+    if (has_platform_init) {
+        // Preserve dyld-supplied argc (x0), argv (x1), envp (x2) across
+        // platform_init(argc, argv, envp) in callee-saved registers x19..x21.
+        emit_mov_x(ctx, blk, 19, 0);
+        emit_mov_x(ctx, blk, 20, 1);
+        emit_mov_x(ctx, blk, 21, 2);
+        emit_bl(ctx, blk, str_lit("platform_init"));
+        emit_mov_x(ctx, blk, 0, 19);
+        emit_mov_x(ctx, blk, 1, 20);
+        emit_mov_x(ctx, blk, 2, 21);
     }
 
     emit_bl(ctx, blk, main_name);
@@ -11535,12 +11548,34 @@ MLIR_OpHandle mlir_llvm_to_aarch64(MLIR_Context *ctx,
         return MLIR_INVALID_HANDLE;
     }
 
-    // `_start` first (entry point); it initialises pointer globals then
-    // calls main. PC-relative init keeps things correct under ASLR.
-    MLIR_AppendBlockOp(ctx, out_body,
-        synth_start(ctx, str_lit("main"), grelocs, n_grelocs, &gm));
-
+    // Pre-scan defined functions for entry point (`main`, or `app_main` for
+    // corec apps) and optional `platform_init` so `_start` can be emitted first.
     bool saw_main = false;
+    bool saw_app_main = false;
+    bool has_platform_init = false;
+    for (size_t i = 0; i < nops; i++) {
+        MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
+        if (MLIR_GetOpType(ctx, op) != OP_TYPE_LLVM_FUNC) continue;
+        if (!func_has_body(ctx, op)) continue;
+        MLIR_AttributeHandle sa = MLIR_GetOpAttr(ctx, op, MLIR_KEY_SYM_NAME);
+        if (sa == MLIR_INVALID_HANDLE) continue;
+        string sym = MLIR_GetAttributeString(ctx, sa);
+        if (sym.size == 4 && memcmp(sym.str, "main", 4) == 0) saw_main = true;
+        else if (sym.size == 8 && memcmp(sym.str, "app_main", 8) == 0) saw_app_main = true;
+        else if (sym.size == 13 && memcmp(sym.str, "platform_init", 13) == 0) has_platform_init = true;
+    }
+    if (!saw_main && !saw_app_main) {
+        free(gm.e); free(gblob); free(grelocs);
+        fprintf(stderr, "llvm->aarch64: no defined 'main' function\n");
+        return MLIR_INVALID_HANDLE;
+    }
+    string entry_name = saw_main ? str_lit("main") : str_lit("app_main");
+
+    // `_start` first (entry point); it initialises pointer globals, calls
+    // platform_init if defined, then calls main/app_main.
+    MLIR_AppendBlockOp(ctx, out_body,
+        synth_start(ctx, entry_name, has_platform_init, grelocs, n_grelocs, &gm));
+
     for (size_t i = 0; i < nops; i++) {
         MLIR_OpHandle op = MLIR_GetBlockOp(ctx, mb, i);
         if (MLIR_GetOpType(ctx, op) != OP_TYPE_LLVM_FUNC) continue;
@@ -11574,7 +11609,6 @@ MLIR_OpHandle mlir_llvm_to_aarch64(MLIR_Context *ctx,
             free(gm.e); free(gblob); free(grelocs);
             return MLIR_INVALID_HANDLE;
         }
-        if (sym.size == 4 && memcmp(sym.str, "main", 4) == 0) saw_main = true;
         MLIR_OpHandle fn = select_func(ctx, op, sym, &gm);
         if (fn == MLIR_INVALID_HANDLE) { free(gm.e); free(gblob); free(grelocs); return MLIR_INVALID_HANDLE; }
         MLIR_AppendBlockOp(ctx, out_body, fn);
@@ -11590,11 +11624,6 @@ MLIR_OpHandle mlir_llvm_to_aarch64(MLIR_Context *ctx,
             build_op(ctx, OP_TYPE_AARCH64_DATA_INIT, a, 2));
     }
     free(gm.e); free(gblob); free(grelocs);
-
-    if (!saw_main) {
-        fprintf(stderr, "llvm->aarch64: no defined 'main' function\n");
-        return MLIR_INVALID_HANDLE;
-    }
 
     MLIR_RegionHandle regs[1] = { out_region };
     MLIR_OpSpec mod_spec = {0};
@@ -11620,6 +11649,8 @@ struct LlvmSelState {
     string          *syms;    // their sym_name strings (point into llvm IR)
     size_t           n_funcs;
     bool             saw_main;
+    bool             saw_app_main;
+    bool             has_platform_init;
 };
 
 LlvmSelState *mlir_llvm_sel_begin(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
@@ -11661,6 +11692,8 @@ LlvmSelState *mlir_llvm_sel_begin(MLIR_Context *ctx, MLIR_OpHandle llvm_module,
         }
         string sym = MLIR_GetAttributeString(ctx, sa);
         if (sym.size == 4 && memcmp(sym.str, "main", 4) == 0) st->saw_main = true;
+        else if (sym.size == 8 && memcmp(sym.str, "app_main", 8) == 0) st->saw_app_main = true;
+        else if (sym.size == 13 && memcmp(sym.str, "platform_init", 13) == 0) st->has_platform_init = true;
         st->funcs[st->n_funcs] = op;
         st->syms[st->n_funcs]  = sym;
         st->n_funcs++;
@@ -11676,12 +11709,13 @@ size_t mlir_llvm_sel_num_funcs(LlvmSelState *st) {
 }
 
 bool mlir_llvm_sel_saw_main(LlvmSelState *st) {
-    return st ? st->saw_main : false;
+    return st ? (st->saw_main || st->saw_app_main) : false;
 }
 
 MLIR_OpHandle mlir_llvm_sel_synth_start(MLIR_Context *ctx, LlvmSelState *st) {
-    return synth_start(ctx, str_lit("main"), st->grelocs, st->n_grelocs,
-                       &st->gm);
+    string entry = st->saw_main ? str_lit("main") : str_lit("app_main");
+    return synth_start(ctx, entry, st->has_platform_init, st->grelocs,
+                       st->n_grelocs, &st->gm);
 }
 
 MLIR_OpHandle mlir_llvm_sel_func(MLIR_Context *ctx, LlvmSelState *st,

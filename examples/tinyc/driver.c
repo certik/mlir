@@ -1743,9 +1743,17 @@ static int tinyc_main(void) {
         all_defines, target_wasm32, emit_elf, emit_x64 || emit_x64_mlir,
         emit_aarch64, emit_macho, macho_backend_llvm, target);
     for (size_t k = 0; k < n_defines; k++) all_defines[n_all_defines++] = defines[k];
+    bool native_host_platform =
+        (emit_elf || (emit_macho && macho_backend_llvm)) && host_platform_path != NULL;
     Program *prog = arena_new(fe_arena, Program);
     *prog = (Program){0};
-    prog->host_varargs = host_varargs;
+    // On macOS arm64 (--emit=macho --macho-backend=llvm --host-platform=...),
+    // platform_macos.c calls extern variadic libSystem functions (open, fcntl)
+    // which require the native Apple Silicon varargs ABI while tinyC-defined
+    // variadic functions (printf, snprintf) keep tinyC's portable cursor ABI.
+    prog->host_varargs = host_varargs ||
+                         (emit_macho && macho_backend_llvm && host_platform_path != NULL);
+    prog->multi_tu = (n_input_files > 1) || native_host_platform;
     int total_errs = 0;
     size_t total_toks = 0;
     for (size_t k = 0; k < n_input_files; k++) {
@@ -1774,12 +1782,11 @@ static int tinyc_main(void) {
         return 1;
     }
 
-    // --emit=elf --host-platform=PATH: compile corec's platform_<os>.c into the
-    // same module so the runtime's OS primitives bind to the real platform layer
-    // (e.g. _write -> platform_fd_write -> __builtin_syscall6) instead of
-    // synthesized syscall thunks. PLATFORM_SKIP_ENTRY drops its _start (tinyC
-    // supplies its own); unreached platform funcs are trimmed by the backend.
-    if (emit_elf && host_platform_path) {
+    // --emit=elf / --emit=macho --macho-backend=llvm with --host-platform=PATH:
+    // compile corec's platform_<os>.c into the same module so the runtime's OS
+    // primitives bind to the real platform layer instead of synthesized thunks.
+    // PLATFORM_SKIP_ENTRY drops its _start (tinyC supplies its own).
+    if (native_host_platform) {
         string *pdefs = arena_new_array(fe_arena, string, n_all_defines + 1);
         for (size_t k = 0; k < n_all_defines; k++) pdefs[k] = all_defines[k];
         pdefs[n_all_defines] = str_from_cstr_view((char *)"PLATFORM_SKIP_ENTRY=1");
