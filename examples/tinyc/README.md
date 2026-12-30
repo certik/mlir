@@ -122,12 +122,11 @@ external va_arg object is needed. Build the prelude once:
     -o /tmp/corec_runtime.wasm.o examples/tinyc/browser/prelude.c
 ```
 
-Then compile and link a program. `_tinyc_print` lowers to a real `printf`
-call once `printf` is declared, and `#define main app_main` lets the
-prelude's `_start` reach the program entry:
+Then compile and link a program. The prelude provides `printf`, and
+`#define main app_main` lets its `_start` reach the program entry:
 
 ```sh
-{ printf '#define main app_main\nextern int printf(const char*,...);\n'; \
+{ printf '#define main app_main\n'; \
   cat examples/tinyc/tests/sum_to_10.tc; } > /tmp/p.tc
 
 # Upstream lowering (LLVM's WASM backend)

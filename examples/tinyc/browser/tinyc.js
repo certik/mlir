@@ -34,9 +34,8 @@ async function loadAssets() {
     $("runBtn").disabled = false;
 }
 
-// Run tinyc.wasm with a given argv + virtual FS. Returns the exit status
-// and any captured stderr text. stdout is left in the FS as a side
-// effect (since we always pass `-o <path>` on the argv).
+// Both stages write their binary to the virtual FS with `-o`. Some
+// compiler diagnostics, including undefined functions, go to stdout.
 async function runTinyc(argv, fs) {
     let stdout = "";
     let stderr = "";
@@ -55,7 +54,7 @@ async function runTinyc(argv, fs) {
     catch (e) {
         if (e instanceof ProcExit) st = e.status; else throw e;
     }
-    return { status: st, stdout, stderr };
+    return { status: st, diagnostics: st === 0 ? stderr : stdout + stderr };
 }
 
 async function compileAndRun() {
@@ -68,9 +67,7 @@ async function compileAndRun() {
         // Wrap the snippet so it links against the real corec runtime:
         //   * `#define main app_main` — the prelude's WASI `_start` (from
         //     platform_wasm.c) calls `app_main`.
-        //   * `extern int printf(...)` — makes tinyC lower `_tinyc_print` to
-        //     a real `printf` call (resolved by the corec-stdlib prelude)
-        //     rather than an undefined print helper.
+        //   * The prelude provides `printf` for the snippet.
         status("compiling…");
         const wrapped =
             "#define main app_main\n" +
@@ -82,7 +79,7 @@ async function compileAndRun() {
         const r1 = await runTinyc(
             ["tinyc", "--emit=wasm", "--lowering=native",
              "-o", "hello.wasm.o", "hello.tc"], fs1);
-        if (r1.stderr) appendOutput(r1.stderr);
+        if (r1.diagnostics) appendOutput(r1.diagnostics);
         if (r1.status !== 0) {
             status(`compile failed (exit ${r1.status})`, true);
             return;
@@ -103,7 +100,7 @@ async function compileAndRun() {
             ["tinyc", "--link", "--export=_start",
              "-o", "hello.wasm",
              "hello.wasm.o", "corec_runtime.wasm.o"], fs2);
-        if (r2.stderr) appendOutput(r2.stderr);
+        if (r2.diagnostics) appendOutput(r2.diagnostics);
         if (r2.status !== 0) {
             status(`link failed (exit ${r2.status})`, true);
             return;
